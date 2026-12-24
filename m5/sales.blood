@@ -1,0 +1,79 @@
+namespace m5
+
+/// The wide M5 sales table: one row per series, one column per day.
+pub struct Sales {
+    pub series: Vec<str>
+    pub attributes: Vec<calibre.Attribute>
+    pub values: Vec<f32>
+    pub days: u64
+}
+
+const COLUMNS: [str; 5] = ["item_id", "dept_id", "cat_id", "store_id", "state_id"]
+
+@derive(Copy)
+pub struct BadTable { pub line: u64 }
+
+/// End of the field that starts at `at`: the next comma or line end.
+@inline
+priv fn field_end(text: [u8], at: u64) -> u64 {
+    let i = at
+    while i < text.len() && text[i] != ',' && text[i] != '\n' && text[i] != '\r' { i += 1 }
+    i
+}
+
+/// Text of a field, without its quotes.
+priv fn label(field: [u8]) -> str {
+    let n = field.len()
+    let quoted = n >= 2 && field[0] == '"' && field[n - 1] == '"'
+    std.text.from_utf8_slice(if quoted { field[1..n - 1] } else { field }) ?? ""
+}
+
+/// Read every `keep`-th series of `sales_train_evaluation.csv`.
+pub fn parse_sales(text: [u8], keep: u64) -> Sales fails { BadTable } {
+    let attributes = [calibre.Attribute { name: name.clone(), values: [] } for name in COLUMNS]
+    let series: Vec<str> = []
+    let values: Vec<f32> = []
+    let days: u64 = 0
+    let at: u64 = 0
+    // Header: `id` in the original file only, the five attributes, then `d_1`, `d_2` and so on.
+    let with_id = label(text[0..field_end(text, 0)]) == "id"
+    while at < text.len() && text[at] != '\n' {
+        if text[at] == ',' { days += 1 }
+        at += 1
+    }
+    days += 1
+    let labels = COLUMNS.len() + (if with_id { 1 } else { 0 })
+    if days <= labels { fail BadTable { line: 1 } }
+    days -= labels
+    at += 1
+    let line: u64 = 0
+    while at < text.len() {
+        let kept = line % keep == 0
+        line += 1
+        if !kept {
+            while at < text.len() && text[at] != '\n' { at += 1 }
+            at += 1
+            continue
+        }
+        if with_id { at = field_end(text, at) + 1 }
+        for c in 0..COLUMNS.len() {
+            let end = field_end(text, at)
+            attributes[c].values.push(label(text[at..end]))
+            at = end + 1
+        }
+        let row = series.len()
+        series.push("${attributes[0].values[row]}_${attributes[3].values[row]}")
+        for _ in 0..days {
+            let units: u32 = 0
+            while at < text.len() && text[at] >= '0' && text[at] <= '9' {
+                units = units * 10 + (text[at] - '0').to_u32()
+                at += 1
+            }
+            values.push(units.to_f32())
+            at += 1
+        }
+        if at <= text.len() && text[at - 1] == '\r' { at += 1 }
+        if at <= text.len() && text[at - 1] != '\n' { fail BadTable { line: line + 1 } }
+    }
+    Sales { series: move series, attributes: move attributes, values: move values, days }
+}

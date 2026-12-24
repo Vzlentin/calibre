@@ -1,0 +1,87 @@
+namespace calibre
+
+/// Point forecasts `[S, H, O]`, origins last. NaN means no forecast.
+///
+/// Step `h` at origin `o` is the forecast for the period `origins[o] + h + 1`, from the data
+/// up to and including `origins[o]`.
+pub struct Forecasts {
+    pub points: Vec<f32>
+    pub count: u64
+    pub horizon: u64
+    pub origins: Vec<u64>
+}
+
+/// Forecasts `[H, O]` of series `s`.
+pub fn Forecasts.block(f: Forecasts, s: u64) -> [f32] {
+    let size = f.horizon * f.origins.len()
+    f.points.view_of()[s * size..(s + 1) * size]
+}
+
+@derive(Copy)
+pub enum Model {
+    /// The value one season before each step. Steps past one season repeat it.
+    SeasonalNaive { season: u64 },
+    /// The mean of the last `window` observations, the same for every step.
+    WindowAverage { window: u64 },
+}
+
+/// Forecasts of `model` at every origin, from the data that each origin can see.
+pub fn Model.forecast(m: Model, p: Panel, origins: [u64], horizon: u64) -> Forecasts needs { std.tasks.Tasks } fails { Invalid } {
+    check_origins(p, origins)?
+    if horizon == 0 { fail Invalid { reason: "horizon must be at least 1" } }
+    let size = m.span()
+    if size == 0 { fail Invalid { reason: "a season or a window needs at least 1 period" } }
+    let n_origins = origins.len()
+    let points: Vec<f32> = Vec.filled<f32>(p.count() * horizon * n_origins, 0.0)
+    std.tasks.par_for_chunks_mut(mut points, horizon * n_origins) { s, mut block =>
+        match m {
+            .SeasonalNaive { season } => seasonal(p, s, origins, season, mut block)
+            .WindowAverage { window } => average(p, s, origins, window, mut block)
+        }
+    }
+    Forecasts { points: move points, count: p.count(), horizon, origins: origins.to_vec() }
+}
+
+priv fn Model.span(m: Model) -> u64 {
+    match m {
+        .SeasonalNaive { season } => season
+        .WindowAverage { window } => window
+    }
+}
+
+priv fn seasonal(p: Panel, s: u64, origins: [u64], season: u64, mut block: [f32]) {
+    let row = p.row(s)
+    let n = origins.len()
+    let horizon = block.len() / n
+    let first = p.visible(s, origins[0])
+    // Consecutive origins that all see a season and new data read one run of the history.
+    let run = first >= season && p.visible(s, origins[n - 1]) == first + n - 1 && origins[n - 1] == origins[0] + n - 1
+    for h in 0..horizon {
+        let ahead = h % season
+        if run {
+            let from = first + ahead - season
+            let _ = std.slice.copy_from(mut block[h * n..(h + 1) * n], row[from..from + n])
+            continue
+        }
+        for o in 0..n {
+            let seen = p.visible(s, origins[o])
+            block[h * n + o] = if seen >= season { row[seen + ahead - season] } else { std.f32.NAN }
+        }
+    }
+}
+
+priv fn average(p: Panel, s: u64, origins: [u64], window: u64, mut block: [f32]) {
+    let row = p.row(s)
+    let n = origins.len()
+    for o in 0..n {
+        let seen = p.visible(s, origins[o])
+        if seen < window {
+            block[o] = std.f32.NAN
+            continue
+        }
+        let sum: f64 = 0.0
+        for x in row[seen - window..seen] { sum += x.to_f64() }
+        block[o] = (sum / window.to_f64()).to_f32()
+    }
+    for h in 1..block.len() / n { std.slice.copy_within(mut block, h * n, 0, n) }
+}

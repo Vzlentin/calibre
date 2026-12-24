@@ -1,0 +1,202 @@
+#!/usr/bin/env python3
+"""Check and time calibre in Blood against calibre in Python, on M5.
+
+    ./repro.py all              every step below, in order
+    ./repro.py build            check, test, lint and compile the Blood code
+    ./repro.py fuzz             random small cases, both programs, every stage
+    ./repro.py same             M5, both programs, every output value by value
+    ./repro.py time             M5, alternating timed runs, written to results/
+
+`build` needs `blood` 0.0.22. The other steps also need `uv` and a checkout of the Python calibre
+that has `ExpWeights` and `RollingSplit` (`--calibre`), which is not public yet. It downloads the M5 files once.
+`--keep K` takes every K-th series, so M5 fits a small machine: calibre needs 13 GB for all of it.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import io
+import json
+import os
+import platform
+import statistics
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.request
+import zipfile
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+M5_URL = "https://github.com/Nixtla/m5-forecasts/raw/main/datasets/m5.zip"
+M5_SHA256 = {
+    "calendar.csv": "568d0fe5f41790142379698732908e4e57432c1c6396f3f59fb880a9c2b54231",
+    "sales_train_evaluation.csv": "c21a519596680feb86f27a9e62f6c8b583f8be60c2c195f080ae8ca2990af2b7",
+}
+PEAK_GB = {"python": 13.0, "blood": 3.2}
+"""Peak memory of each program on all of M5. It scales with the number of series."""
+WORKLOADS = {"gate": "Seasonal naive, bottom-up, 2 split calibrations", "ensemble": "2 models, ExpWeights, bottom-up, ACI"}
+
+
+def text(*command: str, cwd: Path | None = None) -> str:
+    done = subprocess.run(command, cwd=cwd, capture_output=True, text=True)
+    return done.stdout.strip() if done.returncode == 0 else ""
+
+
+class Repro:
+    def __init__(self, args: argparse.Namespace) -> None:
+        self.keep, self.runs, self.cases = args.keep, args.runs, args.cases
+        self.calibre, self.data = args.calibre.expanduser(), args.data.expanduser()
+        self.force = args.force
+        self.env = os.environ | {"PATH": f"{Path.home()}/.blood/bin:{os.environ['PATH']}"}
+        if sys.platform == "linux":
+            self.env.setdefault("BLOOD_CC", "clang-16")
+
+    def run(self, *command: object, cwd: Path = HERE) -> None:
+        subprocess.run([str(c) for c in command], cwd=cwd, env=self.env, check=True)
+
+    def python(self, script: str, *args: object) -> list[str]:
+        return ["uv", "run", "--project", str(self.calibre), "--frozen", "python", str(HERE / "python" / script), *map(str, args)]
+
+    def build(self) -> None:
+        for step in ("check", "test", "lint"):
+            self.run("blood", step)
+        self.run("blood", "build", "m5.main", "-o", "./m5bench")
+        self.run("blood", "build", "cases.main", "-o", "./casesbin")
+
+    def fuzz(self) -> None:
+        self.run(*self.python("fuzz.py", HERE / "casesbin", self.cases, time.time_ns() % 2**32))
+
+    def fetch(self) -> None:
+        """Download the M5 files unless they are there, and check what they hold."""
+        self.data.mkdir(parents=True, exist_ok=True)
+        if any(not (self.data / name).exists() for name in M5_SHA256):
+            print(f"downloading M5 to {self.data}")
+            with urllib.request.urlopen(M5_URL) as reply, zipfile.ZipFile(io.BytesIO(reply.read())) as archive:
+                for name in M5_SHA256:
+                    archive.extract(name, self.data)
+        for name, want in M5_SHA256.items():
+            if hashlib.sha256((self.data / name).read_bytes()).hexdigest() != want:
+                sys.exit(f"{self.data / name} is not the M5 file of this benchmark")
+
+    def program(self, name: str, dump: Path | None = None) -> list[str]:
+        extra = [str(dump)] if dump else []
+        if name == "python":
+            return self.python("m5.py", self.data, self.keep, *extra)
+        return [str(HERE / "m5bench"), str(self.data), str(self.keep), *extra]
+
+    def check_memory(self, *names: str) -> None:
+        need = max(PEAK_GB[name] for name in names) / self.keep + 0.3
+        free = available_gb()
+        if free is not None and free < need and not self.force:
+            sys.exit(f"--keep {self.keep} needs {need:.1f} GB and {free:.1f} GB is free: use a larger --keep")
+
+    def same(self) -> None:
+        self.fetch()
+        self.check_memory("python", "blood")
+        with tempfile.TemporaryDirectory() as folder:
+            outs = {name: Path(folder) / name for name in ("python", "blood")}
+            for name, out in outs.items():
+                out.mkdir()
+                subprocess.run(self.program(name, out), env=self.env, check=True, stdout=subprocess.DEVNULL)
+            self.run(*self.python("compare.py", outs["python"], outs["blood"]))
+
+    def time(self) -> None:
+        self.fetch()
+        self.check_memory("python", "blood")
+        if on_battery() and not self.force:
+            sys.exit("this machine is on battery, so its speed is not stable: plug it in, or use --force")
+        kinds = {"python": ("python", {}), "blood": ("blood", {}), "blood, 1 thread": ("blood", {"BLOOD_THREADS": "1"})}
+        found: dict[str, list[dict]] = {kind: [] for kind in kinds}
+        # Alternate, so that a busy moment does not fall on one program only.
+        for i in range(self.runs):
+            for kind, (name, env) in kinds.items():
+                load = os.getloadavg()[0]
+                done = subprocess.run(self.program(name), env=self.env | env, check=True, capture_output=True, text=True)
+                found[kind].append(json.loads(done.stdout) | {"load_before": round(load, 2)})
+                print(f"run {i + 1}/{self.runs}  {kind:16s} " + "  ".join(f"{w} {found[kind][-1][w]['total_s']:.3f} s" for w in WORKLOADS))
+        where = self.write(found)
+        print(f"\n{(where.with_suffix('.md')).read_text()}\nwritten to {where.relative_to(HERE)}")
+
+    def write(self, found: dict[str, list[dict]]) -> Path:
+        about = {
+            "cpu": cpu_name(), "cores": os.cpu_count(), "system": platform.platform(), "keep": self.keep, "runs": self.runs,
+            "nodes": found["blood"][0]["nodes"], "blood": text(str(Path.home() / ".blood/bin/blood"), "--version"),
+            "date": time.strftime("%Y-%m-%d"),
+        }
+        folder = HERE / "results"
+        folder.mkdir(exist_ok=True)
+        path = folder / f"{slug(cpu_name())}-keep{self.keep}.json"
+        path.write_text(json.dumps({"about": about, "runs": found}, indent=2) + "\n")
+        path.with_suffix(".md").write_text(table(about, found))
+        return path
+
+
+def table(about: dict, found: dict[str, list[dict]]) -> str:
+    """Median seconds of each stage, with the fastest and slowest total."""
+    kinds = list(found)
+    series = "all series" if about["keep"] == 1 else f"1 in {about['keep']} series"
+    lines = [f"M5, {series}, {about['nodes']:,} nodes. {about['cpu']}, {about['cores']} cores. "
+             f"Median of {about['runs']} alternating runs, in seconds.", ""]
+    for workload, title in WORKLOADS.items():
+        lines += [f"| {title} | " + " | ".join(kinds) + " | speed-up |", "|---|" + "---:|" * (len(kinds) + 1)]
+        for stage in found["python"][0][workload]:
+            values = {kind: [run[workload][stage] for run in found[kind]] for kind in kinds}
+            middle = {kind: statistics.median(v) for kind, v in values.items()}
+            last = stage == "total_s"
+            name = "**total**" if last else stage.removesuffix("_s")
+            cells = [f"{middle[k]:.3f}" + (f" ({min(values[k]):.2f} to {max(values[k]):.2f})" if last else "") for k in kinds]
+            lines.append(f"| {name} | " + " | ".join(cells) + f" | {middle['python'] / max(middle['blood'], 1e-3):.0f}x |")
+        lines.append("")
+    return "\n".join(lines)
+
+
+def available_gb() -> float | None:
+    """Memory that a new process can use, `None` where the system does not say."""
+    try:
+        fields = dict(line.split(":") for line in Path("/proc/meminfo").read_text().splitlines())
+    except FileNotFoundError:
+        return None
+    return int(fields["MemAvailable"].split()[0]) / 1e6
+
+
+def on_battery() -> bool:
+    if sys.platform == "darwin":
+        return "Battery Power" in text("pmset", "-g", "batt")
+    supplies = [p.read_text().strip() for p in Path("/sys/class/power_supply").glob("A*/online")]
+    return bool(supplies) and "1" not in supplies
+
+
+def cpu_name() -> str:
+    if sys.platform == "darwin":
+        return text("sysctl", "-n", "machdep.cpu.brand_string")
+    names = [line.split(":")[1].strip() for line in Path("/proc/cpuinfo").read_text().splitlines() if line.startswith("model name")]
+    return names[0] if names else platform.machine()
+
+
+def slug(name: str) -> str:
+    return "-".join("".join(c if c.isalnum() else " " for c in name.lower()).split())
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("step", choices=("all", "build", "fuzz", "same", "time"))
+    parser.add_argument("--keep", type=int, default=8, help="take every KEEP-th series (default 8, 1 is all of M5)")
+    parser.add_argument("--runs", type=int, default=5, help="timed runs of each program")
+    parser.add_argument("--cases", type=int, default=1000, help="random cases of the fuzzer")
+    parser.add_argument("--calibre", type=Path, default=Path("~/Dev/calibre"))
+    parser.add_argument("--data", type=Path, default=Path("~/data/m5"))
+    parser.add_argument("--force", action="store_true", help="run on battery or with little memory")
+    args = parser.parse_args()
+    if args.keep < 1 or args.runs < 1:
+        parser.error("--keep and --runs must be at least 1")
+    repro = Repro(args)
+    for step in ("build", "fuzz", "same", "time") if args.step == "all" else (args.step,):
+        print(f"\n== {step}", flush=True)
+        getattr(repro, step)()
+
+
+if __name__ == "__main__":
+    main()

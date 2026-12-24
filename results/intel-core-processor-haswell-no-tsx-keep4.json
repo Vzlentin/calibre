@@ -1,0 +1,335 @@
+{
+  "about": {
+    "cpu": "Intel Core Processor (Haswell, no TSX)",
+    "cores": 4,
+    "system": "Linux-6.1.0-59-cloud-amd64-x86_64-with-glibc2.36",
+    "keep": 4,
+    "runs": 5,
+    "nodes": 10826,
+    "blood": "blood 0.0.22 (#22a8a91f, store vintage #97d9c993)",
+    "date": "2026-12-24"
+  },
+  "runs": {
+    "python": [
+      {
+        "nodes": 10826,
+        "gate": {
+          "panel_s": 0.103,
+          "hierarchy_s": 0.104,
+          "aggregate_s": 0.817,
+          "forecast_s": 0.185,
+          "reconcile_s": 0.397,
+          "split_steps_s": 5.958,
+          "split_span_s": 1.995,
+          "total_s": 9.559
+        },
+        "ensemble": {
+          "forecast_s": 0.352,
+          "combine_s": 6.413,
+          "reconcile_s": 0.417,
+          "aci_span_s": 2.056,
+          "total_s": 9.239
+        },
+        "load_before": 3.28
+      },
+      {
+        "nodes": 10826,
+        "gate": {
+          "panel_s": 0.154,
+          "hierarchy_s": 0.109,
+          "aggregate_s": 0.696,
+          "forecast_s": 0.167,
+          "reconcile_s": 0.415,
+          "split_steps_s": 5.747,
+          "split_span_s": 1.427,
+          "total_s": 8.716
+        },
+        "ensemble": {
+          "forecast_s": 0.327,
+          "combine_s": 5.426,
+          "reconcile_s": 0.382,
+          "aci_span_s": 1.702,
+          "total_s": 7.837
+        },
+        "load_before": 2.87
+      },
+      {
+        "nodes": 10826,
+        "gate": {
+          "panel_s": 0.265,
+          "hierarchy_s": 0.116,
+          "aggregate_s": 0.798,
+          "forecast_s": 0.242,
+          "reconcile_s": 0.395,
+          "split_steps_s": 5.831,
+          "split_span_s": 1.234,
+          "total_s": 8.88
+        },
+        "ensemble": {
+          "forecast_s": 0.378,
+          "combine_s": 4.847,
+          "reconcile_s": 0.403,
+          "aci_span_s": 1.734,
+          "total_s": 7.362
+        },
+        "load_before": 2.3
+      },
+      {
+        "nodes": 10826,
+        "gate": {
+          "panel_s": 0.117,
+          "hierarchy_s": 0.143,
+          "aggregate_s": 0.845,
+          "forecast_s": 0.227,
+          "reconcile_s": 0.475,
+          "split_steps_s": 6.255,
+          "split_span_s": 1.513,
+          "total_s": 9.576
+        },
+        "ensemble": {
+          "forecast_s": 0.361,
+          "combine_s": 5.912,
+          "reconcile_s": 0.43,
+          "aci_span_s": 2.015,
+          "total_s": 8.717
+        },
+        "load_before": 2.39
+      },
+      {
+        "nodes": 10826,
+        "gate": {
+          "panel_s": 0.249,
+          "hierarchy_s": 0.103,
+          "aggregate_s": 0.904,
+          "forecast_s": 0.246,
+          "reconcile_s": 0.481,
+          "split_steps_s": 6.388,
+          "split_span_s": 1.147,
+          "total_s": 9.517
+        },
+        "ensemble": {
+          "forecast_s": 0.38,
+          "combine_s": 5.242,
+          "reconcile_s": 0.364,
+          "aci_span_s": 1.433,
+          "total_s": 7.418
+        },
+        "load_before": 2.54
+      }
+    ],
+    "blood": [
+      {
+        "nodes": 10826,
+        "gate": {
+          "panel_s": 0.006,
+          "hierarchy_s": 0.004,
+          "aggregate_s": 0.044,
+          "forecast_s": 0.01,
+          "reconcile_s": 0.042,
+          "split_steps_s": 0.294,
+          "split_span_s": 0.019,
+          "total_s": 0.42
+        },
+        "ensemble": {
+          "forecast_s": 0.024,
+          "combine_s": 0.083,
+          "reconcile_s": 0.047,
+          "aci_span_s": 0.024,
+          "total_s": 0.178
+        },
+        "load_before": 2.87
+      },
+      {
+        "nodes": 10826,
+        "gate": {
+          "panel_s": 0.006,
+          "hierarchy_s": 0.004,
+          "aggregate_s": 0.05,
+          "forecast_s": 0.01,
+          "reconcile_s": 0.047,
+          "split_steps_s": 0.323,
+          "split_span_s": 0.02,
+          "total_s": 0.46
+        },
+        "ensemble": {
+          "forecast_s": 0.023,
+          "combine_s": 0.083,
+          "reconcile_s": 0.045,
+          "aci_span_s": 0.025,
+          "total_s": 0.176
+        },
+        "load_before": 2.3
+      },
+      {
+        "nodes": 10826,
+        "gate": {
+          "panel_s": 0.007,
+          "hierarchy_s": 0.004,
+          "aggregate_s": 0.081,
+          "forecast_s": 0.014,
+          "reconcile_s": 0.065,
+          "split_steps_s": 0.419,
+          "split_span_s": 0.029,
+          "total_s": 0.618
+        },
+        "ensemble": {
+          "forecast_s": 0.047,
+          "combine_s": 0.149,
+          "reconcile_s": 0.069,
+          "aci_span_s": 0.036,
+          "total_s": 0.301
+        },
+        "load_before": 2.25
+      },
+      {
+        "nodes": 10826,
+        "gate": {
+          "panel_s": 0.007,
+          "hierarchy_s": 0.005,
+          "aggregate_s": 0.048,
+          "forecast_s": 0.013,
+          "reconcile_s": 0.054,
+          "split_steps_s": 0.32,
+          "split_span_s": 0.021,
+          "total_s": 0.468
+        },
+        "ensemble": {
+          "forecast_s": 0.024,
+          "combine_s": 0.106,
+          "reconcile_s": 0.06,
+          "aci_span_s": 0.049,
+          "total_s": 0.239
+        },
+        "load_before": 2.67
+      },
+      {
+        "nodes": 10826,
+        "gate": {
+          "panel_s": 0.006,
+          "hierarchy_s": 0.004,
+          "aggregate_s": 0.048,
+          "forecast_s": 0.012,
+          "reconcile_s": 0.054,
+          "split_steps_s": 0.335,
+          "split_span_s": 0.02,
+          "total_s": 0.48
+        },
+        "ensemble": {
+          "forecast_s": 0.024,
+          "combine_s": 0.092,
+          "reconcile_s": 0.055,
+          "aci_span_s": 0.029,
+          "total_s": 0.2
+        },
+        "load_before": 2.1
+      }
+    ],
+    "blood, 1 thread": [
+      {
+        "nodes": 10826,
+        "gate": {
+          "panel_s": 0.007,
+          "hierarchy_s": 0.004,
+          "aggregate_s": 0.114,
+          "forecast_s": 0.019,
+          "reconcile_s": 0.108,
+          "split_steps_s": 0.901,
+          "split_span_s": 0.049,
+          "total_s": 1.202
+        },
+        "ensemble": {
+          "forecast_s": 0.049,
+          "combine_s": 0.292,
+          "reconcile_s": 0.101,
+          "aci_span_s": 0.072,
+          "total_s": 0.513
+        },
+        "load_before": 2.87
+      },
+      {
+        "nodes": 10826,
+        "gate": {
+          "panel_s": 0.006,
+          "hierarchy_s": 0.004,
+          "aggregate_s": 0.105,
+          "forecast_s": 0.019,
+          "reconcile_s": 0.105,
+          "split_steps_s": 0.917,
+          "split_span_s": 0.056,
+          "total_s": 1.212
+        },
+        "ensemble": {
+          "forecast_s": 0.056,
+          "combine_s": 0.297,
+          "reconcile_s": 0.104,
+          "aci_span_s": 0.073,
+          "total_s": 0.53
+        },
+        "load_before": 2.3
+      },
+      {
+        "nodes": 10826,
+        "gate": {
+          "panel_s": 0.008,
+          "hierarchy_s": 0.006,
+          "aggregate_s": 0.129,
+          "forecast_s": 0.024,
+          "reconcile_s": 0.119,
+          "split_steps_s": 1.088,
+          "split_span_s": 0.056,
+          "total_s": 1.43
+        },
+        "ensemble": {
+          "forecast_s": 0.052,
+          "combine_s": 0.278,
+          "reconcile_s": 0.104,
+          "aci_span_s": 0.07,
+          "total_s": 0.503
+        },
+        "load_before": 2.25
+      },
+      {
+        "nodes": 10826,
+        "gate": {
+          "panel_s": 0.008,
+          "hierarchy_s": 0.004,
+          "aggregate_s": 0.133,
+          "forecast_s": 0.025,
+          "reconcile_s": 0.148,
+          "split_steps_s": 1.16,
+          "split_span_s": 0.07,
+          "total_s": 1.55
+        },
+        "ensemble": {
+          "forecast_s": 0.059,
+          "combine_s": 0.336,
+          "reconcile_s": 0.097,
+          "aci_span_s": 0.072,
+          "total_s": 0.563
+        },
+        "load_before": 2.67
+      },
+      {
+        "nodes": 10826,
+        "gate": {
+          "panel_s": 0.008,
+          "hierarchy_s": 0.004,
+          "aggregate_s": 0.107,
+          "forecast_s": 0.019,
+          "reconcile_s": 0.1,
+          "split_steps_s": 0.982,
+          "split_span_s": 0.07,
+          "total_s": 1.291
+        },
+        "ensemble": {
+          "forecast_s": 0.064,
+          "combine_s": 0.328,
+          "reconcile_s": 0.11,
+          "aci_span_s": 0.073,
+          "total_s": 0.575
+        },
+        "load_before": 1.93
+      }
+    ]
+  }
+}

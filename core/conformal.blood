@@ -1,0 +1,204 @@
+namespace calibre
+
+/// How far a truth is from its forecast, and the bounds that a threshold gives.
+@derive(Copy, Eq)
+pub enum Score {
+    /// `truth - point`: an upper bound only.
+    Signed,
+    /// `|truth - point|`: a symmetric band.
+    Absolute,
+}
+
+/// Forecast steps that a bound covers.
+@derive(Copy, Eq)
+pub enum Target {
+    /// One bound per step.
+    Step,
+    /// One bound on the total of the 1-based steps `first..=last`.
+    Span { first: u64, last: u64 },
+}
+
+/// Method that turns the known scores into the next threshold.
+@derive(Copy)
+pub enum Calibrator {
+    /// Conformal quantile of the last `window` finite scores.
+    Split { window: u64 },
+    /// Delayed adaptive conformal inference over the last `window` origins.
+    Adaptive { gamma: f64, window: u64 },
+}
+
+/// Bounds of `N` nodes, `C` target columns and `O` origins.
+///
+/// The five fields of a node lie next to each other: `cells` is `[N, 5, C, O]`. With
+/// `Target.Step`, `points` is empty: the forecast of a column is the forecast of its step.
+pub struct Bounds {
+    pub cells: Vec<f32>
+    pub points: Vec<f32>
+    pub count: u64
+    pub columns: u64
+    pub origins: u64
+}
+
+@derive(Copy, Eq)
+pub enum Field { Truth, Score, Threshold, Lower, Upper }
+
+const FIELDS: u64 = 5
+
+priv fn Field.index(f: Field) -> u64 {
+    match f {
+        .Truth => 0
+        .Score => 1
+        .Threshold => 2
+        .Lower => 3
+        .Upper => 4
+    }
+}
+
+/// Values `[C, O]` of one field of a node.
+pub fn Bounds.of(b: Bounds, node: u64, field: Field) -> [f32] {
+    let size = b.columns * b.origins
+    let at = (node * FIELDS + field.index()) * size
+    b.cells.view_of()[at..at + size]
+}
+
+/// Observations of a node at `origins[o] + step`, NaN outside its history.
+priv fn observe(p: Panel, node: u64, origins: [u64], step: u64, mut out: [f32]) {
+    let n = origins.len()
+    let from = origins[0] + step
+    let start = p.starts[node]
+    let row = p.row(node)
+    if origins[n - 1] - origins[0] == n - 1 && from >= start && from - start + n <= row.len() {
+        let _ = std.slice.copy_from(mut out, row[from - start..from - start + n])
+    } else {
+        for o in 0..n { out[o] = p.at(node, origins[o] + step) }
+    }
+}
+
+/// Sum over `steps` of the rows that `read` writes. NaN in one step makes the total NaN.
+priv fn total(mut out: [f32], first: u64, last: u64, read: (u64, mut [f32]) -> ()) {
+    let n = out.len()
+    let sum: Vec<f64> = Vec.filled<f64>(n, 0.0)
+    for step in first..=last {
+        read(step, mut out[0..n])
+        accumulate(mut sum.items.slice_mut(0, n), out)
+    }
+    for o in 0..n { out[o] = sum[o].to_f32() }
+}
+
+/// Buffers of one worker.
+priv struct Work {
+    ranks: Ranks
+    /// Rank by number of scores, for a level that does not move.
+    table: Vec<u64>
+    /// Scores of the current column.
+    scores: Vec<f32>
+}
+
+priv fn split(origins: [u64], lag: u64, window: u64, mut work: Work, mut out: [f32]) {
+    work.ranks.clear()
+    let known: u64 = 0
+    let oldest: u64 = 0
+    for o in 0..origins.len() {
+        while origins[known] + lag <= origins[o] {
+            let score = work.scores[known]
+            known += 1
+            if !score.is_finite() { continue }
+            if work.ranks.count() < window {
+                work.ranks.add(score)
+                continue
+            }
+            while !work.scores[oldest].is_finite() { oldest += 1 }
+            work.ranks.replace(work.scores[oldest], score)
+            oldest += 1
+        }
+        out[o] = work.ranks.pick(work.table[work.ranks.count()])
+    }
+}
+
+priv fn adaptive(origins: [u64], lag: u64, level: f64, gamma: f64, window: u64, mut work: Work, mut out: [f32]) {
+    work.ranks.clear()
+    let known: u64 = 0
+    let target = 1.0 - level
+    let alpha = target
+    for o in 0..origins.len() {
+        while origins[known] + lag <= origins[o] {
+            let score = work.scores[known]
+            if known >= window && work.scores[known - window].is_finite() { work.ranks.drop(work.scores[known - window]) }
+            if score.is_finite() {
+                work.ranks.add(score)
+                let miss: f64 = if score > out[known] { 1.0 } else { 0.0 }
+                alpha = alpha + gamma * (target - miss)
+            }
+            known += 1
+        }
+        out[o] = work.ranks.pick(conformal_rank(work.ranks.count(), 1.0 - alpha))
+    }
+}
+
+priv fn Calibrator.window(c: Calibrator) -> u64 {
+    match c {
+        .Split { window } => window
+        .Adaptive { window, .. } => window
+    }
+}
+
+/// Replay the calibration in real time: the bound of an origin reads only the targets that
+/// were complete at that origin.
+pub fn replay(f: Forecasts, truth: Panel, target: Target, level: f64, score: Score, method: Calibrator) -> Bounds needs { std.tasks.Tasks } fails { Invalid } {
+    check_origins(truth, f.origins)?
+    if truth.count() != f.count { fail Invalid { reason: "forecasts and truth must have the same nodes" } }
+    if !(level > 0.0 && level < 1.0) { fail Invalid { reason: "the level must be strictly between 0 and 1" } }
+    if method.window() == 0 { fail Invalid { reason: "the window must be at least 1" } }
+    if target is .Span { first, last } && (first == 0 || first > last || last > f.horizon) {
+        fail Invalid { reason: "a span needs 1 <= first <= last <= horizon" }
+    }
+    let n = f.origins.len()
+    let columns = if target is .Step { f.horizon } else { 1 }
+    let size = columns * n
+    let points: Vec<f32> = []
+    if target is .Span { first, last } {
+        points = Vec.filled<f32>(f.count * n, 0.0)
+        std.tasks.par_for_chunks_mut(mut points, n) { node, mut out =>
+            total(mut out, first, last) { step, mut row =>
+                let _ = std.slice.copy_from(mut row, f.block(node)[(step - 1) * n..step * n])
+            }
+        }
+    }
+    let capacity = std.num.min(method.window(), n)
+    let table: Vec<u64> = [conformal_rank(count, level) for count in 0..capacity + 1]
+    let cells: Vec<f32> = Vec.filled<f32>(f.count * FIELDS * size, 0.0)
+    std.tasks.par_for_chunks_mut(mut cells, FIELDS * size) { node, mut block =>
+        let work = Work { ranks: Ranks.new(capacity), table: table.clone(), scores: Vec.filled<f32>(n, 0.0) }
+        for c in 0..columns {
+            let truths = c * n
+            let scores = size + c * n
+            let limits = 2 * size + c * n
+            let point: [f32] = if target is .Step { f.block(node)[c * n..(c + 1) * n] } else { points.view_of()[node * n..(node + 1) * n] }
+            let lag = match target {
+                .Step => {
+                    observe(truth, node, f.origins, c + 1, mut block[truths..truths + n])
+                    c + 1
+                }
+                .Span { first, last } => {
+                    total(mut block[truths..truths + n], first, last) { step, mut row => observe(truth, node, f.origins, step, mut row) }
+                    last
+                }
+            }
+            for o in 0..n {
+                let error = block[truths + o] - point[o]
+                work.scores[o] = if score is .Absolute { std.f32.abs(error) } else { error }
+            }
+            let _ = std.slice.copy_from(mut block[scores..scores + n], work.scores)
+            match method {
+                .Split { window } => split(f.origins, lag, window, mut work, mut block[limits..limits + n])
+                .Adaptive { gamma, window } => adaptive(f.origins, lag, level, gamma, window, mut work, mut block[limits..limits + n])
+            }
+            for o in 0..n {
+                let threshold = block[limits + o]
+                block[3 * size + c * n + o] = if score is .Absolute { point[o] - threshold } else if point[o].is_nan() { std.f32.NAN } else { std.f32.NEG_INFINITY }
+                block[4 * size + c * n + o] = point[o] + threshold
+            }
+        }
+    }
+    Bounds { cells: move cells, points: move points, count: f.count, columns, origins: n }
+}

@@ -1,0 +1,7 @@
+/// Runs the core on random cases that `python/fuzz.py` writes, to compare them with calibre.
+Package {
+    name: "cases"
+    entry: "cases.main"
+    caps: [.Fs, .Env, .Stdio, .Scheduler]
+    deps: [Dep { name: "calibre", caps: [] }]
+}

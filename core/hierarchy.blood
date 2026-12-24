@@ -1,0 +1,176 @@
+namespace calibre
+
+/// Nodes with their bottom series: the `bottoms` series first, then the aggregates.
+///
+/// Node `n` sums the series `members[indptr[n]..indptr[n + 1]]`, in increasing order.
+pub struct Hierarchy {
+    pub nodes: Vec<str>
+    pub level: Vec<u32>
+    pub indptr: Vec<u64>
+    pub members: Vec<u32>
+    pub bottoms: u64
+}
+
+/// One attribute of the series, such as their store.
+pub struct Attribute {
+    pub name: str
+    pub values: Vec<str>
+}
+
+/// Distinct values of an attribute in increasing order, and the rank of each series' value.
+priv struct Factor {
+    names: Vec<str>
+    codes: Vec<u32>
+}
+
+priv fn factorize(values: [str]) -> Factor {
+    let found: Map<str, u32> = Map.new()
+    let codes: Vec<u32> = Vec.with_capacity(values.len())
+    for value in values {
+        let next = found.len().to_u32()
+        let code = found.lookup(value) ?? next
+        if code == next { found.insert(value.clone(), next) }
+        codes.push(code)
+    }
+    let names: Vec<str> = found.keys_view().to_vec()
+    names.sort()
+    let rank: Vec<u32> = Vec.filled<u32>(names.len(), 0)
+    for i in 0..names.len() {
+        let code = found.lookup(names[i]) ?? 0
+        rank[code.to_u64()] = i.to_u32()
+    }
+    Factor { names: move names, codes: [rank[c.to_u64()] for c in codes] }
+}
+
+pub fn Hierarchy.count(h: Hierarchy) -> u64 { h.nodes.len() }
+
+pub fn Hierarchy.children(h: Hierarchy, node: u64) -> [u32] { h.members.view_of()[h.indptr[node]..h.indptr[node + 1]] }
+
+/// Aggregates of each level, plus `total` when `include_total`. A level crosses the attributes
+/// at the given positions. An aggregate that sums the same series as an earlier node is dropped.
+pub fn Hierarchy.from_attributes(
+    series: [str],
+    attributes: [Attribute],
+    levels: [Vec<u64>],
+    include_total: bool,
+) -> Hierarchy fails { Invalid } {
+    let n = series.len()
+    if n == 0 { fail Invalid { reason: "a hierarchy needs a bottom series" } }
+    for a in attributes {
+        if a.values.len() != n { fail Invalid { reason: "an attribute must have one value per series" } }
+    }
+    let total = include_total && n > 1
+    let factors: Vec<Factor> = [factorize(a.values) for a in attributes]
+    let h = Hierarchy {
+        nodes: series.to_vec()
+        level: Vec.filled<u32>(n, 0)
+        indptr: [i for i in 0..n + 1]
+        members: [i.to_u32() for i in 0..n]
+        bottoms: n
+    }
+    let seen: Set<Vec<u32>> = Set.new()
+    let next: u32 = 1
+    let keys: Vec<u64> = Vec.filled<u64>(n, 0)
+    for columns in levels {
+        if columns.len() == 0 { fail Invalid { reason: "a level needs an attribute" } }
+        for i in 0..n {
+            let key: u64 = 0
+            for c in columns { key = key * factors[c].names.len() + factors[c].codes[i].to_u64() }
+            // The series breaks ties, so the members of a group stay in order.
+            keys[i] = (key << 32) | i
+        }
+        std.slice.sort_u64(mut keys.items.slice_mut(0, n))
+        let added = false
+        let from: u64 = 0
+        while from < n {
+            let group = keys[from] >> 32
+            let to = from
+            while to < n && keys[to] >> 32 == group { to += 1 }
+            let size = to - from
+            let sums: Vec<u32> = [(keys[i] & 0xffff_ffff).to_u32() for i in from..to]
+            from = to
+            if size == 1 || (total && size == n) || seen.contains(sums) { continue }
+            h.nodes.push(node_name(attributes, factors, columns, group))
+            h.level.push(next)
+            h.members.append_copy(sums)
+            h.indptr.push(h.members.len())
+            seen.insert(move sums)
+            added = true
+        }
+        if added { next += 1 }
+    }
+    if total {
+        h.nodes.push("total")
+        h.level.push(next)
+        for i in 0..n { h.members.push(i.to_u32()) }
+        h.indptr.push(h.members.len())
+    }
+    if !unique(h.nodes) { fail Invalid { reason: "node labels must be unique" } }
+    h
+}
+
+/// `column=value` for each column of a level, joined with `/`.
+priv fn node_name(attributes: [Attribute], factors: [Factor], columns: [u64], group: u64) -> str {
+    let parts: Vec<str> = []
+    let rest = group
+    for i in 0..columns.len() {
+        let c = columns[columns.len() - 1 - i]
+        let size = factors[c].names.len()
+        parts.push("${attributes[c].name}=${factors[c].names[rest % size]}")
+        rest = rest / size
+    }
+    parts.reverse()
+    std.text.join(parts, "/")
+}
+
+/// Add `x` to the running float64 sum.
+@inline
+priv fn accumulate(mut sum: [f64], x: [f32]) {
+    let n = x.len()
+    let to = std.slice.len(sum)
+    assert to == n
+    for i in 0..n { sum[i] += x[i].to_f64() }
+}
+
+/// Histories of every node: the sum of its series, from the first to the last observation of
+/// any of them. A series counts as 0 outside its own observations.
+pub fn Hierarchy.aggregate(h: Hierarchy, p: Panel) -> Panel needs { std.tasks.Tasks } fails { Invalid } {
+    if !p.series.view_of().eq(h.nodes.view_of()[0..h.bottoms]) {
+        fail Invalid { reason: "panel series must match the bottom nodes in order" }
+    }
+    let n = h.count()
+    let periods = p.periods
+    let dense: Vec<f32> = Vec.filled<f32>(n * periods, 0.0)
+    std.tasks.par_for_chunks_mut(mut dense, periods) { node, mut row =>
+        if node < h.bottoms {
+            let _ = std.slice.copy_from(mut row[p.starts[node]..p.starts[node] + p.row(node).len()], p.row(node))
+        } else {
+            let sum: Vec<f64> = Vec.filled<f64>(periods, 0.0)
+            for s in h.children(node) {
+                let x = p.row(s.to_u64())
+                let a = p.starts[s.to_u64()]
+                accumulate(mut sum.items.slice_mut(a, a + x.len()), x)
+            }
+            for t in 0..periods { row[t] = sum[t].to_f32() }
+        }
+    }
+    let starts: Vec<u64> = Vec.with_capacity(n)
+    let indptr: Vec<u64> = [0]
+    for node in 0..n {
+        let first = periods
+        let end: u64 = 0
+        for s in h.children(node) {
+            let i = s.to_u64()
+            first = std.num.min(first, p.starts[i])
+            end = std.num.max(end, p.starts[i] + p.indptr[i + 1] - p.indptr[i])
+        }
+        starts.push(first)
+        indptr.push(indptr[node] + end - first)
+    }
+    if indptr[n] < dense.len() {
+        // Some nodes do not span the calendar: close the gaps.
+        for node in 0..n { std.slice.copy_within(mut dense.items.slice_mut(0, n * periods), indptr[node], node * periods + starts[node], indptr[node + 1] - indptr[node]) }
+        dense.truncate(indptr[n])
+    }
+    Panel { series: h.nodes.clone(), periods, data: move dense, indptr: move indptr, starts: move starts }
+}

@@ -1,0 +1,3 @@
+/// Array core of calibre: panel, hierarchy, forecasts, reconciliation, conformal bounds.
+/// It reads no file, clock or environment.
+Package { name: "calibre", caps: [], test_caps: [.Scheduler] }

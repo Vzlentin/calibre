@@ -1,0 +1,7 @@
+/// The M5 scale benchmark of calibre, on the Blood core.
+Package {
+    name: "m5"
+    entry: "m5.main"
+    caps: [.Fs, .Env, .Stdio, .Scheduler]
+    deps: [Dep { name: "calibre", caps: [] }]
+}

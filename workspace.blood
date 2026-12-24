@@ -1,0 +1,1 @@
+Workspace { members: ["core", "m5", "cases"], toolchain: "0.0.22" }

@@ -1,0 +1,88 @@
+namespace calibre
+
+/// An input that breaks a rule of the array core.
+@derive(Eq, Show)
+pub struct Invalid { pub reason: str }
+
+/// Series histories of different lengths on one calendar, stored end to end.
+///
+/// Series `s` is `data[indptr[s]..indptr[s + 1]]` and its first observation is at period
+/// `starts[s]`. `Panel.new` is the only way in, so every other function trusts the arrays.
+pub struct Panel {
+    pub series: Vec<str>
+    pub periods: u64
+    pub data: Vec<f32>
+    pub indptr: Vec<u64>
+    pub starts: Vec<u64>
+}
+
+priv fn unique(names: [str]) -> bool {
+    let seen = Set.new<str>()
+    for name in names {
+        if !seen.insert(name.clone()) { return false }
+    }
+    true
+}
+
+/// Largest magnitude bits of `xs`. Infinity is `0x7f80_0000` and every NaN is above it.
+priv fn largest_bits(xs: [f32]) -> u32 {
+    let worst: u32 = 0
+    for x in xs {
+        let bits = x.to_bits() & 0x7fff_ffff
+        worst = if bits > worst { bits } else { worst }
+    }
+    worst
+}
+
+/// True when a value of `xs` is NaN.
+pub fn has_nan(xs: [f32]) -> bool { largest_bits(xs) > 0x7f80_0000 }
+
+pub fn Panel.new(
+    move series: Vec<str>,
+    periods: u64,
+    move data: Vec<f32>,
+    move indptr: Vec<u64>,
+    move starts: Vec<u64>,
+) -> Panel fails { Invalid } {
+    let n = series.len()
+    if n == 0 || periods == 0 { fail Invalid { reason: "a panel needs a series and a period" } }
+    if indptr.len() != n + 1 || indptr[0] != 0 || indptr[n] != data.len() || starts.len() != n {
+        fail Invalid { reason: "indptr and starts must delimit every series" }
+    }
+    for s in 0..n {
+        if indptr[s + 1] <= indptr[s] { fail Invalid { reason: "each series needs an observation" } }
+        if starts[s] + (indptr[s + 1] - indptr[s]) > periods { fail Invalid { reason: "a series runs past the calendar" } }
+    }
+    if !unique(series) { fail Invalid { reason: "series ids must be unique" } }
+    if largest_bits(data) >= 0x7f80_0000 { fail Invalid { reason: "panel values must be finite" } }
+    Panel { series: move series, periods, data: move data, indptr: move indptr, starts: move starts }
+}
+
+pub fn Panel.count(p: Panel) -> u64 { p.series.len() }
+
+/// Observations of series `s`.
+pub fn Panel.row(p: Panel, s: u64) -> [f32] { p.data.view_of()[p.indptr[s]..p.indptr[s + 1]] }
+
+/// Number of observations of series `s` up to and including the period `origin`.
+pub fn Panel.visible(p: Panel, s: u64, origin: u64) -> u64 {
+    let start = p.starts[s]
+    if origin < start { 0 } else { std.num.min(origin + 1 - start, p.indptr[s + 1] - p.indptr[s]) }
+}
+
+/// Value of a series at a period, NaN outside its observations.
+@inline
+pub fn Panel.at(p: Panel, s: u64, period: u64) -> f32 {
+    let start = p.starts[s]
+    let from = p.indptr[s]
+    if period < start || period - start >= p.indptr[s + 1] - from { std.f32.NAN } else { p.data[from + period - start] }
+}
+
+/// Origins must be strictly increasing periods of the calendar.
+pub fn check_origins(p: Panel, origins: [u64]) fails { Invalid } {
+    if origins.len() == 0 { fail Invalid { reason: "at least one origin is needed" } }
+    for o in 0..origins.len() {
+        if origins[o] >= p.periods || (o > 0 && origins[o] <= origins[o - 1]) {
+            fail Invalid { reason: "origins must be strictly increasing periods of the panel" }
+        }
+    }
+}

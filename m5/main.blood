@@ -1,0 +1,130 @@
+namespace m5
+
+// Wall time of the calibre pipeline on M5, stage by stage, as `benchmarks/m5/runner.py` does it.
+
+const FIRST_ORIGIN: u64 = 1849
+const ORIGINS: u64 = 64
+const HORIZON: u64 = 28
+const SEASON: u64 = 7
+const WINDOW: u64 = 28
+const LEVEL: f64 = 0.9
+
+/// The ten aggregate levels, as positions in item, dept, cat, store, state.
+priv fn levels() -> Vec<Vec<u64>> { [[4], [3], [2], [1], [4, 2], [4, 1], [3, 2], [3, 1], [0], [0, 4]] }
+
+/// Seconds of each stage, in order.
+priv struct Clock {
+    last: u64
+    lines: Vec<str>
+    total: f64
+}
+
+priv fn Clock.start() -> Clock { Clock { last: std.perf.now_ns(), lines: [], total: 0.0 } }
+
+priv fn milliseconds(seconds: f64) -> str {
+    let ms = (seconds * 1000.0).round().to_u64()
+    let rest = ms % 1000
+    "${ms / 1000}.${if rest < 100 { "0" } else { "" }}${if rest < 10 { "0" } else { "" }}${rest}"
+}
+
+priv fn Clock.lap(mut c: Clock, name: str) {
+    let now = std.perf.now_ns()
+    let seconds = (now - c.last).to_f64() / 1e9
+    c.lines.push("    \"${name}\": ${milliseconds(seconds)}")
+    c.total += seconds
+    c.last = std.perf.now_ns()
+}
+
+priv fn Clock.report(c: Clock, name: str) -> str {
+    "  \"${name}\": {\n${std.text.join(c.lines, ",\n")},\n    \"total_s\": ${milliseconds(c.total)}\n  }"
+}
+
+priv fn dump(dir: str, name: str, parts: Vec<f32>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.bytes.Bytes.with_capacity(parts.len() * 4)
+    for x in parts { bytes.push_u32_le(x.to_bits()) }
+    std.sys.Fs.write("${dir}/${name}.f32", std.bytes.Bytes.into_vec(move bytes))?
+}
+
+priv fn dump_bounds(dir: str, name: str, b: calibre.Bounds) needs { std.sys.Fs } fails { std.sys.IoError } {
+    dump_field(dir, "${name}_truth", b, .Truth)?
+    dump_field(dir, "${name}_score", b, .Score)?
+    dump_field(dir, "${name}_threshold", b, .Threshold)?
+    dump_field(dir, "${name}_lower", b, .Lower)?
+    dump_field(dir, "${name}_upper", b, .Upper)?
+}
+
+priv fn dump_field(dir: str, name: str, b: calibre.Bounds, field: calibre.Field) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let all: Vec<f32> = Vec.with_capacity<f32>(b.count * b.columns * b.origins)
+    for node in 0..b.count { all.append_copy(b.of(node, field).to_vec()) }
+    dump(dir, name, all)?
+}
+
+/// Run both workloads and return the JSON report.
+priv fn run(move sales: Sales, out: Option<str>) -> str needs { std.tasks.Tasks, std.sys.Fs } fails { calibre.Invalid, std.sys.IoError } {
+    let Sales { series, attributes, values, days } = move sales
+    let n = series.len()
+    let origins: Vec<u64> = [FIRST_ORIGIN + o for o in 0..ORIGINS]
+
+    let gate = Clock.start()
+    let panel = calibre.Panel.new(move series, days, move values, [s * days for s in 0..n + 1], Vec.filled<u64>(n, 0))?
+    gate.lap("panel_s")
+    let hierarchy = calibre.Hierarchy.from_attributes(panel.series, attributes, levels(), true)?
+    gate.lap("hierarchy_s")
+    let truth = hierarchy.aggregate(panel)?
+    gate.lap("aggregate_s")
+    let naive = calibre.Model.SeasonalNaive { season: SEASON }
+    let base = naive.forecast(panel, origins, HORIZON)?
+    gate.lap("forecast_s")
+    let coherent = calibre.bottom_up(base, hierarchy)?
+    gate.lap("reconcile_s")
+    let steps = calibre.replay(coherent, truth, .Step, LEVEL, .Absolute, .Split { window: WINDOW })?
+    gate.lap("split_steps_s")
+    let span = calibre.replay(coherent, truth, .Span { first: 1, last: 7 }, LEVEL, .Signed, .Split { window: WINDOW })?
+    gate.lap("split_span_s")
+    if out is .Some(dir) {
+        dump(dir, "truth", truth.data)?
+        dump(dir, "coherent", coherent.points)?
+        dump_bounds(dir, "steps", steps)?
+        dump_bounds(dir, "span", span)?
+    }
+
+    let ensemble = Clock.start()
+    let average = calibre.Model.WindowAverage { window: WINDOW }
+    let models: Vec<calibre.Forecasts> = [average.forecast(panel, origins, HORIZON)?, naive.forecast(panel, origins, HORIZON)?]
+    ensemble.lap("forecast_s")
+    let weights = calibre.ExpWeights { eta: 1.0, window: WINDOW, max_weight: 0.8 }
+    let mixed = weights.combine(models, panel, Vec.filled<u32>(n, 0))?
+    ensemble.lap("combine_s")
+    let whole = calibre.bottom_up(mixed, hierarchy)?
+    ensemble.lap("reconcile_s")
+    let aci = calibre.replay(whole, truth, .Span { first: 1, last: 7 }, LEVEL, .Signed, .Adaptive { gamma: 0.05, window: WINDOW })?
+    ensemble.lap("aci_span_s")
+    if out is .Some(dir) {
+        dump(dir, "mixed", whole.points)?
+        dump_bounds(dir, "aci", aci)?
+    }
+    "{\n  \"nodes\": ${hierarchy.count()},\n${gate.report("gate")},\n${ensemble.report("ensemble")}\n}\n"
+}
+
+/// `m5 SOURCE [KEEP] [DUMP]`: the M5 CSV folder, keep every KEEP-th series (1 is all of
+/// them), and a folder for the raw float32 outputs.
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let args = std.os.args()
+    if args.len() == 0 {
+        std.sys.Stdio.eprintln("usage: m5 SOURCE [KEEP] [DUMP]")
+        return 2
+    }
+    let keep = if args.len() > 1 { std.num.parse_u64(args[1]) ?? 1 } else { 1 }
+    let out: Option<str> = if args.len() > 2 { .Some(args[2].clone()) } else { .None }
+    try {
+        let text = std.sys.Fs.read("${args[0]}/sales_train_evaluation.csv")?
+        let sales = parse_sales(text, std.num.max(keep, 1))?
+        text = []
+        provide { std.tasks.PoolTasks } { std.sys.Stdio.write_out(run(move sales, out)?)? }
+        0
+    } catch {
+        BadTable { line } => { std.sys.Stdio.eprintln("m5: line ${line} is not a sales row"); 1 }
+        calibre.Invalid { reason } => { std.sys.Stdio.eprintln("m5: ${reason}"); 1 }
+        std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("m5: ${path}: ${kind}"); 1 }
+    }
+}

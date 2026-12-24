@@ -1,0 +1,38 @@
+namespace calibre
+
+/// Coherent forecasts of every node: each aggregate is the sum of its bottom series.
+///
+/// A node sums the bottoms that have a forecast. It is NaN only when none has one.
+pub fn bottom_up(f: Forecasts, h: Hierarchy) -> Forecasts needs { std.tasks.Tasks } fails { Invalid } {
+    if f.count != h.bottoms { fail Invalid { reason: "bottom-up needs the forecasts of every bottom series" } }
+    let size = f.horizon * f.origins.len()
+    let missing = has_nan(f.points)
+    let points: Vec<f32> = Vec.filled<f32>(h.count() * size, 0.0)
+    std.tasks.par_for_chunks_mut(mut points, size) { node, mut out =>
+        if node < h.bottoms {
+            let _ = std.slice.copy_from(mut out, f.block(node))
+        } else if missing {
+            sum_known(f, h.children(node), mut out)
+        } else {
+            let sum: Vec<f64> = Vec.filled<f64>(size, 0.0)
+            for s in h.children(node) { accumulate(mut sum.items.slice_mut(0, size), f.block(s.to_u64())) }
+            for i in 0..size { out[i] = sum[i].to_f32() }
+        }
+    }
+    Forecasts { points: move points, count: h.count(), horizon: f.horizon, origins: f.origins.clone() }
+}
+
+priv fn sum_known(f: Forecasts, children: [u32], mut out: [f32]) {
+    for i in 0..out.len() {
+        let sum: f64 = 0.0
+        let known = false
+        for s in children {
+            let x = f.block(s.to_u64())[i]
+            if !x.is_nan() {
+                sum += x.to_f64()
+                known = true
+            }
+        }
+        out[i] = if known { sum.to_f32() } else { std.f32.NAN }
+    }
+}

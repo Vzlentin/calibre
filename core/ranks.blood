@@ -1,0 +1,76 @@
+namespace calibre
+
+/// Exact conformal rank `ceil(level * (count + 1))` in 1-based order.
+/// It is 0 for `level <= 0`, and `count + 1` (no finite bound) for `level >= 1`.
+pub fn conformal_rank(count: u64, level: f64) -> u64 {
+    if level >= 1.0 { return count + 1 }
+    if level <= 0.0 { return 0 }
+    // The slack removes float drift: 5/6 of 6 scores is rank 5, not 6.
+    (level * (count + 1).to_f64() - 1e-12).ceil().to_u64()
+}
+
+/// The last scores of one row in increasing order. It slides without a new sort.
+pub struct Ranks {
+    priv x: Vec<f32>
+    priv count: u64
+}
+
+pub fn Ranks.new(capacity: u64) -> Ranks { Ranks { x: Vec.filled<f32>(capacity + 1, 0.0), count: 0 } }
+
+pub fn Ranks.clear(mut r: Ranks) { r.count = 0 }
+
+pub fn Ranks.count(r: Ranks) -> u64 { r.count }
+
+/// How many held scores are below `score`. A plain count has no branch to predict.
+@inline
+priv fn below(x: [f32], score: f32) -> u64 {
+    let n: u32 = 0
+    for v in x { n += if v < score { 1 } else { 0 } }
+    n.to_u64()
+}
+
+/// Add a finite score.
+pub fn Ranks.add(mut r: Ranks, score: f32) {
+    let n = r.count
+    let at = below(r.x.view_of()[0..n], score)
+    std.slice.copy_within(mut r.x.items.slice_mut(0, n + 1), at + 1, at, n - at)
+    r.x[at] = score
+    r.count = n + 1
+}
+
+/// Remove a score that is held.
+pub fn Ranks.drop(mut r: Ranks, score: f32) {
+    let n = r.count
+    let at = below(r.x.view_of()[0..n], score)
+    std.slice.copy_within(mut r.x.items.slice_mut(0, n), at, at + 1, n - at - 1)
+    r.count = n - 1
+}
+
+/// Exchange a held score for a new one: only the scores between the two move.
+pub fn Ranks.replace(mut r: Ranks, old: f32, new: f32) {
+    let n = r.count
+    let x = r.x.items.slice_mut(0, n)
+    let from = below(x, old)
+    let to = below(x, new)
+    if to > from {
+        // `old` leaves, so the scores up to `new` move one place down.
+        for i in from..to - 1 { x[i] = x[i + 1] }
+        x[to - 1] = new
+    } else {
+        let i = from
+        while i > to {
+            x[i] = x[i - 1]
+            i -= 1
+        }
+        x[to] = new
+    }
+}
+
+/// The score of a 1-based rank: `-inf` for rank 0, `+inf` past the last score.
+pub fn Ranks.pick(r: Ranks, rank: u64) -> f32 {
+    if r.count == 0 || rank > r.count { return std.f32.INFINITY }
+    if rank == 0 { std.f32.NEG_INFINITY } else { r.x[rank - 1] }
+}
+
+/// The largest score held.
+pub fn Ranks.largest(r: Ranks) -> f32 { r.x[r.count - 1] }

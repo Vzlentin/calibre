@@ -1,11 +1,12 @@
-.venv/
-.ruff_cache/
-.ty_cache/
-__pycache__/
-*.py[cod]
-*.egg-info/
-build/
+.blood/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
 dist/
-# Downloaded datasets and generated benchmark artifacts must stay local.
-/data/
-/results/electricity_notebook/
+__pycache__/
+m5bench
+casesbin
