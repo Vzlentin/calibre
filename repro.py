@@ -6,6 +6,7 @@
     ./repro.py fuzz             random small cases, both programs, every stage
     ./repro.py same             M5, both programs, every output value by value
     ./repro.py time             M5, alternating timed runs, written to results/
+    ./repro.py censored         the calibrators for censored sales: random cases, then M5
 
 `build` needs `blood` 0.0.22. The other steps also need `uv` and a checkout of the Python calibre
 that has `ExpWeights` and `RollingSplit` (`--calibre`), which is not public yet. It downloads the M5 files once.
@@ -86,6 +87,21 @@ class Repro:
         if name == "python":
             return self.python("m5.py", self.data, self.keep, *extra)
         return [str(HERE / "m5bench"), str(self.data), str(self.keep), *extra]
+
+    def censored(self) -> None:
+        self.run("blood", "build", "cases.censored", "-o", "./censoredbin")
+        self.run("blood", "build", "m5.censored", "-o", "./m5censored")
+        self.run(*self.python("fuzz_censored.py", HERE / "censoredbin", self.cases, time.time_ns() % 2**32))
+        self.fetch()
+        # calibre needs minutes here, so the values are compared on a part of M5 and Blood is timed on all of it.
+        with tempfile.TemporaryDirectory() as folder:
+            outs = {name: Path(folder) / name for name in ("python", "blood")}
+            for out in outs.values():
+                out.mkdir()
+            self.run(*self.python("m5_censored.py", self.data, 32, outs["python"]))
+            self.run(HERE / "m5censored", self.data, 32, outs["blood"])
+            self.run(*self.python("compare.py", outs["python"], outs["blood"]))
+        self.run(HERE / "m5censored", self.data, 1)
 
     def check_memory(self, *names: str) -> None:
         need = max(PEAK_GB[name] for name in names) / self.keep + 0.3
@@ -182,11 +198,12 @@ def slug(name: str) -> str:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("step", choices=("all", "build", "fuzz", "same", "time"))
+    parser.add_argument("step", choices=("all", "build", "fuzz", "same", "time", "censored"))
     parser.add_argument("--keep", type=int, default=8, help="take every KEEP-th series (default 8, 1 is all of M5)")
     parser.add_argument("--runs", type=int, default=5, help="timed runs of each program")
     parser.add_argument("--cases", type=int, default=1000, help="random cases of the fuzzer")
-    parser.add_argument("--calibre", type=Path, default=Path("~/Dev/calibre"))
+    parser.add_argument("--calibre", type=Path, default=Path(os.environ.get("CALIBRE_PYTHON", "~/Dev/calibre")),
+                        help="checkout of the Python calibre (default $CALIBRE_PYTHON)")
     parser.add_argument("--data", type=Path, default=Path("~/data/m5"))
     parser.add_argument("--force", action="store_true", help="run on battery or with little memory")
     args = parser.parse_args()
