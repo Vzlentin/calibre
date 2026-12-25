@@ -1,0 +1,111 @@
+namespace calibre
+
+/// Smallest unit of the widths of a node.
+const LEAST_WIDTH: f64 = 1e-8
+
+/// Buffers of the Bellman recursion, for `G` candidates per column.
+priv struct Stage {
+    /// Probabilities `[G]` of the candidates.
+    probs: Vec<f64>
+    /// Scaled candidates `[C, G]` of a group, and the mass of its law above each one.
+    theta: Vec<f64>
+    tail: Vec<f64>
+    /// Width `[C, G]` of the bounds of one node.
+    width: Vec<f64>
+    /// Cost to go after each number of misses.
+    value: Vec<f64>
+}
+
+priv fn new_stage(method: CensoredMethod, columns: u64) -> Stage {
+    let grid = if method is .Bellman { grid, .. } { grid } else { 0 }
+    let first = 1.0 / (grid + 1).to_f64()
+    let last = grid.to_f64() / (grid + 1).to_f64()
+    let step = (last - first) / (std.num.max(grid, 2) - 1).to_f64()
+    Stage {
+        probs: [first + g.to_f64() * step for g in 0..grid]
+        theta: Vec.filled<f64>(columns * grid, 0.0)
+        tail: Vec.filled<f64>(columns * grid, 0.0)
+        width: Vec.filled<f64>(columns * grid, 0.0)
+        value: Vec.filled<f64>(columns + 1, 0.0)
+    }
+}
+
+/// Width of the bounds of `point` at `threshold`. A one-sided bound costs its excess.
+@inline
+priv fn bound_width(point: f64, threshold: f64, score: Score) -> f64 {
+    let upper = point + threshold
+    let width = if score is .Absolute { upper - (point - threshold) } else { std.f64.max(upper - point, 0.0) }
+    if point.is_finite() && width.is_finite() { width } else { 0.0 }
+}
+
+/// The candidate that starts the cheapest path over `stages` columns, from column `c`.
+///
+/// Each stage costs the weighted width of its bound, in units of the median width of column `c`,
+/// and misses with the tail mass of its candidate. The path ends with `lambda * max(misses / stages - alpha, 0)`.
+priv fn cheapest(mut s: Stage, c: u64, stages: u64, weight: f64, lambda: f64, alpha: f64) -> u64 {
+    let grid = s.probs.len()
+    // The candidates increase, and so do the widths: the median is in the middle.
+    let first = s.width.view_of()[c * grid..(c + 1) * grid]
+    let middle = if grid % 2 == 1 { first[grid / 2] } else { (first[grid / 2 - 1] + first[grid / 2]) / 2.0 }
+    let unit = std.f64.max(middle, LEAST_WIDTH)
+    for misses in 0..=stages { s.value[misses] = lambda * std.f64.max(misses.to_f64() / stages.to_f64() - alpha, 0.0) }
+    let best: u64 = 0
+    let h = stages
+    while h > 0 {
+        h -= 1
+        let from = (c + h) * grid
+        // Only `0..=h` misses can happen before stage `h`.
+        for misses in 0..=h {
+            let hit = s.value[misses]
+            let miss = s.value[misses + 1]
+            let low = std.f64.INFINITY
+            for g in 0..grid {
+                let tail = s.tail[from + g]
+                let cost = weight * s.width[from + g] / unit + tail * miss + (1.0 - tail) * hit
+                if cost < low {
+                    low = cost
+                    if h == 0 { best = g }
+                }
+            }
+            s.value[misses] = low
+        }
+    }
+    best
+}
+
+/// Bellman conformal inference: thresholds `[M, C, O]` of the members. The steering holds the
+/// price of a miss, lambda, and learns from column 0 only.
+priv fn plan(r: Replayed, who: Members, window: u64, score: Score, lookahead: u64, lambda_max: f64, cost_weights: [f64], mut tracks: Vec<Track>, mut s: Steering, mut stage: Stage, mut out: [f32]) {
+    let n = r.origins.len()
+    let grid = stage.probs.len()
+    for o in 0..n {
+        for c in 0..r.columns {
+            mature(mut tracks[c], mut s, r, who, window, o, c == 0)
+            if tracks[c].law.count() == 0 { continue }
+            tracks[c].law.candidates(stage.probs, mut stage.theta.items.slice_mut(c * grid, (c + 1) * grid), mut stage.tail.items.slice_mut(c * grid, (c + 1) * grid))
+        }
+        for i in 0..who.nodes.len() {
+            let node = who.nodes[i]
+            let lambda = s.state[state_of(who, i)]
+            for c in 0..r.columns {
+                let point = point_row(r, node, c)[o].to_f64()
+                let kappa = tracks[c].kappa[i * n + o]
+                for g in c * grid..(c + 1) * grid { stage.width[g] = bound_width(point, kappa * stage.theta[g], score) }
+            }
+            for c in 0..r.columns {
+                // A column counts while it and every column before it has a score.
+                let stages: u64 = 0
+                while stages < lookahead && c + stages < r.columns && tracks[c + stages].law.count() > 0 { stages += 1 }
+                let at = (i * r.columns + c) * n + o
+                if stages == 0 {
+                    out[at] = std.f32.INFINITY
+                    continue
+                }
+                let best = if lambda >= lambda_max { grid - 1 } else { cheapest(mut stage, c, stages, cost_weights[node], lambda, 1.0 - r.levels[node]) }
+                let theta = stage.theta[c * grid + best]
+                if c == 0 { s.issued[i * n + o] = theta }
+                out[at] = (tracks[c].kappa[i * n + o] * theta).to_f32()
+            }
+        }
+    }
+}

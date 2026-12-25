@@ -14,23 +14,50 @@ pub enum Score {
 pub enum Target {
     /// One bound per step.
     Step,
-    /// One bound on the total of the 1-based steps `first..=last`.
-    Span { first: u64, last: u64 },
+    /// Bounds on totals: column `c` sums the 1-based steps `first + c..=last + c`.
+    Span { first: u64, last: u64, columns: u64 = 1 },
+}
+
+/// First and last step that a column covers.
+priv fn covered(t: Target, c: u64) -> (u64, u64) {
+    match t {
+        .Step => (c + 1, c + 1)
+        .Span { first, last, .. } => (first + c, last + c)
+    }
 }
 
 /// Method that turns the known scores into the next threshold.
-@derive(Copy)
 pub enum Calibrator {
     /// Conformal quantile of the last `window` finite scores.
     Split { window: u64 },
     /// Delayed adaptive conformal inference over the last `window` origins.
     Adaptive { gamma: f64, window: u64 },
+    /// A method for censored sales, over a law of the scores.
+    Censored { law: Law, method: CensoredMethod },
+}
+
+/// Method that turns a law of the scores into the next threshold.
+pub enum CensoredMethod {
+    /// Conformal quantile of a Kaplan-Meier law. With `cap`, the largest known score of the law
+    /// replaces an infinite threshold.
+    KmSplit { cap: bool },
+    /// Delayed adaptive conformal inference on a Kaplan-Meier law.
+    KmAdaptive { gamma: f64, cap: bool },
+    /// A threshold that moves by `gamma * (loss - target risk)`. The target risk is one minus the
+    /// level, unless `target_risk` replaces it.
+    Risk { loss: Loss, gamma: f64, target_risk: Option<f64> },
+    /// Bellman conformal inference: at each origin, the cheapest thresholds over `lookahead`
+    /// columns, among `grid` candidates. A miss costs lambda, which starts at `lambda_init` and
+    /// moves with the misses of column 0. From `lambda_max` on, the largest candidate wins. A
+    /// larger cost weight, one per node, gives tighter bounds.
+    Bellman { gamma: f64, lookahead: u64, grid: u64, lambda_init: f64, lambda_max: f64, cost_weights: Vec<f64> },
 }
 
 /// Bounds of `N` nodes, `C` target columns and `O` origins.
 ///
 /// The five fields of a node lie next to each other: `cells` is `[N, 5, C, O]`. With
-/// `Target.Step`, `points` is empty: the forecast of a column is the forecast of its step.
+/// `Target.Step`, `points` is empty: the forecast of a column is the forecast of its step. With a
+/// span, `points` is `[N, C, O]`.
 pub struct Bounds {
     pub cells: Vec<f32>
     pub points: Vec<f32>
@@ -135,54 +162,120 @@ priv fn adaptive(origins: [u64], lag: u64, level: f64, gamma: f64, window: u64, 
     }
 }
 
-priv fn Calibrator.window(c: Calibrator) -> u64 {
-    match c {
-        .Split { window } => window
-        .Adaptive { window, .. } => window
+/// Refuse the settings of a method that do not fit `count` nodes or the score.
+priv fn Calibrator.check(m: Calibrator, count: u64, score: Score) fails { Invalid } {
+    match m {
+        .Split { window } | .Adaptive { window, .. } => {
+            if window == 0 { fail Invalid { reason: "the window must be at least 1" } }
+        }
+        .Censored { law, method } => method.check(law, count, score)?
+    }
+}
+
+/// Refuse the settings of a method for censored sales that do not fit its law, `count` nodes or
+/// the score.
+priv fn CensoredMethod.check(m: CensoredMethod, law: Law, count: u64, score: Score) fails { Invalid } {
+    match m {
+        .KmSplit { .. } => {
+            check_scores(law, count, score)?
+            if law.censoring is .AsObserved { fail Invalid { reason: "the Kaplan-Meier split always models the censored scores" } }
+        }
+        .KmAdaptive { gamma, .. } => {
+            check_scores(law, count, score)?
+            check_step(gamma)?
+        }
+        .Risk { loss, gamma, target_risk } => {
+            check_scores(law, count, score)?
+            check_step(gamma)?
+            check_loss(loss)?
+            if target_risk is .Some(risk) && !(risk > 0.0 && risk < 1.0) {
+                fail Invalid { reason: "the target risk must be strictly between 0 and 1" }
+            }
+        }
+        .Bellman { gamma, lookahead, grid, lambda_init, lambda_max, cost_weights } => {
+            check_law(law, count, score)?
+            check_step(gamma)?
+            if lookahead == 0 || grid < 5 { fail Invalid { reason: "the plan needs a lookahead of at least 1 and 5 candidates" } }
+            if !(lambda_max.is_finite() && lambda_max > 0.0 && lambda_init >= 0.0 && lambda_init <= lambda_max) {
+                fail Invalid { reason: "lambda needs 0 <= lambda_init <= lambda_max, and lambda_max above 0" }
+            }
+            check_per_node(cost_weights, count)?
+        }
+    }
+}
+
+/// These methods compare a scaled threshold with a one-sided score, in every censoring mode.
+priv fn check_scores(law: Law, count: u64, score: Score) fails { Invalid } {
+    if score is .Absolute { fail Invalid { reason: "this method needs a signed score" } }
+    check_law(law, count, score)?
+}
+
+priv fn check_step(gamma: f64) fails { Invalid } {
+    if !positive(gamma) { fail Invalid { reason: "gamma must be finite and above 0" } }
+}
+
+/// Write the bounds of a column from its forecasts and thresholds.
+priv fn write_bounds(point: [f32], score: Score, c: u64, mut block: [f32]) {
+    let n = point.len()
+    let size = block.len() / FIELDS
+    for o in 0..n {
+        let threshold = block[2 * size + c * n + o]
+        block[3 * size + c * n + o] = if score is .Absolute { point[o] - threshold } else if point[o].is_nan() { std.f32.NAN } else { std.f32.NEG_INFINITY }
+        block[4 * size + c * n + o] = point[o] + threshold
     }
 }
 
 /// Replay the calibration in real time: the bound of an origin reads only the targets that
-/// were complete at that origin.
-pub fn replay(f: Forecasts, truth: Panel, target: Target, level: f64, score: Score, method: Calibrator) -> Bounds needs { std.tasks.Tasks } fails { Invalid } {
+/// were complete at that origin. `levels` has one level per node.
+pub fn replay(f: Forecasts, truth: Panel, target: Target, levels: [f64], score: Score, method: Calibrator) -> Bounds needs { std.tasks.Tasks } fails { Invalid } {
     check_origins(truth, f.origins)?
     if truth.count() != f.count { fail Invalid { reason: "forecasts and truth must have the same nodes" } }
-    if !(level > 0.0 && level < 1.0) { fail Invalid { reason: "the level must be strictly between 0 and 1" } }
-    if method.window() == 0 { fail Invalid { reason: "the window must be at least 1" } }
-    if target is .Span { first, last } && (first == 0 || first > last || last > f.horizon) {
-        fail Invalid { reason: "a span needs 1 <= first <= last <= horizon" }
+    if levels.len() != f.count { fail Invalid { reason: "each node needs a level" } }
+    for level in levels {
+        if !(level > 0.0 && level < 1.0) { fail Invalid { reason: "a level must be strictly between 0 and 1" } }
+    }
+    method.check(f.count, score)?
+    if target is .Span { first, last, columns } && (first == 0 || first > last || last > f.horizon || columns == 0 || columns - 1 > f.horizon - last) {
+        fail Invalid { reason: "a span needs 1 <= first <= last, a column, and a last column inside the horizon" }
     }
     let n = f.origins.len()
-    let columns = if target is .Step { f.horizon } else { 1 }
+    let columns = match target {
+        .Step => f.horizon
+        .Span { columns, .. } => columns
+    }
     let size = columns * n
     let points: Vec<f32> = []
-    if target is .Span { first, last } {
-        points = Vec.filled<f32>(f.count * n, 0.0)
-        std.tasks.par_for_chunks_mut(mut points, n) { node, mut out =>
-            total(mut out, first, last) { step, mut row =>
-                let _ = std.slice.copy_from(mut row, f.block(node)[(step - 1) * n..step * n])
+    if target is .Span { .. } {
+        points = Vec.filled<f32>(f.count * size, 0.0)
+        std.tasks.par_for_chunks_mut(mut points, size) { node, mut out =>
+            for c in 0..columns {
+                let (first, last) = covered(target, c)
+                total(mut out[c * n..(c + 1) * n], first, last) { step, mut row =>
+                    let _ = std.slice.copy_from(mut row, f.block(node)[(step - 1) * n..step * n])
+                }
             }
         }
     }
-    let capacity = std.num.min(method.window(), n)
-    let table: Vec<u64> = [conformal_rank(count, level) for count in 0..capacity + 1]
+    // The forecasts of a step are already in the order of the columns.
+    let centers: [f32] = if target is .Step { f.points } else { points }
+    let capacity = match method {
+        .Split { window } | .Adaptive { window, .. } => std.num.min(window, n)
+        .Censored { .. } => 0
+    }
     let cells: Vec<f32> = Vec.filled<f32>(f.count * FIELDS * size, 0.0)
     std.tasks.par_for_chunks_mut(mut cells, FIELDS * size) { node, mut block =>
-        let work = Work { ranks: Ranks.new(capacity), table: table.clone(), scores: Vec.filled<f32>(n, 0.0) }
+        let level = levels[node]
+        let work = Work { ranks: Ranks.new(capacity), table: [conformal_rank(count, level) for count in 0..capacity + 1], scores: Vec.filled<f32>(n, 0.0) }
         for c in 0..columns {
             let truths = c * n
             let scores = size + c * n
             let limits = 2 * size + c * n
-            let point: [f32] = if target is .Step { f.block(node)[c * n..(c + 1) * n] } else { points.view_of()[node * n..(node + 1) * n] }
-            let lag = match target {
-                .Step => {
-                    observe(truth, node, f.origins, c + 1, mut block[truths..truths + n])
-                    c + 1
-                }
-                .Span { first, last } => {
-                    total(mut block[truths..truths + n], first, last) { step, mut row => observe(truth, node, f.origins, step, mut row) }
-                    last
-                }
+            let point = centers[node * size + c * n..node * size + (c + 1) * n]
+            let (first, last) = covered(target, c)
+            if first == last {
+                observe(truth, node, f.origins, last, mut block[truths..truths + n])
+            } else {
+                total(mut block[truths..truths + n], first, last) { step, mut row => observe(truth, node, f.origins, step, mut row) }
             }
             for o in 0..n {
                 let error = block[truths + o] - point[o]
@@ -190,14 +283,20 @@ pub fn replay(f: Forecasts, truth: Panel, target: Target, level: f64, score: Sco
             }
             let _ = std.slice.copy_from(mut block[scores..scores + n], work.scores)
             match method {
-                .Split { window } => split(f.origins, lag, window, mut work, mut block[limits..limits + n])
-                .Adaptive { gamma, window } => adaptive(f.origins, lag, level, gamma, window, mut work, mut block[limits..limits + n])
+                .Split { window } => split(f.origins, last, window, mut work, mut block[limits..limits + n])
+                .Adaptive { gamma, window } => adaptive(f.origins, last, level, gamma, window, mut work, mut block[limits..limits + n])
+                // These methods need the scores of other nodes or columns: their thresholds come below.
+                .Censored { .. } => continue
             }
-            for o in 0..n {
-                let threshold = block[limits + o]
-                block[3 * size + c * n + o] = if score is .Absolute { point[o] - threshold } else if point[o].is_nan() { std.f32.NAN } else { std.f32.NEG_INFINITY }
-                block[4 * size + c * n + o] = point[o] + threshold
-            }
+            write_bounds(point, score, c, mut block)
+        }
+    }
+    if method is .Censored { law, method: censored } {
+        let replayed = Replayed { truth, origins: f.origins, target, columns, points: centers, cells, levels }
+        let thresholds = censored_thresholds(replayed, law, censored, score)
+        std.tasks.par_for_chunks_mut(mut cells, FIELDS * size) { node, mut block =>
+            let _ = std.slice.copy_from(mut block[2 * size..3 * size], thresholds.view_of()[node * size..(node + 1) * size])
+            for c in 0..columns { write_bounds(centers[node * size + c * n..node * size + (c + 1) * n], score, c, mut block) }
         }
     }
     Bounds { cells: move cells, points: move points, count: f.count, columns, origins: n }

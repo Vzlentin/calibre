@@ -1,0 +1,101 @@
+// Settings of the calibrators for censored sales.
+namespace calibre
+
+/// How a score counts when a stockout makes the sales a lower limit of the demand.
+@derive(Copy, Eq)
+pub enum Censoring {
+    /// The score is a lower limit too, and the law spreads its mass over the larger scores.
+    KaplanMeier,
+    /// The score counts as it is.
+    AsObserved,
+}
+
+/// Positive factor that divides the scores, so that nodes of different sizes can share a law.
+@derive(Copy)
+pub enum Scale {
+    Unit,
+    /// `max(|forecast|, floor) ^ power`.
+    Forecast { power: f64, floor: f64 },
+    /// Root mean square of the uncensored scores among the last `window` known origins, at least
+    /// `floor`.
+    Residual { window: u64, floor: f64 },
+}
+
+/// Who shares the state that an online method moves.
+@derive(Copy, Eq)
+pub enum Scope { Pool, Node }
+
+/// Nodes with the same label share their scores. Both vectors have one value per node.
+pub struct Pool {
+    pub groups: Vec<u32>
+    pub weights: Vec<f64>
+    pub state: Scope = .Pool
+}
+
+/// The Kaplan-Meier law of the scaled scores of the last `window` known origins. An origin with a
+/// missing score counts too.
+pub struct Law {
+    pub window: u64
+    pub scale: Scale = .Unit
+    /// `.None` gives each node its own law.
+    pub pool: Option<Pool> = .None
+    pub censoring: Censoring = .KaplanMeier
+}
+
+/// Cost, from 0 to 1, of a truth above its upper bound.
+@derive(Copy)
+pub enum Loss {
+    /// 1 for each miss.
+    Miss,
+    /// `1 - exp(-rate * shortfall)`.
+    Exponential { rate: f64 },
+    /// `min(shortfall / scale, 1)`.
+    Linear { scale: f64 },
+}
+
+pub fn Loss.cost(l: Loss, upper: f64, truth: f64) -> f64 {
+    if !(truth > upper) { return 0.0 }
+    match l {
+        .Miss => 1.0
+        .Exponential { rate } => -std.f64.expm1(-rate * (truth - upper))
+        .Linear { scale } => std.f64.min((truth - upper) / scale, 1.0)
+    }
+}
+
+/// True for a finite number above 0.
+priv fn positive(x: f64) -> bool { x.is_finite() && x > 0.0 }
+
+/// Refuse a vector that does not hold one finite value above 0 per node.
+priv fn check_per_node(values: [f64], count: u64) fails { Invalid } {
+    if values.len() != count { fail Invalid { reason: "a setting per node needs one value per node" } }
+    for x in values {
+        if !positive(x) { fail Invalid { reason: "a weight must be finite and above 0" } }
+    }
+}
+
+/// Refuse a law that does not fit `count` nodes or the score.
+priv fn check_law(law: Law, count: u64, score: Score) fails { Invalid } {
+    if law.window == 0 { fail Invalid { reason: "the window must be at least 1" } }
+    if law.censoring is .KaplanMeier && score is .Absolute {
+        fail Invalid { reason: "a censored sale is no limit of an absolute score" }
+    }
+    let valid = match law.scale {
+        .Unit => true
+        .Forecast { power, floor } => power.is_finite() && power >= 0.0 && positive(floor)
+        .Residual { window, floor } => window > 0 && positive(floor)
+    }
+    if !valid { fail Invalid { reason: "a scale needs a floor above 0, a power of at least 0 and a window of at least 1" } }
+    if law.pool is .Some(pool) {
+        if pool.groups.len() != count { fail Invalid { reason: "a pool needs one label per node" } }
+        check_per_node(pool.weights, count)?
+    }
+}
+
+priv fn check_loss(loss: Loss) fails { Invalid } {
+    let valid = match loss {
+        .Miss => true
+        .Exponential { rate } => positive(rate)
+        .Linear { scale } => positive(scale)
+    }
+    if !valid { fail Invalid { reason: "the rate or the scale of a loss must be finite and above 0" } }
+}

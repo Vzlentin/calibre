@@ -66,7 +66,7 @@ priv fn run(move sales: Sales, out: Option<str>) -> str needs { std.tasks.Tasks,
     let origins: Vec<u64> = [FIRST_ORIGIN + o for o in 0..ORIGINS]
 
     let gate = Clock.start()
-    let panel = calibre.Panel.new(move series, days, move values, [s * days for s in 0..n + 1], Vec.filled<u64>(n, 0))?
+    let panel = calibre.Panel.new(move series, days, move values, [s * days for s in 0..n + 1], Vec.filled<u64>(n, 0), .None)?
     gate.lap("panel_s")
     let hierarchy = calibre.Hierarchy.from_attributes(panel.series, attributes, levels(), true)?
     gate.lap("hierarchy_s")
@@ -77,9 +77,10 @@ priv fn run(move sales: Sales, out: Option<str>) -> str needs { std.tasks.Tasks,
     gate.lap("forecast_s")
     let coherent = calibre.bottom_up(base, hierarchy)?
     gate.lap("reconcile_s")
-    let steps = calibre.replay(coherent, truth, .Step, LEVEL, .Absolute, .Split { window: WINDOW })?
+    let level: Vec<f64> = Vec.filled<f64>(hierarchy.count(), LEVEL)
+    let steps = calibre.replay(coherent, truth, .Step, level, .Absolute, .Split { window: WINDOW })?
     gate.lap("split_steps_s")
-    let span = calibre.replay(coherent, truth, .Span { first: 1, last: 7 }, LEVEL, .Signed, .Split { window: WINDOW })?
+    let span = calibre.replay(coherent, truth, .Span { first: 1, last: 7 }, level, .Signed, .Split { window: WINDOW })?
     gate.lap("split_span_s")
     if out is .Some(dir) {
         dump(dir, "truth", truth.data)?
@@ -97,7 +98,7 @@ priv fn run(move sales: Sales, out: Option<str>) -> str needs { std.tasks.Tasks,
     ensemble.lap("combine_s")
     let whole = calibre.bottom_up(mixed, hierarchy)?
     ensemble.lap("reconcile_s")
-    let aci = calibre.replay(whole, truth, .Span { first: 1, last: 7 }, LEVEL, .Signed, .Adaptive { gamma: 0.05, window: WINDOW })?
+    let aci = calibre.replay(whole, truth, .Span { first: 1, last: 7 }, level, .Signed, .Adaptive { gamma: 0.05, window: WINDOW })?
     ensemble.lap("aci_span_s")
     if out is .Some(dir) {
         dump(dir, "mixed", whole.points)?
@@ -106,25 +107,41 @@ priv fn run(move sales: Sales, out: Option<str>) -> str needs { std.tasks.Tasks,
     "{\n  \"nodes\": ${hierarchy.count()},\n${gate.report("gate")},\n${ensemble.report("ensemble")}\n}\n"
 }
 
-/// `m5 SOURCE [KEEP] [DUMP]`: the M5 CSV folder, keep every KEEP-th series (1 is all of
+@derive(Copy)
+pub enum Workload { Pipeline, Censored }
+
+/// `PROGRAM SOURCE [KEEP] [DUMP]`: the M5 CSV folder, keep every KEEP-th series (1 is all of
 /// them), and a folder for the raw float32 outputs.
-pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+pub fn program(workload: Workload) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } {
     let args = std.os.args()
     if args.len() == 0 {
-        std.sys.Stdio.eprintln("usage: m5 SOURCE [KEEP] [DUMP]")
+        std.sys.Stdio.eprintln("usage: PROGRAM SOURCE [KEEP] [DUMP]")
         return 2
     }
-    let keep = if args.len() > 1 { std.num.parse_u64(args[1]) ?? 1 } else { 1 }
+    let default: u64 = match workload {
+        .Pipeline => 1
+        .Censored => 32
+    }
+    let keep = if args.len() > 1 { std.num.parse_u64(args[1]) ?? default } else { default }
     let out: Option<str> = if args.len() > 2 { .Some(args[2].clone()) } else { .None }
     try {
         let text = std.sys.Fs.read("${args[0]}/sales_train_evaluation.csv")?
         let sales = parse_sales(text, std.num.max(keep, 1))?
         text = []
-        provide { std.tasks.PoolTasks } { std.sys.Stdio.write_out(run(move sales, out)?)? }
+        let report = match workload {
+            .Pipeline => run(move sales, out)?
+            .Censored => run_censored(move sales, out)?
+        }
+        std.sys.Stdio.write_out(report)?
         0
     } catch {
         BadTable { line } => { std.sys.Stdio.eprintln("m5: line ${line} is not a sales row"); 1 }
         calibre.Invalid { reason } => { std.sys.Stdio.eprintln("m5: ${reason}"); 1 }
         std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("m5: ${path}: ${kind}"); 1 }
     }
+}
+
+/// `m5 SOURCE [KEEP] [DUMP]`: every series by default.
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    provide { std.tasks.PoolTasks } { program(.Pipeline) }
 }

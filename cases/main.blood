@@ -1,30 +1,5 @@
 namespace cases
 
-/// Cursor over a file of little-endian 32-bit words.
-priv struct Words { bytes: Vec<u8>, at: u64 }
-
-priv fn Words.next(mut w: Words) -> u32 {
-    let i = w.at
-    w.at += 4
-    w.bytes[i].to_u32() | (w.bytes[i + 1].to_u32() << 8) | (w.bytes[i + 2].to_u32() << 16) | (w.bytes[i + 3].to_u32() << 24)
-}
-
-priv fn Words.count(mut w: Words) -> u64 { w.next().to_u64() }
-
-priv fn Words.counts(mut w: Words) -> Vec<u64> {
-    let n = w.count()
-    let out: Vec<u64> = []
-    for _ in 0..n { out.push(w.count()) }
-    out
-}
-
-priv fn Words.real(mut w: Words) -> f64 { std.f32.from_bits(w.next()).to_f64() }
-
-priv fn put(mut out: std.bytes.Bytes, values: [f32]) {
-    out.push_u32_le(values.len().to_u32())
-    for x in values { out.push_u32_le(x.to_bits()) }
-}
-
 priv fn put_bounds(mut out: std.bytes.Bytes, b: calibre.Bounds) {
     put(mut out, b.points)
     put(mut out, b.cells)
@@ -39,7 +14,7 @@ priv fn run(mut w: Words, mut out: std.bytes.Bytes) needs { std.tasks.Tasks } fa
     let indptr: Vec<u64> = [0]
     for i in 0..n { indptr.push(indptr[i] + lengths[i]) }
     let data: Vec<f32> = []
-    for _ in 0..indptr[n] { data.push(std.f32.from_bits(w.next())) }
+    for _ in 0..indptr[n] { data.push(w.real()) }
     let attributes: Vec<calibre.Attribute> = []
     for name in ["a", "b"] { attributes.push(calibre.Attribute { name: name.clone(), values: [ "v${c}" for c in w.counts() ] }) }
     let origins = w.counts()
@@ -49,13 +24,13 @@ priv fn run(mut w: Words, mut out: std.bytes.Bytes) needs { std.tasks.Tasks } fa
     let memory = w.count()
     let first = w.count()
     let last = w.count()
-    let level = w.count().to_f64() / 1000.0
-    let gamma = w.count().to_f64() / 1000.0
-    let eta = w.real()
-    let max_weight = w.count().to_f64() / 1000.0
+    let level = w.milli()
+    let gamma = w.milli()
+    let eta = w.real().to_f64()
+    let max_weight = w.milli()
     let strata: Vec<u32> = [k.to_u32() for k in w.counts()]
     let names: Vec<str> = ["s${1000 + i}" for i in 0..n]
-    let panel = calibre.Panel.new(move names, periods, move data, move indptr, move starts)?
+    let panel = calibre.Panel.new(move names, periods, move data, move indptr, move starts, .None)?
     let hierarchy = calibre.Hierarchy.from_attributes(panel.series, attributes, [[0], [1], [0, 1]], true)?
     let truth = hierarchy.aggregate(panel)?
     put(mut out, truth.data)
@@ -70,28 +45,17 @@ priv fn run(mut w: Words, mut out: std.bytes.Bytes) needs { std.tasks.Tasks } fa
     put(mut out, mixed.points)
     let nodes = calibre.bottom_up(mixed, hierarchy)?
     put(mut out, nodes.points)
+    let levels = Vec.filled<f64>(nodes.count, level)
     let span = calibre.Target.Span { first, last }
     for score in [calibre.Score.Signed, calibre.Score.Absolute] {
         for target in [calibre.Target.Step, span] {
-            put_bounds(mut out, calibre.replay(nodes, truth, target, level, score, .Split { window: memory })?)
-            put_bounds(mut out, calibre.replay(nodes, truth, target, level, score, .Adaptive { gamma, window: memory })?)
+            put_bounds(mut out, calibre.replay(nodes, truth, target, levels, score, .Split { window: memory })?)
+            put_bounds(mut out, calibre.replay(nodes, truth, target, levels, score, .Adaptive { gamma, window: memory })?)
         }
     }
 }
 
 /// `cases INPUT OUTPUT`
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
-    let args = std.os.args()
-    if args.len() != 2 { return 2 }
-    try {
-        let w = Words { bytes: std.sys.Fs.read(args[0])?, at: 0 }
-        let out = std.bytes.Bytes.new()
-        let cases = w.count()
-        provide { std.tasks.PoolTasks } { for _ in 0..cases { run(mut w, mut out)? } }
-        std.sys.Fs.write(args[1], std.bytes.Bytes.into_vec(move out))?
-        0
-    } catch {
-        calibre.Invalid { reason } => { std.sys.Stdio.eprintln(reason); 1 }
-        std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln(path); 1 }
-    }
+    provide { std.tasks.PoolTasks } { over_cases() { mut w, mut out => try run(mut w, mut out) } }
 }

@@ -14,6 +14,8 @@ pub struct Panel {
     pub data: Vec<f32>
     pub indptr: Vec<u64>
     pub starts: Vec<u64>
+    /// True where an observation is only a lower limit, as the sales of a stockout.
+    pub censored: Option<Vec<bool>>
 }
 
 priv fn unique(names: [str]) -> bool {
@@ -43,6 +45,7 @@ pub fn Panel.new(
     move data: Vec<f32>,
     move indptr: Vec<u64>,
     move starts: Vec<u64>,
+    move censored: Option<Vec<bool>>,
 ) -> Panel fails { Invalid } {
     let n = series.len()
     if n == 0 || periods == 0 { fail Invalid { reason: "a panel needs a series and a period" } }
@@ -55,7 +58,8 @@ pub fn Panel.new(
     }
     if !unique(series) { fail Invalid { reason: "series ids must be unique" } }
     if largest_bits(data) >= 0x7f80_0000 { fail Invalid { reason: "panel values must be finite" } }
-    Panel { series: move series, periods, data: move data, indptr: move indptr, starts: move starts }
+    if censored is .Some(flags) && flags.len() != data.len() { fail Invalid { reason: "censoring flags must match the observations" } }
+    Panel { series: move series, periods, data: move data, indptr: move indptr, starts: move starts, censored: move censored }
 }
 
 pub fn Panel.count(p: Panel) -> u64 { p.series.len() }
@@ -75,6 +79,15 @@ pub fn Panel.at(p: Panel, s: u64, period: u64) -> f32 {
     let start = p.starts[s]
     let from = p.indptr[s]
     if period < start || period - start >= p.indptr[s + 1] - from { std.f32.NAN } else { p.data[from + period - start] }
+}
+
+/// True when the observation of a series at a period is censored.
+@inline
+pub fn Panel.flagged(p: Panel, s: u64, period: u64) -> bool {
+    let .Some(flags) = p.censored else { return false }
+    let start = p.starts[s]
+    let from = p.indptr[s]
+    period >= start && period - start < p.indptr[s + 1] - from && flags[from + period - start]
 }
 
 /// Origins must be strictly increasing periods of the calendar.

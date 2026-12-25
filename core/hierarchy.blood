@@ -132,8 +132,18 @@ priv fn accumulate(mut sum: [f64], x: [f32]) {
     for i in 0..n { sum[i] += x[i].to_f64() }
 }
 
+/// Turn rows of `periods` values into rows that hold only the observations.
+priv fn close_gaps<T: std.Copy>(mut rows: Vec<T>, periods: u64, starts: [u64], indptr: [u64]) {
+    let n = starts.len()
+    // Every row spans the calendar.
+    if indptr[n] == rows.len() { return }
+    for node in 0..n { rows.copy_within(indptr[node], node * periods + starts[node], indptr[node + 1] - indptr[node]) }
+    rows.truncate(indptr[n])
+}
+
 /// Histories of every node: the sum of its series, from the first to the last observation of
-/// any of them. A series counts as 0 outside its own observations.
+/// any of them. A series counts as 0 outside its own observations. A value is censored when one
+/// of its series is censored in that period.
 pub fn Hierarchy.aggregate(h: Hierarchy, p: Panel) -> Panel needs { std.tasks.Tasks } fails { Invalid } {
     if !p.series.view_of().eq(h.nodes.view_of()[0..h.bottoms]) {
         fail Invalid { reason: "panel series must match the bottom nodes in order" }
@@ -167,10 +177,22 @@ pub fn Hierarchy.aggregate(h: Hierarchy, p: Panel) -> Panel needs { std.tasks.Ta
         starts.push(first)
         indptr.push(indptr[node] + end - first)
     }
-    if indptr[n] < dense.len() {
-        // Some nodes do not span the calendar: close the gaps.
-        for node in 0..n { std.slice.copy_within(mut dense.items.slice_mut(0, n * periods), indptr[node], node * periods + starts[node], indptr[node + 1] - indptr[node]) }
-        dense.truncate(indptr[n])
+    let censored: Option<Vec<bool>> = .None
+    if p.censored is .Some(flags) {
+        let any: Vec<bool> = Vec.filled<bool>(n * periods, false)
+        std.tasks.par_for_chunks_mut(mut any, periods) { node, mut row =>
+            for s in h.children(node) {
+                let i = s.to_u64()
+                let start = p.starts[i]
+                let from = p.indptr[i]
+                for t in 0..p.indptr[i + 1] - from {
+                    if flags[from + t] { row[start + t] = true }
+                }
+            }
+        }
+        close_gaps(mut any, periods, starts, indptr)
+        censored = .Some(move any)
     }
-    Panel { series: h.nodes.clone(), periods, data: move dense, indptr: move indptr, starts: move starts }
+    close_gaps(mut dense, periods, starts, indptr)
+    Panel { series: h.nodes.clone(), periods, data: move dense, indptr: move indptr, starts: move starts, censored: move censored }
 }

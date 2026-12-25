@@ -1,0 +1,165 @@
+namespace calibre
+
+/// Slack on survival comparisons, so that float drift in the product limit cannot move a rank.
+const SLACK: f64 = 1e-10
+
+@derive(Copy)
+priv struct Entry {
+    score: f64
+    weight: f64
+    origin: u32
+    censored: bool
+}
+
+/// Weighted Kaplan-Meier law of the scores in a window that slides over the origins.
+///
+/// New scores wait in `fresh`, and `turn` sorts and merges them in one pass, so a pool with
+/// millions of scores slides as well as a node with fifty. The law always fits the window.
+pub struct Survival {
+    /// Scores of the window in increasing order.
+    priv entries: Vec<Entry>
+    priv fresh: Vec<Entry>
+    /// Distinct uncensored scores in decreasing order. The law puts all its mass there and above.
+    priv jumps: Vec<f64>
+    /// `above[i]` is the mass above `jumps[i]`. One more value holds the whole mass.
+    priv above: Vec<f64>
+}
+
+pub fn Survival.new() -> Survival { Survival { entries: [], fresh: [], jumps: [], above: [1.0] } }
+
+pub fn Survival.clear(mut s: Survival) {
+    s.entries.clear()
+    s.fresh.clear()
+    s.fit()
+}
+
+/// Number of scores in the window.
+pub fn Survival.count(s: Survival) -> u64 { s.entries.len() }
+
+pub fn Survival.largest(s: Survival) -> f64 { s.entries[s.entries.len() - 1].score }
+
+/// Give a finite score to the next `turn`.
+pub fn Survival.add(mut s: Survival, score: f64, censored: bool, weight: f64, origin: u64) {
+    s.fresh.push(Entry { score, weight, origin: origin.to_u32(), censored })
+}
+
+/// Drop the scores of the origins before `oldest`, take in the added ones, and fit the law.
+pub fn Survival.turn(mut s: Survival, oldest: u64) {
+    let first = oldest.to_u32()
+    let kept: u64 = 0
+    for i in 0..s.entries.len() {
+        let entry = s.entries[i]
+        s.entries[kept] = entry
+        kept += if entry.origin >= first { 1 } else { 0 }
+    }
+    s.entries.truncate(kept)
+    s.fresh.sort_unstable_by { a, b => a.score.cmp(b.score) }
+    s.entries.append_copy(s.fresh)
+    // Merge from the back: it ends as soon as the last added score is in its place.
+    let left = kept
+    let right = s.fresh.len()
+    while right > 0 {
+        let x = s.fresh[right - 1]
+        while left > 0 && s.entries[left - 1].score > x.score {
+            s.entries[left + right - 1] = s.entries[left - 1]
+            left -= 1
+        }
+        right -= 1
+        s.entries[left + right] = x
+    }
+    s.fresh.clear()
+    s.fit()
+}
+
+/// Fit the law to the window.
+priv fn Survival.fit(mut s: Survival) {
+    s.jumps.clear()
+    s.above.clear()
+    // From the largest score down, `above` holds the share that survives each jump.
+    let risk: f64 = 0.0
+    let i = s.entries.len()
+    while i > 0 {
+        let score = s.entries[i - 1].score
+        let exact: f64 = 0.0
+        while i > 0 && s.entries[i - 1].score == score {
+            i -= 1
+            let entry = s.entries[i]
+            risk += entry.weight
+            if !entry.censored { exact += entry.weight }
+        }
+        if exact > 0.0 {
+            s.jumps.push(score)
+            s.above.push(std.f64.max(1.0 - exact / risk, 0.0))
+        }
+    }
+    // From the smallest jump up, it holds the mass at each jump.
+    let n = s.jumps.len()
+    let survival: f64 = 1.0
+    let jump = n
+    while jump > 0 {
+        jump -= 1
+        let next = survival * s.above[jump]
+        s.above[jump] = survival - next
+        survival = next
+    }
+    // Then the sum of the mass above, with what the product limit leaves after the last jump.
+    let sum: f64 = 0.0
+    for k in 0..n {
+        let mass = s.above[k]
+        s.above[k] = sum + survival
+        sum += mass
+    }
+    s.above.push(sum + survival)
+}
+
+/// Smallest jump with a mass of at most `1 - tau` above it, `+inf` when there is none.
+pub fn Survival.quantile(s: Survival, tau: f64) -> f64 {
+    let limit = 1.0 - tau + SLACK
+    let n = s.jumps.len()
+    let to = std.slice.partition_point(s.above.view_of()[0..n]) { mass => mass <= limit }
+    if to == 0 { std.f64.INFINITY } else { s.jumps[to - 1] }
+}
+
+/// Conformal quantile: the law gets one more score at `+inf`. Without censoring and with equal
+/// weights, it is the score of `conformal_rank`.
+pub fn Survival.conformal_quantile(s: Survival, level: f64) -> f64 {
+    if s.count() == 0 || level >= 1.0 { return std.f64.INFINITY }
+    if level <= 0.0 { return std.f64.NEG_INFINITY }
+    s.quantile(level * (1.0 + 1.0 / s.count().to_f64()))
+}
+
+/// Quantiles at the increasing `probs`, inside the scores of the window, and the mass above each
+/// one. The window must hold a score.
+pub fn Survival.candidates(s: Survival, probs: [f64], mut theta: [f64], mut tail: [f64]) {
+    let high = s.largest()
+    let at = s.jumps.len()
+    let larger = at
+    for g in 0..probs.len() {
+        let limit = 1.0 - probs[g] + SLACK
+        while at > 0 && s.above[at - 1] > limit { at -= 1 }
+        let t = if at == 0 { high } else { s.jumps[at - 1] }
+        while larger > 0 && s.jumps[larger - 1] <= t { larger -= 1 }
+        theta[g] = t
+        tail[g] = std.f64.min(s.above[larger], 1.0)
+    }
+}
+
+/// Expected loss of the scaled threshold `theta`, when the latent score is at least `score`.
+/// The loss compares score units, `kappa` times the scaled ones.
+pub fn Survival.expected_loss(s: Survival, loss: Loss, theta: f64, score: f64, kappa: f64) -> f64 {
+    if theta == std.f64.INFINITY { return 0.0 }
+    if theta == std.f64.NEG_INFINITY { return 1.0 }
+    let upper = kappa * theta
+    let reached = std.slice.partition_point(s.jumps) { jump => jump >= score }
+    let mass = s.above[reached]
+    // No mass is left: a score above the threshold is a sure miss, and nothing is known below it.
+    if mass <= SLACK { return if score > theta { loss.cost(upper, kappa * score) } else { 1.0 } }
+    if loss is .Miss {
+        let missed = std.slice.partition_point(s.jumps) { jump => kappa * jump > upper }
+        return s.above[std.num.min(missed, reached)] / mass
+    }
+    // The mass past the last jump costs the maximum, 1.
+    let sum = s.above[0]
+    for i in 0..reached { sum += (s.above[i + 1] - s.above[i]) * loss.cost(upper, kappa * s.jumps[i]) }
+    sum / mass
+}

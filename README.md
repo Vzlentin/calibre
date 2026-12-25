@@ -12,10 +12,11 @@ This branch is a rewrite of the Python library on `main`. It's early, and Blood 
 | Data | `Panel` with series of different lengths, `Hierarchy` from attributes |
 | Forecasts | `SeasonalNaive`, `WindowAverage`, combined with `ExpWeights` |
 | Reconciliation | bottom-up |
-| Conformal | rolling split and delayed ACI, one-sided or symmetric, per step or on a span of steps |
+| Conformal | rolling split and delayed ACI, one-sided or symmetric, per step or on spans of steps, with a level per node |
+| Censored sales | Kaplan-Meier split and ACI, online risk control and Bellman conformal inference, with score scales and pools of nodes |
 
 ```rust
-let panel = calibre.Panel.new(move series, periods, move data, move indptr, move starts)?
+let panel = calibre.Panel.new(move series, periods, move data, move indptr, move starts, .None)?
 let hierarchy = calibre.Hierarchy.from_attributes(panel.series, attributes, [[0], [1], [0, 1]], true)?
 let truth = hierarchy.aggregate(panel)?
 
@@ -24,8 +25,18 @@ let nodes = calibre.bottom_up(model.forecast(panel, origins, 28)?, hierarchy)?
 
 // 90% upper bound on the total of the next 7 days, at every origin
 let week = calibre.Target.Span { first: 1, last: 7 }
-let bounds = calibre.replay(nodes, truth, week, 0.9, .Signed, .Split { window: 28 })?
+let levels = Vec.filled<f64>(nodes.count, 0.9)
+let bounds = calibre.replay(nodes, truth, week, levels, .Signed, .Split { window: 28 })?
 bounds.of(0, .Upper)
+```
+
+A stockout hides demand, so its sales are only a lower limit. Give `Panel.new` the flags of those days
+instead of `.None`, and use a method that knows about them:
+
+```rust
+let law = calibre.Law { window: 52 }
+let method = calibre.Calibrator.Censored { law: move law, method: .KmSplit { cap: false } }
+let demand = calibre.replay(nodes, truth, week, levels, .Signed, method)?
 ```
 
 A bound only reads the targets that were complete at its origin.
@@ -57,8 +68,8 @@ isn't public yet.
 
 ## Next
 
-Our own models to replace the Nixtla ones: lag features, gradient boosting and ARIMA. Then Kaplan-Meier and
-Bellman conformal inference for censored sales. MinT, conformal PID and ordering policies come after.
+Our own models to replace the Nixtla ones: lag features, gradient boosting and ARIMA. MinT,
+conformal PID and ordering policies come after.
 
 ## License
 

@@ -1,0 +1,91 @@
+namespace cases
+
+/// 0 keeps everything.
+priv fn window_of(n: u64) -> u64 { if n == 0 { std.u64.MAX } else { n } }
+
+/// Rows `[N + 1, T]` of the nodes. The total of one series is that series.
+priv fn put_nodes(mut out: std.bytes.Bytes, values: [f32], rows: u64) {
+    if values.len() == rows { put(mut out, values); return }
+    let twice = values.to_vec()
+    twice.append_copy(values.to_vec())
+    put(mut out, twice)
+}
+
+/// One case, with the fields in the order of `FIELDS` in `python/fuzz_censored.py`.
+pub fn run_censored(mut w: Words, mut out: std.bytes.Bytes) needs { std.tasks.Tasks } fails { calibre.Invalid } {
+    let periods = w.count()
+    let sales = w.reals()
+    let flags: Vec<bool> = [x > 0 for x in w.counts()]
+    let origins = w.counts()
+    let horizon = w.count()
+    let points = w.reals()
+    let target = calibre.Target.Span { first: w.count(), last: w.count(), columns: w.count() }
+    let levels = w.millis()
+    let method = w.count()
+    let window = window_of(w.count())
+    let score: calibre.Score = if w.count() == 1 { .Absolute } else { .Signed }
+    let scale_kind = w.count()
+    let power = w.milli()
+    let floor = w.milli()
+    let scale_window = window_of(w.count())
+    let groups: Vec<u32> = [g.to_u32() for g in w.counts()]
+    let weights = w.millis()
+    let node_state = w.count() == 1
+    let as_observed = w.count() == 1
+    let cap = w.count() == 1
+    let gamma = w.milli()
+    let loss_kind = w.count()
+    let loss_size = w.milli()
+    let target_risk = w.milli()
+    let grid = w.count()
+    let lookahead = w.count()
+    let lambda_init = w.milli()
+    let lambda_max = w.milli()
+    let cost_weights = w.millis()
+
+    let law = calibre.Law {
+        window
+        scale: match scale_kind {
+            0 => .Unit
+            1 => .Forecast { power, floor }
+            _ => .Residual { window: scale_window, floor }
+        }
+        pool: if groups.len() == 0 { .None } else { .Some(calibre.Pool { groups: move groups, weights: move weights, state: if node_state { .Node } else { .Pool } }) }
+        censoring: if as_observed { .AsObserved } else { .KaplanMeier }
+    }
+    let loss: calibre.Loss = match loss_kind {
+        0 => .Miss
+        1 => .Exponential { rate: loss_size }
+        _ => .Linear { scale: loss_size }
+    }
+    let steps: calibre.CensoredMethod = match method {
+        0 => .KmSplit { cap }
+        1 => .KmAdaptive { gamma, cap }
+        2 => .Risk { loss, gamma, target_risk: if target_risk > 0.0 { .Some(target_risk) } else { .None } }
+        _ => .Bellman { gamma, lookahead, grid, lambda_init, lambda_max, cost_weights: move cost_weights }
+    }
+
+    let n = levels.len()
+    let names: Vec<str> = ["s${1000 + i}" for i in 0..n]
+    let panel = calibre.Panel.new(move names, periods, move sales, [s * periods for s in 0..n + 1], Vec.filled<u64>(n, 0), .Some(move flags))?
+    let nodes = calibre.Hierarchy.from_attributes(panel.series, [], [], true)?.aggregate(panel)?
+    let rows = (n + 1) * periods
+    put_nodes(mut out, nodes.data, rows)
+    let .Some(censored) = nodes.censored else { fail calibre.Invalid { reason: "the nodes lost their censoring flags" } }
+    put_nodes(mut out, [if x { 1.0 } else { 0.0 } for x in censored], rows)
+    let bounds = calibre.replay(calibre.Forecasts { points: move points, count: n, horizon, origins: move origins }, panel, target, levels, score, .Censored { law: move law, method: move steps })?
+    for field in [calibre.Field.Threshold, calibre.Field.Lower, calibre.Field.Upper] {
+        let all: Vec<f32> = []
+        for node in 0..n { all.append_copy(bounds.of(node, field).to_vec()) }
+        put(mut out, all)
+    }
+}
+
+// `blood build cases.censored` needs `main` to be the only function here.
+namespace cases.censored
+
+/// `cases.censored INPUT OUTPUT`: the calibrators for censored sales on the cases of
+/// `python/fuzz_censored.py`.
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    provide { std.tasks.PoolTasks } { cases.over_cases() { mut w, mut out => try cases.run_censored(mut w, mut out) } }
+}
