@@ -1,0 +1,162 @@
+namespace calibre
+
+/// Reduction over the valid cells.
+@derive(Copy, Eq)
+pub enum Statistic {
+    Mean,
+    Sum,
+    /// Root of the mean square. The values are errors, not squared errors.
+    Rmse,
+}
+
+/// What a bootstrap draws again.
+pub enum Resample {
+    /// Whole series.
+    Series,
+    /// All the series with one label, `labels` holds one per series.
+    Group { labels: Vec<u32> },
+    /// Blocks of `block_size` consecutive periods of all the series. A block that passes the last
+    /// period goes on from the first.
+    Time { block_size: u64 },
+}
+
+/// Values to compare with: the interval is then for the statistic minus that of the baseline.
+pub struct Baseline {
+    pub values: Vec<f32>
+    /// Give the difference as a percentage of the baseline.
+    pub relative: bool = false
+}
+
+/// A statistic and its percentile interval. The three are NaN without a valid cell, and when the
+/// baseline of a relative difference is 0.
+@derive(Copy)
+pub struct Interval {
+    pub estimate: f64
+    pub lower: f64
+    pub upper: f64
+    /// Finite cells, and finite in the baseline too.
+    pub n: u64
+    /// Units with such a cell.
+    pub n_units: u64
+    /// Draws with a finite statistic.
+    pub n_draws: u64
+}
+
+/// Valid cells of a unit, and their sums in the values and in the baseline.
+@derive(Copy)
+priv struct Tally { count: u64 = 0, value: f64 = 0.0, base: f64 = 0.0 }
+
+priv fn Tally.add(mut a: Tally, b: Tally) {
+    a.count += b.count
+    a.value += b.value
+    a.base += b.base
+}
+
+/// The statistic of a tally with a valid cell. It is NaN for a percentage of 0.
+priv fn Tally.evaluate(t: Tally, statistic: Statistic, baseline: Option<Baseline>) -> f64 {
+    let value = reduce_sum(t.value, t.count, statistic)
+    let .Some(b) = baseline else { return value }
+    let base = reduce_sum(t.base, t.count, statistic)
+    if !b.relative { return value - base }
+    if base == 0.0 { std.f64.NAN } else { 100.0 * (value - base) / base }
+}
+
+priv fn reduce_sum(sum: f64, count: u64, statistic: Statistic) -> f64 {
+    match statistic {
+        .Mean => sum / count.to_f64()
+        .Sum => sum
+        .Rmse => (sum / count.to_f64()).sqrt()
+    }
+}
+
+/// The unit of each series or period that `resample` draws, and the number of units.
+priv fn unit_places(resample: Resample, rows: u64, periods: u64) -> (Vec<u64>, u64) fails { Invalid } {
+    match resample {
+        .Series => ([s for s in 0..rows], rows)
+        .Group { labels } => {
+            if labels.len() != rows { fail Invalid { reason: "each series needs a group label" } }
+            let names = labels.clone()
+            names.sort()
+            names.dedup()
+            ([std.slice.partition_point(names, { x => x < label }) for label in labels], names.len())
+        }
+        .Time { block_size } => {
+            if block_size == 0 || block_size > periods { fail Invalid { reason: "a block needs a period, and at most all of them" } }
+            ([t for t in 0..periods], periods)
+        }
+    }
+}
+
+/// The value at the share `q` of sorted values, linear between two of them.
+priv fn percentile(sorted: [f64], q: f64) -> f64 {
+    let at = q * (sorted.len() - 1).to_f64()
+    let low = at.floor().to_u64()
+    if low + 1 >= sorted.len() { return sorted[sorted.len() - 1] }
+    sorted[low] + (sorted[low + 1] - sorted[low]) * (at - at.floor())
+}
+
+/// Percentile interval at `level` of a statistic of `values [series, periods]`, from `n_boot`
+/// draws. For a vector, give 1 period per series, or 1 series to draw blocks of time.
+///
+/// `draw` gives a position below its argument, as `{ size => rng.below(size) }`. Each draw asks
+/// for one position per unit, or for the first period of each block. The units are the series, or
+/// the groups in the order of their labels, with at least one valid cell. Periods without a valid
+/// cell stay, so that neighbours stay neighbours.
+pub fn bootstrap_ci(
+    values: [f32],
+    periods: u64,
+    baseline: Option<Baseline>,
+    statistic: Statistic,
+    resample: Resample,
+    n_boot: u64,
+    level: f64,
+    draw: u64 -> u64,
+) -> Interval fails { Invalid } {
+    if periods == 0 || values.len() % periods != 0 { fail Invalid { reason: "the values need one value per series and period" } }
+    if baseline is .Some(b) && b.values.len() != values.len() { fail Invalid { reason: "the baseline needs the shape of the values" } }
+    if n_boot == 0 { fail Invalid { reason: "a bootstrap needs a draw" } }
+    if !(level > 0.0 && level < 1.0) { fail Invalid { reason: "a level must be strictly between 0 and 1" } }
+    let timed = resample is .Time { .. }
+    let (places, count) = unit_places(resample, values.len() / periods, periods)?
+    let units: Vec<Tally> = Vec.filled<Tally>(count, Tally {})
+    for i in 0..values.len() {
+        let value = values[i].to_f64()
+        let base = if baseline is .Some(b) { b.values[i].to_f64() } else { 0.0 }
+        if !value.is_finite() || !base.is_finite() { continue }
+        let place = places[if timed { i % periods } else { i / periods }]
+        units[place].add(if statistic is .Rmse { Tally { count: 1, value: value * value, base: base * base } } else { Tally { count: 1, value, base } })
+    }
+    if !timed { units.retain { u => u.count > 0 } }
+
+    let total = Tally {}
+    let n_units: u64 = 0
+    for u in units {
+        total.add(u)
+        n_units += if u.count > 0 { 1 } else { 0 }
+    }
+    let nan = std.f64.NAN
+    let estimate = if total.count > 0 { total.evaluate(statistic, baseline) } else { nan }
+    if estimate.is_nan() { return Interval { estimate, lower: nan, upper: nan, n: total.count, n_units, n_draws: 0 } }
+
+    let size = units.len()
+    let block = if resample is .Time { block_size } { block_size } else { 1 }
+    let found: Vec<f64> = []
+    for _ in 0..n_boot {
+        let sample = Tally {}
+        let taken: u64 = 0
+        while taken < size {
+            let first = draw(size)
+            if first >= size { fail Invalid { reason: "a draw must be below its size" } }
+            let length = std.num.min(block, size - taken)
+            for k in 0..length { sample.add(units[(first + k) % size]) }
+            taken += length
+        }
+        if sample.count == 0 { continue }
+        let x = sample.evaluate(statistic, baseline)
+        if x.is_finite() { found.push(x) }
+    }
+    if found.len() == 0 { return Interval { estimate, lower: nan, upper: nan, n: total.count, n_units, n_draws: 0 } }
+    found.sort()
+    let tail = (1.0 - level) / 2.0
+    Interval { estimate, lower: percentile(found, tail), upper: percentile(found, 1.0 - tail), n: total.count, n_units, n_draws: found.len() }
+}

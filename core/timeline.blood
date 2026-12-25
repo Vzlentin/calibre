@@ -1,0 +1,74 @@
+namespace calibre
+
+/// Consecutive positions of periods.
+@derive(Copy, Eq, Show)
+pub struct Positions { pub first: u64, pub count: u64 }
+
+/// The positions from `first` to the one before `end`.
+priv fn positions(first: u64, end: u64) -> Positions { Positions { first, count: std.u64.saturating_sub(end, first) } }
+
+/// Positions of a backtest or of a live run on a calendar, with one order per period.
+///
+/// The decision at the origin `t` reads the data up to `t`, and orders for the period
+/// `t + lead_time + 1`. Its settlements start at `t + 1`. The orders before the first one drive
+/// the first `lead_time` settlements, so these are not scored. `Timeline.new` and
+/// `Timeline.ending_at` are the only ways in.
+@derive(Copy)
+pub struct Timeline {
+    /// Number of periods of the calendar.
+    priv periods: u64
+    /// Position of the first decision.
+    priv first_order: u64
+    priv orders: u64
+    priv lead_time: u64
+    /// Origins with a complete horizon before the first decision. The calendar can hold fewer.
+    priv calibration_origins: u64
+    priv horizon: u64
+}
+
+/// The horizon must reach the period that an order covers. `review` must be 1.
+pub fn Timeline.new(periods: u64, first_order: u64, orders: u64, lead_time: u64, calibration_origins: u64, horizon: u64, review: u64) -> Timeline fails { Invalid } {
+    if review != 1 { fail Invalid { reason: "a timeline orders each period, so its review must be 1" } }
+    if orders == 0 || calibration_origins == 0 { fail Invalid { reason: "a timeline needs an order and a calibration origin" } }
+    if horizon <= lead_time { fail Invalid { reason: "the horizon must be above the lead time" } }
+    if first_order == 0 || first_order >= periods { fail Invalid { reason: "the first order must be a period of the calendar, after the first one" } }
+    if orders > periods - first_order { fail Invalid { reason: "an order falls after the end of the calendar" } }
+    Timeline { periods, first_order, orders, lead_time, calibration_origins, horizon }
+}
+
+/// Timeline whose last scored period is `cutoff`, so it reads no data after `cutoff`.
+pub fn Timeline.ending_at(periods: u64, cutoff: u64, orders: u64, lead_time: u64, calibration_origins: u64, horizon: u64, review: u64) -> Timeline fails { Invalid } {
+    if cutoff >= periods { fail Invalid { reason: "the cutoff must be a period of the calendar" } }
+    if lead_time >= cutoff || orders >= cutoff - lead_time { fail Invalid { reason: "the periods before the cutoff are too few for the orders" } }
+    Timeline.new(periods, cutoff - lead_time - orders, orders, lead_time, calibration_origins, horizon, review)?
+}
+
+/// Origins before the first decision that calibrate the bounds, from the second period at the
+/// earliest.
+pub fn Timeline.calibration(t: Timeline) -> Positions {
+    let back = std.u64.saturating_add(t.calibration_origins, t.horizon)
+    positions(std.num.max(std.u64.saturating_sub(t.first_order, back), 1), t.first_order)
+}
+
+pub fn Timeline.decisions(t: Timeline) -> Positions { Positions { first: t.first_order, count: t.orders } }
+
+/// The calibration origins, then the decisions.
+pub fn Timeline.origins(t: Timeline) -> Positions { positions(t.calibration().first, t.first_order + t.orders) }
+
+/// `lead_time` periods that are not scored, then one per order. They can run past the calendar.
+pub fn Timeline.settlements(t: Timeline) -> Positions { Positions { first: t.first_order + 1, count: t.lead_time + t.orders } }
+
+/// Settlements inside the calendar.
+pub fn Timeline.settled(t: Timeline) -> Positions { positions(t.first_order + 1, t.data_limit()) }
+
+/// Scored settlements inside the calendar.
+pub fn Timeline.scored(t: Timeline) -> Positions { positions(t.first_order + 1 + t.lead_time, t.data_limit()) }
+
+/// Last period that a fit before the first decision may read.
+pub fn Timeline.fit_cutoff(t: Timeline) -> u64 { t.first_order }
+
+/// Number of leading periods that the timeline reads.
+pub fn Timeline.data_limit(t: Timeline) -> u64 {
+    let all = t.settlements()
+    std.num.min(all.first + all.count, t.periods)
+}

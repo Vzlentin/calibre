@@ -14,6 +14,7 @@ This branch is a rewrite of the Python library on `main`. It's early, and Blood 
 | Reconciliation | bottom-up |
 | Conformal | rolling split and delayed ACI, one-sided or symmetric, per step or on spans of steps, with a level per node |
 | Censored sales | Kaplan-Meier split and ACI, online risk control and Bellman conformal inference, with score scales and pools of nodes |
+| Inventory | order-up-to and projected order-up-to policies, rollouts with lost sales, backtest timelines, bootstrap intervals |
 
 ```rust
 let panel = calibre.Panel.new(move series, periods, move data, move indptr, move starts, .None)?
@@ -68,8 +69,8 @@ isn't public yet.
 
 ## Next
 
-Our own models to replace the Nixtla ones: lag features, gradient boosting and ARIMA. MinT,
-conformal PID and ordering policies come after.
+Our own models to replace the Nixtla ones: lag features, gradient boosting and ARIMA. MinT and
+conformal PID come after.
 
 ## License
 

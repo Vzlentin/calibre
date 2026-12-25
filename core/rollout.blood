@@ -1,0 +1,109 @@
+namespace calibre
+
+/// Outcome of `T` periods of `B` series. The arrays are `[B, T]`, and hold the fields of
+/// `OrderResult` and `Settlement`.
+pub struct RolloutResult {
+    pub count: u64
+    pub periods: u64
+    /// Periods that ordered, from the first one. The orders after them are 0.
+    pub decisions: u64
+    pub orders: Vec<f32>
+    pub capped: Vec<bool>
+    pub arrivals: Vec<f32>
+    pub sales: Vec<f32>
+    pub missed: Vec<f32>
+    pub end_inventory: Vec<f32>
+    pub holding_cost: Vec<f32>
+    pub shortage_cost: Vec<f32>
+    pub final_state: InventoryState
+}
+
+/// Share of the decisions with a capped order, 0 without a decision.
+pub fn RolloutResult.capped_fraction(r: RolloutResult) -> f64 {
+    if r.decisions == 0 { return 0.0 }
+    let capped: u64 = 0
+    for x in r.capped { capped += if x { 1 } else { 0 } }
+    capped.to_f64() / (r.decisions * r.count).to_f64()
+}
+
+/// Sum of the costs `[B, T]` from the period `start` on.
+priv fn RolloutResult.sum_costs(r: RolloutResult, costs: [f32], start: u64) -> f64 {
+    let sum: f64 = 0.0
+    for s in 0..r.count {
+        for t in start..r.periods { sum += costs[s * r.periods + t].to_f64() }
+    }
+    sum
+}
+
+pub fn RolloutResult.total_holding_cost(r: RolloutResult) -> f64 { r.sum_costs(r.holding_cost, 0) }
+
+pub fn RolloutResult.total_shortage_cost(r: RolloutResult) -> f64 { r.sum_costs(r.shortage_cost, 0) }
+
+/// Holding plus shortage cost from the period `start` on, to leave out the periods that orders
+/// from before the rollout drive. It is 0 after the last period.
+pub fn RolloutResult.cost_from(r: RolloutResult, start: u64) -> f64 { r.sum_costs(r.holding_cost, start) + r.sum_costs(r.shortage_cost, start) }
+
+pub fn RolloutResult.total_cost(r: RolloutResult) -> f64 { r.cost_from(0) }
+
+/// Order and settle each period of `demand [B, T]`, from the state `initial`.
+///
+/// `order` gives the orders of a period from the state before its demand. `record` then gets the
+/// sales of the period and the state after them, also in a period that does not order. They never
+/// get the demand, because a stockout hides the lost sales. Both get `stepper`, so it can learn
+/// from the sales, and they own the copies that they get. Only the first `order_steps` periods
+/// order, all of them with `.None`.
+pub fn rollout<S>(
+    initial: InventoryState,
+    demand: [f32],
+    holding: f64,
+    shortage: f64,
+    order_steps: Option<u64>,
+    mut stepper: S,
+    order: (mut S, u64, move InventoryState) -> OrderResult from {} fails E,
+    record: (mut S, u64, move Vec<f32>, move InventoryState) -> () from {} fails E,
+) -> RolloutResult fails { Invalid, E } {
+    let n = initial.count()
+    if demand.len() % n != 0 { fail Invalid { reason: "the demand needs one value per series and period" } }
+    check_demand(demand)?
+    check_unit_costs(holding, shortage)?
+    let periods = demand.len() / n
+    let decisions = std.num.min(order_steps ?? periods, periods)
+    let size = n * periods
+    let out = RolloutResult {
+        count: n
+        periods
+        decisions
+        orders: Vec.filled<f32>(size, 0.0)
+        capped: Vec.filled<bool>(size, false)
+        arrivals: Vec.filled<f32>(size, 0.0)
+        sales: Vec.filled<f32>(size, 0.0)
+        missed: Vec.filled<f32>(size, 0.0)
+        end_inventory: Vec.filled<f32>(size, 0.0)
+        holding_cost: Vec.filled<f32>(size, 0.0)
+        shortage_cost: Vec.filled<f32>(size, 0.0)
+        final_state: initial.clone()
+    }
+    for t in 0..periods {
+        let placed = if t < decisions {
+            order(mut stepper, t, move out.final_state.clone())?
+        } else {
+            OrderResult { orders: Vec.filled<f32>(n, 0.0), capped: Vec.filled<bool>(n, false) }
+        }
+        check_orders(placed.orders, n)?
+        if placed.capped.len() != n { fail Invalid { reason: "each order needs a capped flag" } }
+        let settled = advance(mut out.final_state, placed.orders, [demand[s * periods + t] for s in 0..n], holding, shortage)
+        for s in 0..n {
+            let at = s * periods + t
+            out.orders[at] = placed.orders[s]
+            out.capped[at] = placed.capped[s]
+            out.arrivals[at] = settled.arrivals[s]
+            out.sales[at] = settled.sales[s]
+            out.missed[at] = settled.missed[s]
+            out.end_inventory[at] = settled.end_inventory[s]
+            out.holding_cost[at] = settled.holding_cost[s]
+            out.shortage_cost[at] = settled.shortage_cost[s]
+        }
+        record(mut stepper, t, move settled.sales, move out.final_state.clone())?
+    }
+    out
+}

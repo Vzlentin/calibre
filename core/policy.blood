@@ -1,0 +1,157 @@
+namespace calibre
+
+@derive(Copy, Eq)
+pub enum PolicyKind {
+    /// Order the bound on the demand up to the next arrival, minus the stock and all the units in
+    /// transit.
+    OrderUpTo,
+    /// Project the stock to the arrival of the order with the point forecasts, at least 0 after
+    /// each step. Then order the bound on the demand between that arrival and the next, minus the
+    /// projected stock.
+    ProjectedOrderUpTo,
+}
+
+/// Rule that turns forecasts, bounds and a state into orders. `Policy.new` is the only way in.
+pub struct Policy {
+    priv kind: PolicyKind
+    /// Periods between an order and its arrival.
+    priv lead_time: u64
+    /// Periods between two orders.
+    priv review: u64
+    /// Largest order, one value for all the series or one for each. A bound that is `+inf` or NaN
+    /// orders it. With `.None`, such a bound orders up to the point forecast.
+    priv max_order: Option<Vec<f32>>
+    /// Round the orders to the nearest integer, and a tie to the even one. This comes after
+    /// `max_order`, so a rounded order can be above it.
+    priv round_orders: bool
+    /// Columns of the target. The orders only read one, the others are for a calibrator that
+    /// plans ahead.
+    priv lookahead_steps: u64
+}
+
+pub fn Policy.new(
+    kind: PolicyKind,
+    lead_time: u64,
+    review: u64,
+    move max_order: Option<Vec<f32>>,
+    round_orders: bool,
+    lookahead_steps: u64,
+) -> Policy fails { Invalid } {
+    if review == 0 || lookahead_steps == 0 { fail Invalid { reason: "a policy needs a review and a lookahead of at least 1" } }
+    if max_order is .Some(most) && (most.len() == 0 || !all_units(most)) { fail Invalid { reason: "a maximum order must be finite and at least 0" } }
+    Policy { kind, lead_time, review, max_order: move max_order, round_orders, lookahead_steps }
+}
+
+/// The demand that the policy needs bounds for: the target to give to `replay`.
+pub fn Policy.target(p: Policy) -> Target {
+    let first = match p.kind {
+        .OrderUpTo => 1
+        .ProjectedOrderUpTo => p.lead_time + 1
+    }
+    .Span { first, last: p.lead_time + p.review, columns: p.lookahead_steps }
+}
+
+/// Order of series `s`, and true when it does not follow the bound.
+priv fn Policy.order(p: Policy, s: u64, stock: f64, point: f64, bound: f64) -> (f32, bool) {
+    let open = bound.is_nan() || bound == std.f64.INFINITY
+    // `maximum` keeps a NaN, so that it reaches the order and the settlement refuses it.
+    let wanted = if open { std.f64.INFINITY } else { std.f64.maximum(bound - stock, 0.0) }
+    let (units, capped) = if p.max_order is .Some(most) {
+        let limit = most[if most.len() == 1 { 0 } else { s }].to_f64()
+        if wanted > limit { (limit, true) } else { (wanted, false) }
+    } else if open {
+        (std.f64.maximum(point - stock, 0.0), true)
+    } else {
+        (wanted, false)
+    }
+    ((if p.round_orders { std.f64.round_ties_even(units) } else { units }).to_f32(), capped)
+}
+
+/// Orders of one period, `[B]` each.
+pub struct OrderResult {
+    pub orders: Vec<f32>
+    /// True where the order does not follow the bound: it was `+inf` or NaN, or the order was
+    /// above the maximum.
+    pub capped: Vec<bool>
+}
+
+/// Orders of a policy on forecasts and bounds that exist before the rollout. Origin `t` orders
+/// in period `t`.
+pub struct PolicyStepper {
+    priv policy: Policy
+    priv count: u64
+    priv columns: u64
+    priv origins: u64
+    /// Column of `points` and `bounds` that the orders go up to.
+    priv column: u64
+    /// `[B, C, O]`
+    priv points: Vec<f32>
+    priv bounds: Vec<f32>
+    /// `[B, H, O]`. With `.None`, a projection reads the steps from the columns of `points`.
+    priv step_points: Option<Vec<f32>>
+}
+
+/// `points` and `bounds` are `[count, columns, O]`, for the target of the policy. A projection
+/// with a lead time also needs a forecast of each step before the arrival: `step_points
+/// [count, H, O]`, or one column per step up to the arrival when the review is 1.
+pub fn PolicyStepper.new(
+    move policy: Policy,
+    count: u64,
+    columns: u64,
+    move points: Vec<f32>,
+    move bounds: Vec<f32>,
+    move step_points: Option<Vec<f32>>,
+) -> PolicyStepper fails { Invalid } {
+    let width = std.u64.saturating_mul(count, columns)
+    if width == 0 || points.len() % width != 0 || bounds.len() != points.len() {
+        fail Invalid { reason: "points and bounds need one value per series, column and origin" }
+    }
+    if policy.max_order is .Some(most) && most.len() != 1 && most.len() != count {
+        fail Invalid { reason: "a maximum order needs one value, or one per series" }
+    }
+    let origins = points.len() / width
+    let lead = policy.lead_time
+    let projected = policy.kind is .ProjectedOrderUpTo
+    if step_points is .Some(steps) {
+        let row = count * origins
+        if (if row == 0 { steps.len() != 0 } else { steps.len() % row != 0 }) { fail Invalid { reason: "step points need one value per series, step and origin" } }
+        if projected && row > 0 && steps.len() / row < lead { fail Invalid { reason: "a projection needs a point for each step of the lead time" } }
+    } else if projected && lead > 0 && (policy.review != 1 || columns <= lead) {
+        fail Invalid { reason: "a projection without step points needs a review of 1 and a column for each step up to the arrival" }
+    }
+    let column = if projected && step_points.is_none() { lead } else { 0 }
+    PolicyStepper { policy: move policy, count, columns, origins, column, points: move points, bounds: move bounds, step_points: move step_points }
+}
+
+/// Stock of series `s` when an order of origin `t` arrives, if the demand follows the points.
+priv fn PolicyStepper.project(p: PolicyStepper, s: u64, t: u64, state: InventoryState) -> f64 {
+    let steps: [f32] = if p.step_points is .Some(given) { given } else { p.points }
+    let width = steps.len() / p.count
+    let lead = p.policy.lead_time
+    let stock = state.on_hand[s].to_f64()
+    for k in 0..lead {
+        let demand = std.f64.maximum(steps[s * width + k * p.origins + t].to_f64(), 0.0)
+        stock = std.f64.maximum(stock + state.in_transit[s * lead + k].to_f64() - demand, 0.0)
+    }
+    stock
+}
+
+/// Orders of period `t`, from the state before its demand.
+pub fn PolicyStepper.step(p: PolicyStepper, t: u64, state: InventoryState) -> OrderResult fails { Invalid } {
+    if state.count() != p.count { fail Invalid { reason: "the state and the forecasts must have the same series" } }
+    if state.lead_time != p.policy.lead_time { fail Invalid { reason: "the state and the policy must have the same lead time" } }
+    if t >= p.origins { fail Invalid { reason: "each period that orders needs an origin" } }
+    let out = OrderResult { orders: [], capped: [] }
+    for s in 0..p.count {
+        let at = (s * p.columns + p.column) * p.origins + t
+        let point = p.points[at].to_f64()
+        let (stock, goal) = match p.policy.kind {
+            .OrderUpTo => (state.position(s).to_f64(), point)
+            .ProjectedOrderUpTo => (p.project(s, t, state), std.f64.maximum(point, 0.0))
+        }
+        let (order, capped) = p.policy.order(s, stock, goal, p.bounds[at].to_f64())
+        out.orders.push(order)
+        out.capped.push(capped)
+    }
+    out
+}

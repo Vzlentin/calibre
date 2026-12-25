@@ -1,0 +1,109 @@
+namespace calibre
+
+/// Service level `shortage / (holding + shortage)` that balances the two unit costs. It is the
+/// level to give to `replay`.
+pub fn critical_ratio(holding: f64, shortage: f64) -> f64 fails { Invalid } {
+    if !positive(holding) || !positive(shortage) { fail Invalid { reason: "the unit costs of a ratio must be finite and above 0" } }
+    shortage / (holding + shortage)
+}
+
+/// Stock and units on order of `B` series, before the next period settles.
+///
+/// `InventoryState.new` is the only way in, so every other function trusts the arrays.
+pub struct InventoryState {
+    /// `[B]`
+    priv on_hand: Vec<f32>
+    /// `[B, L]`
+    priv in_transit: Vec<f32>
+    /// Number of slots `L`, 0 when an order arrives in its own period.
+    priv lead_time: u64
+}
+
+/// True when each value is finite and at least 0.
+priv fn all_units(xs: [f32]) -> bool {
+    for x in xs {
+        if !(x.is_finite() && x >= 0.0) { return false }
+    }
+    true
+}
+
+pub fn InventoryState.new(move on_hand: Vec<f32>, move in_transit: Vec<f32>, lead_time: u64) -> InventoryState fails { Invalid } {
+    if on_hand.len() == 0 { fail Invalid { reason: "a state needs a series" } }
+    if in_transit.len() != std.u64.saturating_mul(on_hand.len(), lead_time) { fail Invalid { reason: "the units in transit need one value per series and slot" } }
+    if !all_units(on_hand) || !all_units(in_transit) { fail Invalid { reason: "stock and transit must be finite and at least 0" } }
+    InventoryState { on_hand: move on_hand, in_transit: move in_transit, lead_time }
+}
+
+pub fn InventoryState.count(state: InventoryState) -> u64 { state.on_hand.len() }
+
+/// Stock of each series, `[B]`.
+pub fn InventoryState.on_hand(state: InventoryState) -> [f32] { state.on_hand }
+
+/// Units on order, `[B, L]`. Slot 0 arrives in the next period, slot 1 one period later.
+pub fn InventoryState.in_transit(state: InventoryState) -> [f32] { state.in_transit }
+
+/// Stock plus all the units in transit of series `s`.
+pub fn InventoryState.position(state: InventoryState, s: u64) -> f32 {
+    let transit: f32 = 0.0
+    for x in state.in_transit.view_of()[s * state.lead_time..(s + 1) * state.lead_time] { transit += x }
+    state.on_hand[s] + transit
+}
+
+/// Outcome of one period, `[B]` each.
+pub struct Settlement {
+    pub arrivals: Vec<f32>
+    pub sales: Vec<f32>
+    /// Demand above the stock. It is lost, not backordered.
+    pub missed: Vec<f32>
+    pub end_inventory: Vec<f32>
+    pub holding_cost: Vec<f32>
+    pub shortage_cost: Vec<f32>
+}
+
+priv fn check_unit_costs(holding: f64, shortage: f64) fails { Invalid } {
+    if !all_units([holding.to_f32(), shortage.to_f32()]) { fail Invalid { reason: "the unit costs must be finite and at least 0" } }
+}
+
+/// A negative demand is valid: it adds stock.
+priv fn check_demand(demand: [f32]) fails { Invalid } {
+    if largest_bits(demand) >= 0x7f80_0000 { fail Invalid { reason: "the demand must be finite" } }
+}
+
+priv fn check_orders(orders: [f32], count: u64) fails { Invalid } {
+    if orders.len() != count || !all_units(orders) { fail Invalid { reason: "each series needs an order that is finite and at least 0" } }
+}
+
+/// Settle one period with lost sales: receive slot 0, sell, then put `orders` in transit.
+/// Without a lead time, `orders` arrives before the sales.
+pub fn settle(mut state: InventoryState, orders: [f32], demand: [f32], holding: f64, shortage: f64) -> Settlement fails { Invalid } {
+    check_unit_costs(holding, shortage)?
+    if demand.len() != state.count() { fail Invalid { reason: "each series needs a demand" } }
+    check_demand(demand)?
+    check_orders(orders, state.count())?
+    advance(mut state, orders, demand, holding, shortage)
+}
+
+/// `settle` on arguments that are already checked.
+priv fn advance(mut state: InventoryState, orders: [f32], demand: [f32], holding: f64, shortage: f64) -> Settlement {
+    let lead = state.lead_time
+    let out = Settlement { arrivals: [], sales: [], missed: [], end_inventory: [], holding_cost: [], shortage_cost: [] }
+    for s in 0..state.count() {
+        let arrival = if lead > 0 { state.in_transit[s * lead] } else { orders[s] }
+        if lead > 0 {
+            for slot in s * lead + 1..(s + 1) * lead { state.in_transit[slot - 1] = state.in_transit[slot] }
+            state.in_transit[(s + 1) * lead - 1] = orders[s]
+        }
+        let available = state.on_hand[s] + arrival
+        let sold = std.f32.min(available, demand[s])
+        let lost = std.f32.max(demand[s] - sold, 0.0)
+        let left = available - sold
+        state.on_hand[s] = left
+        out.arrivals.push(arrival)
+        out.sales.push(sold)
+        out.missed.push(lost)
+        out.end_inventory.push(left)
+        out.holding_cost.push(left * holding.to_f32())
+        out.shortage_cost.push(lost * shortage.to_f32())
+    }
+    out
+}
