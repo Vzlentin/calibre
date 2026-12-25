@@ -233,7 +233,7 @@ priv fn check_method(m: Calibrator, levels: [f64], score: Score) fails { Invalid
             check_loss(loss)?
             check_grid(grid, count, score)?
         }
-        .Censored { law, method } => method.check(law, count, score)?
+        .Censored { law, method } => method.check(law, levels, score)?
     }
 }
 
@@ -250,9 +250,10 @@ priv fn check_levels(levels: [f64], count: u64) fails { Invalid } {
     }
 }
 
-/// Refuse the settings of a method for censored sales that do not fit its law, `count` nodes or
-/// the score.
-priv fn CensoredMethod.check(m: CensoredMethod, law: Law, count: u64, score: Score) fails { Invalid } {
+/// Refuse the settings of a method for censored sales that do not fit its law, the levels of the nodes
+/// or the score.
+priv fn CensoredMethod.check(m: CensoredMethod, law: Law, levels: [f64], score: Score) fails { Invalid } {
+    let count = levels.len()
     match m {
         .KmSplit { .. } => {
             check_scores(law, count, score)?
@@ -267,8 +268,10 @@ priv fn CensoredMethod.check(m: CensoredMethod, law: Law, count: u64, score: Sco
             check_step(gamma)?
             check_loss(loss)?
             if !(loss is .Miss) && !(score is .Signed) { fail Invalid { reason: "a loss in units of the truth needs the signed score" } }
-            if target_risk is .Some(risk) && !(risk > 0.0 && risk < 1.0) {
-                fail Invalid { reason: "the target risk must be strictly between 0 and 1" }
+            for level in levels {
+                // One minus a tiny level rounds to 1.
+                let risk = target_risk ?? 1.0 - level
+                if !(risk > 0.0 && risk < 1.0) { fail Invalid { reason: "the target risk must be strictly between 0 and 1" } }
             }
         }
         .Bellman { gamma, lookahead, grid, lambda_init, lambda_max, cost_weights } => {

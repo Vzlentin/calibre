@@ -92,6 +92,22 @@ test "the Kaplan-Meier window answers from the scores that it holds now" {
     assert law.quantile(0.5) == std.f64.INFINITY
 }
 
+test "the expected loss of a censored score has the bits of calibre" {
+    // KMSurvival.expected_loss gives 0.5. A sum from the largest score down gives 0.5000000000000001.
+    let law = Survival.new()
+    for i in 1..=10u64 { law.add(i.to_f64(), i == 2 || (i >= 5 && i <= 7), 1.0, 0) }
+    law.turn(0)
+    assert law.expected_loss(.Miss, 8.0, 2.0, 1.0) == 0.5
+}
+
+test "a sum has the bits of numpy" {
+    // numpy.sum(1.0 / numpy.arange(1, n + 1)), in one block and in several, then with 0 for the first 11 values.
+    assert numpy_sum(0, 7, 0) { i => 1.0 / (i + 1).to_f64() } == 2.5928571428571425
+    assert numpy_sum(0, 24, 0) { i => 1.0 / (i + 1).to_f64() } == 3.775958177753507
+    assert numpy_sum(0, 300, 0) { i => 1.0 / (i + 1).to_f64() } == 6.282663880299504
+    assert numpy_sum(0, 300, 11) { i => 1.0 / (i + 1).to_f64() } == 3.262786535422159
+}
+
 test "a rank at a whole number does not move up with float drift" {
     assert conformal_rank(5, 5.0 / 6.0) == 5
     assert conformal_rank(28, 0.9) == 27
@@ -276,6 +292,7 @@ test "a replay refuses parameters outside their range" {
             bellman(law, [1.0, 0.0]),
         ]
         for gamma in [0.0f64, -0.2, std.f64.INFINITY, std.f64.NAN] {
+            bad.push(.Adaptive { gamma, window: 6 })
             bad.push(.Censored { law: law.clone(), method: .KmAdaptive { gamma, cap: false } })
             bad.push(.Censored { law: law.clone(), method: .Risk { loss: .Miss, gamma, target_risk: .None } })
             bad.push(.Censored { law: law.clone(), method: .Bellman { gamma, lookahead: 1, grid: 5, lambda_init: 1.0, lambda_max: 20.0, cost_weights: [1.0, 1.0] } })
@@ -288,6 +305,9 @@ test "a replay refuses parameters outside their range" {
         for i in 0..bad.len() {
             if accepted(span, levels, .Signed, bad[i])? { std.test.fail_msg("the bad method ${i} is accepted") }
         }
+        // One minus this level rounds to 1, which is no target for a mean loss.
+        assert !accepted(span, [0.6, 1e-17], .Signed, risk(.Miss, .None))?
+        assert accepted(span, [0.6, 1e-17], .Signed, risk(.Miss, .Some(0.3)))?
     }
 }
 
@@ -353,6 +373,80 @@ test "the seed alone decides the trees, not the number of threads" {
     }
 }
 
+/// Forecasts of 1 with the right number of points.
+priv fn ones(count: u64, horizon: u64, origins: [u64]) -> Forecasts {
+    Forecasts { points: Vec.filled<f32>(count * horizon * origins.len(), 1.0), count, horizon, origins: origins.to_vec() }
+}
+
+test "a replay refuses forecasts that do not fit the panel" {
+    provide { std.tasks.PoolTasks } {
+        let truth = pair(40)?
+        let long = ones(2, 4, [5, 6])
+        long.points.push(1.0)
+        let short = ones(2, 4, [5, 6])
+        short.points.truncate(15)
+        assert (try replay(ones(2, 4, [5, 39]), truth, .Step, [0.6, 0.6], .Signed, .Split { window: 6 })).is_ok()
+        let bad: Vec<Forecasts> = [
+            ones(2, 4, []), ones(2, 4, [5, 40]), ones(2, 4, [5, 5]), ones(2, 4, [6, 5]),
+            ones(1, 4, [5, 6]), ones(3, 4, [5, 6]), ones(2, 0, [5, 6]), move long, move short,
+        ]
+        for i in 0..bad.len() {
+            let levels: Vec<f64> = Vec.filled<f64>(bad[i].count, 0.6)
+            if (try replay(bad[i], truth, .Step, levels, .Signed, .Split { window: 6 })).is_ok() { std.test.fail_msg("the bad forecasts ${i} are accepted") }
+        }
+    }
+}
+
+test "a hierarchy refuses attributes and panels of other series" {
+    provide { std.tasks.PoolTasks } {
+        let store: Vec<Attribute> = [Attribute { name: "store", values: ["t1", "c1", "c1"] }]
+        assert (try Hierarchy.from_attributes(named(3), store, [[0]], true)).is_ok()
+        assert (try Hierarchy.from_attributes(named(2), store, [[0]], true)).is_err()
+        assert (try Hierarchy.from_attributes(named(4), store, [[0]], true)).is_err()
+        assert (try Hierarchy.from_attributes(named(3), store, [[0, 1]], true)).is_err()
+        assert (try Hierarchy.from_attributes([], [], [], true)).is_err()
+        let h = Hierarchy.from_attributes(named(2), [], [], true)?
+        assert (try h.aggregate(full([1.0, 2.0], 2)?)).is_ok()
+        assert (try h.aggregate(full([1.0, 2.0, 3.0], 3)?)).is_err()
+        assert (try h.aggregate(Panel.new(["s1", "s0"], 1, [1.0, 2.0], [0, 1, 2], [0, 0], .None)?)).is_err()
+    }
+}
+
+test "a hierarchy refuses a total that overflows" {
+    provide { std.tasks.PoolTasks } {
+        let h = Hierarchy.from_attributes(named(2), [], [], true)?
+        assert (try h.aggregate(full([1.0, 1.0, 1.0, 3.0], 2)?)).is_ok()
+        assert (try h.aggregate(full([1.0, 3e38, 1.0, 3e38], 2)?)).is_err()
+        assert (try h.aggregate(full([1.0, -3e38, 1.0, -3e38], 2)?)).is_err()
+    }
+}
+
+test "bottom-up refuses the forecasts of another number of series" {
+    provide { std.tasks.PoolTasks } {
+        let h = Hierarchy.from_attributes(named(2), [], [], true)?
+        assert (try bottom_up(ones(2, 1, [0]), h)).is_ok()
+        assert (try bottom_up(ones(1, 1, [0]), h)).is_err()
+        assert (try bottom_up(ones(3, 1, [0]), h)).is_err()
+    }
+}
+
+test "a combination refuses models, truth and strata of other shapes" {
+    provide { std.tasks.PoolTasks } {
+        let two = full([1.0, 2.0, 3.0, 4.0, 5.0, 6.0], 2)?
+        let three = full([1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0], 3)?
+        let set = ExpWeights { window: 2 }
+        let model = ones(2, 2, [0, 1])
+        assert (try set.combine([model.clone(), model.clone()], two, [0, 0])).is_ok()
+        assert (try set.combine([], two, [0, 0])).is_err()
+        for other in [ones(3, 2, [0, 1]), ones(2, 3, [0, 1]), ones(2, 2, [0, 2])] {
+            assert (try set.combine([model.clone(), other.clone()], two, [0, 0])).is_err()
+        }
+        assert (try set.combine([model.clone()], two, [0])).is_err()
+        assert (try set.combine([model.clone()], two, [0, 0, 0])).is_err()
+        assert (try set.combine([model.clone()], three, [0, 0])).is_err()
+    }
+}
+
 test "bad input is refused at the door" {
     assert (try Panel.new(["a", "a"], 2, [1.0, 2.0], [0, 1, 2], [0, 0], .None)).is_err()
     assert (try Panel.new(["a"], 1, [std.f32.NAN], [0, 1], [0], .None)).is_err()
@@ -360,4 +454,9 @@ test "bad input is refused at the door" {
     assert (try Panel.new(["a"], 2, [1.0, 2.0], [0, 2], [0], .Some([true, false]))).is_ok()
     assert (try Panel.new(["a"], 2, [1.0, 2.0], [0, 2], [0], .Some([true]))).is_err()
     assert (try Panel.new(["a"], 2, [1.0, 2.0], [0, 2], [0], .Some([true, false, false]))).is_err()
+    assert (try Panel.new([], 2, [], [0], [], .None)).is_err()
+    assert (try Panel.new(["a"], 2, [1.0, 2.0], [0, 2, 2], [0], .None)).is_err()
+    assert (try Panel.new(["a"], 2, [1.0, 2.0], [1, 2], [0], .None)).is_err()
+    assert (try Panel.new(["a"], 2, [1.0, 2.0], [0, 1], [0], .None)).is_err()
+    assert (try Panel.new(["a"], 2, [1.0, 2.0], [0, 2], [0, 0], .None)).is_err()
 }

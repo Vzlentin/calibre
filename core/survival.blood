@@ -21,11 +21,15 @@ pub struct Survival {
     priv fresh: Vec<Entry>
     /// Distinct uncensored scores in decreasing order. The law puts all its mass there and above.
     priv jumps: Vec<f64>
+    /// Mass at each jump, from the smallest jump up.
+    priv masses: Vec<f64>
     /// `above[i]` is the mass above `jumps[i]`. One more value holds the whole mass.
     priv above: Vec<f64>
+    /// Answers of `mass_from` since the last fit, NaN where there is none yet.
+    priv asked: Vec<f64>
 }
 
-pub fn Survival.new() -> Survival { Survival { entries: [], fresh: [], jumps: [], above: [1.0] } }
+pub fn Survival.new() -> Survival { Survival { entries: [], fresh: [], jumps: [], masses: [], above: [1.0], asked: [std.f64.NAN] } }
 
 pub fn Survival.clear(mut s: Survival) {
     s.entries.clear()
@@ -77,6 +81,7 @@ pub fn Survival.turn(mut s: Survival, oldest: u64) {
 /// Fit the law to the window.
 priv fn Survival.fit(mut s: Survival) {
     s.jumps.clear()
+    s.masses.clear()
     s.above.clear()
     // From the largest score down, `above` holds the share that survives each jump.
     let risk: f64 = 0.0
@@ -95,24 +100,24 @@ priv fn Survival.fit(mut s: Survival) {
             s.above.push(std.f64.max(1.0 - exact / risk, 0.0))
         }
     }
-    // From the smallest jump up, it holds the mass at each jump.
     let n = s.jumps.len()
     let survival: f64 = 1.0
     let jump = n
     while jump > 0 {
         jump -= 1
         let next = survival * s.above[jump]
-        s.above[jump] = survival - next
+        s.masses.push(survival - next)
         survival = next
     }
-    // Then the sum of the mass above, with what the product limit leaves after the last jump.
+    // Then `above` holds the sum of the mass above each jump, with what the product limit leaves after the last jump.
     let sum: f64 = 0.0
     for k in 0..n {
-        let mass = s.above[k]
         s.above[k] = sum + survival
-        sum += mass
+        sum += s.masses[n - 1 - k]
     }
     s.above.push(sum + survival)
+    s.asked.clear()
+    for _ in 0..=n { s.asked.push(std.f64.NAN) }
 }
 
 /// Smallest jump with a mass of at most `1 - tau` above it, `+inf` when there is none.
@@ -156,22 +161,48 @@ pub fn Survival.tails(s: Survival, theta: [f64], mut tail: [f64]) {
     }
 }
 
+/// Sum of `at(i)` for `first <= i < to`, with the bits that `numpy.sum` gives for the values `from..to`
+/// when those before `first` are 0: 8 running sums in each block of at most 128 values.
+priv fn numpy_sum(from: u64, to: u64, first: u64, at: (u64) -> f64) -> f64 {
+    if to <= first { return 0.0 }
+    let n = to - from
+    if n > 128 {
+        let middle = from + n / 2 - n / 2 % 8
+        return numpy_sum(from, middle, first, at) + numpy_sum(middle, to, first, at)
+    }
+    let whole = to - n % 8
+    let r: [f64; 8] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    for i in std.num.min(std.num.max(from, first), whole)..whole { r[(i - from) % 8] += at(i) }
+    let sum = ((r[0] + r[1]) + (r[2] + r[3])) + ((r[4] + r[5]) + (r[6] + r[7]))
+    for i in std.num.max(whole, first)..to { sum += at(i) }
+    sum
+}
+
+/// Mass at the jumps from `first` on, counted from the smallest one. The members of a pool ask for
+/// the same sums, so each one is computed once per fit.
+priv fn Survival.mass_from(mut s: Survival, first: u64) -> f64 {
+    if s.asked[first].is_nan() { s.asked[first] = numpy_sum(0, s.masses.len(), first) { i => s.masses[i] } }
+    s.asked[first]
+}
+
 /// Expected loss of the scaled threshold `theta`, when the latent score is at least `score`.
 /// The loss compares score units, `kappa` times the scaled ones.
-pub fn Survival.expected_loss(s: Survival, loss: Loss, theta: f64, score: f64, kappa: f64) -> f64 {
+///
+/// The sums follow the order of calibre to the last bit. When lambda comes back to 0, one bit more
+/// makes the Bellman plan prefer another of the candidates that cost nothing.
+pub fn Survival.expected_loss(mut s: Survival, loss: Loss, theta: f64, score: f64, kappa: f64) -> f64 {
     if theta == std.f64.INFINITY { return 0.0 }
     if theta == std.f64.NEG_INFINITY { return 1.0 }
     let upper = kappa * theta
-    let reached = std.slice.partition_point(s.jumps) { jump => jump >= score }
-    let mass = s.above[reached]
+    let n = s.jumps.len()
+    let first = n - std.slice.partition_point(s.jumps) { jump => jump >= score }
+    // What the product limit leaves after the last jump costs the maximum, 1.
+    let tail = s.above[0]
+    let mass = s.mass_from(first) + tail
     // No mass is left: a score above the threshold is a sure miss, and nothing is known below it.
     if mass <= SLACK { return if score > theta { loss.cost(upper, kappa * score) } else { 1.0 } }
-    if loss is .Miss {
-        let missed = std.slice.partition_point(s.jumps) { jump => kappa * jump > upper }
-        return s.above[std.num.min(missed, reached)] / mass
-    }
-    // The mass past the last jump costs the maximum, 1.
-    let sum = s.above[0]
-    for i in 0..reached { sum += (s.above[i + 1] - s.above[i]) * loss.cost(upper, kappa * s.jumps[i]) }
-    sum / mass
+    // The jumps up to the bound cost nothing.
+    let missed = std.num.max(first, n - std.slice.partition_point(s.jumps) { jump => kappa * jump > upper })
+    let cost = if loss is .Miss { s.mass_from(missed) } else { numpy_sum(0, n, missed) { i => s.masses[i] * loss.cost(upper, kappa * s.jumps[n - 1 - i]) } }
+    (cost + tail) / mass
 }

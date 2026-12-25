@@ -73,6 +73,9 @@ pub fn Hierarchy.from_attributes(
     let keys: Vec<u64> = Vec.filled<u64>(n, 0)
     for columns in levels {
         if columns.len() == 0 { fail Invalid { reason: "a level needs an attribute" } }
+        for c in columns {
+            if c >= attributes.len() { fail Invalid { reason: "a level names an unknown attribute" } }
+        }
         for i in 0..n {
             let key: u64 = 0
             for c in columns { key = key * factors[c].names.len() + factors[c].codes[i].to_u64() }
@@ -164,6 +167,8 @@ pub fn Hierarchy.aggregate(h: Hierarchy, p: Panel) -> Panel needs { std.tasks.Ta
             for t in 0..periods { row[t] = sum[t].to_f32() }
         }
     }
+    // The series are finite, but a sum can pass the range of float32.
+    if largest_bits(dense.view_of()[h.bottoms * periods..n * periods]) >= 0x7f80_0000 { fail Invalid { reason: "panel values must be finite" } }
     let starts: Vec<u64> = Vec.with_capacity(n)
     let indptr: Vec<u64> = [0]
     for node in 0..n {

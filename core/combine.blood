@@ -111,8 +111,8 @@ priv fn ExpWeights.weigh(set: ExpWeights, mut w: [f64]) {
 /// label `0..K` of each series. A model without a forecast gives its weight to the others.
 pub fn ExpWeights.combine(set: ExpWeights, models: [Forecasts], truth: Panel, strata: [u32]) -> Forecasts needs { std.tasks.Tasks } fails { Invalid } {
     let m = models.len()
-    if m == 0 || set.window == 0 || !(set.eta >= 0.0) || !(set.max_weight > 0.0) {
-        fail Invalid { reason: "exponential weights need a model, a window, eta >= 0 and max_weight > 0" }
+    if m == 0 || set.window == 0 || !(set.eta >= 0.0) || !(set.max_weight > 0.0 && set.max_weight <= 1.0) {
+        fail Invalid { reason: "exponential weights need a model, a window, eta >= 0 and 0 < max_weight <= 1" }
     }
     let first = models[0]
     let count = first.count

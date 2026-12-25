@@ -5,8 +5,25 @@ priv fn put_bounds(mut out: std.bytes.Bytes, b: calibre.Bounds) {
     put(mut out, b.cells)
 }
 
-/// One case: a ragged panel, two attributes, and the settings of every stage.
-priv fn run(mut w: Words, mut out: std.bytes.Bytes) needs { std.tasks.Tasks } fails { calibre.Invalid } {
+/// Lists of numbers, each with its length.
+priv fn lists(mut w: Words) -> Vec<Vec<u64>> {
+    let n = w.count()
+    let out: Vec<Vec<u64>> = []
+    for _ in 0..n { out.push(w.counts()) }
+    out
+}
+
+/// One case: its number of words, 1 when the core refuses it, then the array of each stage before that.
+pub fn run(mut w: Words, mut out: std.bytes.Bytes, fill: |mut Words, mut std.bytes.Bytes| -> Result<(), calibre.Invalid>) {
+    let stages = std.bytes.Bytes.new()
+    let refused = fill(mut w, mut stages).is_err()
+    out.push_u32_le((stages.len() / 4).to_u32() + 1)
+    out.push_u32_le(if refused { 1 } else { 0 })
+    out.push_bytes(stages)
+}
+
+/// A ragged panel, two attributes, and the settings of every stage. All words are read before the first stage.
+priv fn put_stages(mut w: Words, mut out: std.bytes.Bytes) needs { std.tasks.Tasks } fails { calibre.Invalid } {
     let periods = w.count()
     let starts = w.counts()
     let lengths = w.counts()
@@ -19,43 +36,58 @@ priv fn run(mut w: Words, mut out: std.bytes.Bytes) needs { std.tasks.Tasks } fa
     for name in ["a", "b"] { attributes.push(calibre.Attribute { name: name.clone(), values: [ "v${c}" for c in w.counts() ] }) }
     let origins = w.counts()
     let horizon = w.count()
-    let season = w.count()
+    let seasons = w.counts()
     let window = w.count()
     let memory = w.count()
     let first = w.count()
     let last = w.count()
-    let level = w.milli()
+    let levels = w.millis()
     let gamma = w.milli()
     let eta = w.real().to_f64()
     let max_weight = w.milli()
     let strata: Vec<u32> = [k.to_u32() for k in w.counts()]
-    let names: Vec<str> = ["s${1000 + i}" for i in 0..n]
+    let crossings = lists(mut w)
+    let total = w.count() == 1
+    let clash = w.count() == 1
+    let holes = w.counts()
+    let names: Vec<str> = [if clash && i == 0 { "total" } else { "s${1000 + i}" } for i in 0..n]
     let panel = calibre.Panel.new(move names, periods, move data, move indptr, move starts, .None)?
-    let hierarchy = calibre.Hierarchy.from_attributes(panel.series, attributes, [[0], [1], [0, 1]], true)?
+    let hierarchy = calibre.Hierarchy.from_attributes(panel.series, attributes, crossings, total)?
     let truth = hierarchy.aggregate(panel)?
     put(mut out, truth.data)
     put(mut out, [s.to_f32() for s in truth.starts])
     put(mut out, [k.to_f32() for k in hierarchy.level])
-    let naive = calibre.Model.SeasonalNaive { season }
-    let average = calibre.Model.WindowAverage { window }
-    let models: Vec<calibre.Forecasts> = [average.forecast(panel, origins, horizon)?, naive.forecast(panel, origins, horizon)?]
+    put(mut out, [b.to_f32() for b in std.bytes.of_str(std.text.join(hierarchy.nodes, "\n"))])
+    let models: Vec<calibre.Forecasts> = [calibre.Model.WindowAverage { window }.forecast(panel, origins, horizon)?]
     put(mut out, models[0].points)
-    put(mut out, models[1].points)
+    let seasonal: Vec<f32> = []
+    for season in seasons {
+        let naive = calibre.Model.SeasonalNaive { season }.forecast(panel, origins, horizon)?
+        seasonal.append_copy(naive.points)
+        models.push(move naive)
+    }
+    put(mut out, seasonal)
+    let size = n * horizon * origins.len()
+    for cell in holes { models[cell / size].points[cell % size] = std.f32.NAN }
     let mixed = calibre.ExpWeights { eta, window: memory, max_weight }.combine(models, panel, strata)?
     put(mut out, mixed.points)
     let nodes = calibre.bottom_up(mixed, hierarchy)?
     put(mut out, nodes.points)
-    let levels = Vec.filled<f64>(nodes.count, level)
     let span = calibre.Target.Span { first, last }
     for score in [calibre.Score.Signed, calibre.Score.Absolute] {
         for target in [calibre.Target.Step, span] {
-            put_bounds(mut out, calibre.replay(nodes, truth, target, levels, score, .Split { window: memory })?)
-            put_bounds(mut out, calibre.replay(nodes, truth, target, levels, score, .Adaptive { gamma, window: memory })?)
+            put_bounds(mut out, calibre.replay(nodes, truth, target, levels.view_of()[0..nodes.count], score, .Split { window: memory })?)
+            put_bounds(mut out, calibre.replay(nodes, truth, target, levels.view_of()[0..nodes.count], score, .Adaptive { gamma, window: memory })?)
         }
     }
 }
 
 /// `cases INPUT OUTPUT`
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
-    provide { std.tasks.PoolTasks } { over_cases() { mut w, mut out => try run(mut w, mut out) } }
+    provide { std.tasks.PoolTasks } {
+        over_cases() { mut w, mut out =>
+            run(mut w, mut out) { mut w, mut out => try put_stages(mut w, mut out) }
+            .Ok(())
+        }
+    }
 }
