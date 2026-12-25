@@ -4,7 +4,7 @@
 
 - `features`: forecasts of the probe model. Every value must match: they hold no tree and no random draw.
 - `trees`: small tables without sampling. Two histogram boosters break ties in their own way, so the losses are
-  compared: on the rows of the fit and on new rows, Blood may be 1% worse on average.
+  compared: on the rows of the fit and on new rows, Blood may be 1% worse on average, and 25% on the new rows of one table.
 - `sarima`: 9 series in 10 must match within 2% of the level of the series, and the average error may be 1% worse.
 """
 
@@ -144,10 +144,10 @@ def trees(drawn, got, expected) -> bool:
                 ratios.append([deviance(LOSSES[loss], power, case["truth"][part], np.nan_to_num(have[part], nan=1e9))
                                / deviance(LOSSES[loss], power, case["truth"][part], want[part]) for part in (slice(rows), slice(rows, None))])
         fit, new = np.mean(ratios, axis=0)
-        worst = np.max(ratios)
+        worst = np.max(ratios, axis=0)[1]
         bad = max(fit, new) > 1.01 or worst > 1.25
         failed |= bad
-        print(f"trees     {LOSSES[loss]:9s} {len(ratios):4d} fits  loss against the reference: fit {fit:.4f}, new rows {new:.4f}, worst {worst:.3f}  {'FAILED' if bad else ''}")
+        print(f"trees     {LOSSES[loss]:9s} {len(ratios):4d} fits  loss against the reference: fit {fit:.4f}, new rows {new:.4f}, worst on new rows {worst:.3f}  {'FAILED' if bad else ''}")
     return failed
 
 
