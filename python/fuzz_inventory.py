@@ -107,10 +107,18 @@ def draw_interval(rng: np.random.Generator) -> dict:
     paired = rng.random() < 0.6
     panels = [draw_units(rng, shape, whole) - some(rng, 0, 2) for _ in range(1 + paired)]
     holes = [np.where(rng.random(shape) < some(rng, 0.0, 0.2, 0.9), some(rng, np.nan, np.inf), array) for array in panels]
-    if paired and rng.random() < 0.1:
-        holes[1] = np.zeros(shape)
     span = (columns or rows) if unit == "time" else 1
-    c = dict(values=holes[0], columns=columns, baseline=holes[1] if paired else [], relative=int(paired and rng.random() < 0.5), statistic=STATISTICS.index(statistic),
+    relative, chance = int(paired and rng.random() < 0.5), rng.random()
+    if paired and chance < 0.1:
+        holes[1] = np.zeros(shape)
+    elif paired and chance < 0.2:  # the baseline sums to 0 as a whole, but not in each draw
+        steps = rng.poisson(6, shape)
+        holes = [panels[0], steps - rng.permutation(steps.ravel()).reshape(shape)]
+        statistic, relative = some(rng, "mean", "sum"), 1
+    elif unit == "time" and chance > 0.65:  # only one period has values, so many draws have none. The sum of nothing is not 0
+        holes[0] = np.where(np.arange(span) == rng.integers(span), panels[0], np.nan)
+        statistic, relative = "sum", 0
+    c = dict(values=holes[0], columns=columns, baseline=holes[1] if paired else [], relative=relative, statistic=STATISTICS.index(statistic),
              unit=UNITS.index(unit), groups=rng.integers(0, 6, rows) if unit == "group" else [], level=some(rng, 0.5, 0.8, 0.95), seed=int(rng.integers(2**31)),
              block_size=int(rng.integers(1, min(span, 9) + 1)), n_boot=some(rng, 1, 7, 100, 300), draws=[])
     size = span if unit == "time" else int(answer("interval", as_read("interval", c, KINDS))["counts"][1])

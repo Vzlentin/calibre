@@ -120,14 +120,32 @@ def nudged_interval(plain: Callable, shake: int, values: np.ndarray, weights: np
     return plain(values, np.where(weights > 0, held[0], 0.0) if alike else nudge(weights, shake), *args)
 
 
+GRIDS = (lambda i, last, miss: i * miss / last, lambda i, last, miss: i * (miss / last), lambda i, last, miss: i / last * miss,
+         lambda i, last, miss: miss - (last - i) * miss / last, lambda i, last, miss: miss - (last - i) / last * miss,
+         lambda i, last, miss: np.cumsum((i > 0) * (miss / last), axis=0))
+"""Other ways to write split `i` of 0 to `last` of the miss rate `miss`. A split that every way gives exactly does not move."""
+
+
+def another_grid(plain: Callable, shake: int, ordered: np.ndarray, counts: np.ndarray, levels: np.ndarray, size: int, cumulative=None) -> np.ndarray:
+    """The shortest interval of `plain`, with a grid of `GRIDS`."""
+    below = GRIDS[shake](np.arange(size)[:, None], size - 1, 1 - levels)
+    shares = np.clip([below, levels + below], 0, 1)
+    ranks = np.ceil(counts * shares).astype(int) - 1 if cumulative is None else np.searchsorted(cumulative, shares)
+    rows = np.arange(len(counts))
+    lower, upper = ordered[rows, np.clip(ranks, 0, counts - 1)]
+    best = np.argmin(upper - lower, axis=0)
+    return np.stack([lower[best, rows], upper[best, rows]], axis=-1).astype(np.float32)
+
+
 def nudged_method(self, plain: Callable, shake: int, *args) -> np.ndarray:
     return nudged(plain, shake, self, *args)
 
 
 SUMS = ((scores, "_curve", nudged_curve), (rank, "_weighted_quantile", nudged_weights), (km, "state_mean", nudged_pool), (bci, "state_mean", nudged_pool),
         (bci, "_bellman", nudged), (pid, "_seed_scale", nudged), (pid, "_forecast_scores", nudged), (pid.ConformalPID, "_integrator", nudged_method),
-        (dtaci.DtACI, "_target_level", nudged_method), (spci, "weighted_interval", nudged_interval))
-"""The functions of calibre whose sums another program can round in another way."""
+        (dtaci.DtACI, "_target_level", nudged_method), (spci, "weighted_interval", nudged_interval),
+        (rank, "_shortest_interval", another_grid))
+"""The functions of calibre whose sums or grids another program can round in another way."""
 
 
 @contextmanager
@@ -161,7 +179,7 @@ def stable(kind: str, c: dict, answer: Answer, tolerance: Callable[[str, dict, s
     method = METHODS[c["method"]]
     if method == "SPCI" and np.isnan(replayed(c, Traced(calibrator(c)))["threshold"]).any():
         return False
-    if method not in (*SUMMED, "NexCP", "SPCI", "DtACI") and not on_curve(c):
+    if method not in (*SUMMED, "NexCP", "EnbPI", "SPCI", "DtACI") and not on_curve(c):
         return True
     return unmoved(kind, c, answer, tolerance, SUMS)
 

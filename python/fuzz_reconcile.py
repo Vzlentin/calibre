@@ -86,14 +86,15 @@ def draw_combine(rng: np.random.Generator) -> dict:
     n, periods, horizon, whole = int(rng.integers(1, 9)), int(rng.integers(10, 40)), int(rng.integers(1, 5)), rng.random() < 0.5
     models = int(rng.random() < 0.3) + 1 if method == "PassThrough" else 1 if rng.random() < 0.05 else int(rng.integers(2, 5))
     c = draw_panel(rng, n, periods, whole)
-    if rng.random() < 0.7:
-        c["origins"] = np.arange(int(rng.integers(0, periods // 2)), periods)
+    from_start = method == "FrozenBestPerStratum" and rng.random() < 0.1  # the validation window starts at the first period
+    if from_start or rng.random() < 0.7:
+        c["origins"] = np.arange(0 if from_start else int(rng.integers(0, periods // 2)), periods)
     size = rng.choice([1, 8], n)
     points = draw_values(rng, (models, n, horizon, len(c["origins"])), whole) * size[:, None, None]
     points = np.where(rng.random(points.shape) < some(rng, 0.0, 0.05, 0.2), np.nan, points)
     strata = rng.integers(0, 3, n)
     window = int(rng.integers(1, 9)) if method == "FrozenBestPerStratum" else some(rng, 0, 1, 3, 10)
-    end = int(rng.integers(min(window + c["origins"][0], periods - 1), periods))
+    end = window if from_start else int(rng.integers(min(window + c["origins"][0], periods - 1), periods))
     # Each series changes its size after the validation, which a choice made then cannot know.
     later = np.concatenate([np.arange(first, first + length) for first, length in zip(c["starts"], c["lengths"], strict=True)]) > end
     c["data"] = np.where(later, c["data"] * np.repeat(rng.choice([1, 0, 9], n), c["lengths"]), c["data"]) * np.repeat(size, c["lengths"])
@@ -112,6 +113,8 @@ def draw_combine(rng: np.random.Generator) -> dict:
         calibration = [0, int(rng.integers(1, periods))]
     elif chance < 0.2:  # calibre refuses a start after the first validation origin
         calibration[0] = min(first + some(rng, 1, 1, 2), periods - 1)
+    elif chance < 0.3 and method == "FrozenBestPerStratum":  # calibre refuses a validation that ends one period after the first decision
+        calibration[1] = end - 1
     # A few cases leave a stratum out, or do not cover the validation window: calibre refuses them.
     eligible = np.maximum(rng.random((3 - (rng.random() < 0.25), models)) < 0.6, np.arange(models) == rng.integers(models))
     return c | dict(
