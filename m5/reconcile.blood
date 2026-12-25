@@ -1,0 +1,39 @@
+namespace m5
+
+/// Time one reconciler on the seasonal naive forecasts of every node. `fit_s` covers the residuals
+/// of the last origins before the first one, and the factorization.
+priv fn run_reconcile(move sales: Sales, name: str) -> str needs { std.tasks.Tasks } fails { calibre.Invalid } {
+    let Sales { series, attributes, values, days } = move sales
+    let n = series.len()
+    let panel = calibre.Panel.new(move series, days, move values, [s * days for s in 0..n + 1], Vec.filled<u64>(n, 0), .None)?
+    let hierarchy = calibre.Hierarchy.from_attributes(panel.series, attributes, levels(), true)?
+    let truth = hierarchy.aggregate(panel)?
+    let naive = calibre.Model.SeasonalNaive { season: SEASON }
+    let base = naive.forecast(truth, [FIRST_ORIGIN + o for o in 0..ORIGINS], HORIZON)?
+    let start = std.perf.now_ns()
+    // The target of the last of these origins is the sale of `FIRST_ORIGIN`.
+    let before: Vec<u64> = [FIRST_ORIGIN - ORIGINS + o for o in 0..ORIGINS]
+    let history = calibre.residual_window(naive.forecast(truth, before, 1)?, truth, before)?
+    let method: calibre.Reconciler = match name {
+        "ols" => .Ols
+        "wls_struct" => .WlsStruct
+        "wls_var" => .WlsVar { history: move history }
+        "mint_shrink" => .MinTShrink { history: move history }
+        _ => { fail calibre.Invalid { reason: "the reconciler is ols, wls_struct, wls_var or mint_shrink" } }
+    }
+    let fitted = method.fit(hierarchy)?
+    let fit = std.perf.now_ns()
+    let nodes = fitted.reconcile(base)?
+    let end = std.perf.now_ns()
+    let seconds = [milliseconds((fit - start).to_f64() / 1e9), milliseconds((end - fit).to_f64() / 1e9)]
+    "{\n  \"nodes\": ${nodes.count},\n  \"${name}\": {\n    \"fit_s\": ${seconds[0]},\n    \"reconcile_s\": ${seconds[1]}\n  }\n}\n"
+}
+
+// `blood build m5.reconcile` needs `main` to be the only function here.
+namespace m5.reconcile
+
+/// `m5.reconcile SOURCE KEEP METHOD`: the arguments of `m5`, then `ols`, `wls_struct`, `wls_var` or
+/// `mint_shrink`. A process per reconciler shows the peak memory of each.
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    provide { std.tasks.PoolTasks } { m5.program(.Reconcile) }
+}

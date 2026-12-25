@@ -705,9 +705,16 @@ test "a sum or a mean refuses quantile forecasts" {
         let hierarchy = Hierarchy.from_attributes(truth.series, [], [], true)?
         assert (try bottom_up(flat(), hierarchy)).is_ok()
         assert (try bottom_up(forecasts_of(.Cqr), hierarchy)).is_err()
-        let weights = ExpWeights { window: 6 }
+        let series = Hierarchy.from_attributes(truth.series, [], [], false)?
+        assert (try reconcile(flat(), series, .Ols)).is_ok()
+        assert (try reconcile(forecasts_of(.Cqr), series, .Ols)).is_err()
+        assert (try residual_window(flat(), truth, [5, 6])).is_ok()
+        assert (try residual_window(forecasts_of(.Cqr), truth, [5, 6])).is_err()
+        let weights = ExpWeights { window: .Some(6) }
         assert (try weights.combine([flat(), flat()], truth, [0, 0])).is_ok()
         assert (try weights.combine([forecasts_of(.Cqr), forecasts_of(.Cqr)], truth, [0, 0])).is_err()
+        // The only model keeps its quantiles.
+        assert PassThrough {}.combine([forecasts_of(.Cqr)])?.quantiles == forecasts_of(.Cqr).quantiles
     }
 }
 

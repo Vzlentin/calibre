@@ -10,10 +10,11 @@ This branch is a rewrite of the Python library on `main`. It's early, and Blood 
 | | |
 |---|---|
 | Data | `Panel` with series of different lengths, `Hierarchy` from attributes |
-| Forecasts | `SeasonalNaive`, `WindowAverage`, `SeasonalArima` for ARIMA(1,0,1)(0,1,0) with a constant, combined with `ExpWeights` |
+| Forecasts | `SeasonalNaive`, `WindowAverage`, `AR1`, `SeasonalArima` for ARIMA(1,0,1)(0,1,0) with a constant, `BootstrapEnsemble` |
 | Global models | `GlobalForecaster` trains any regressor on lags, rolling and expanding means, date features, covariates and scaled series, with refits and pools |
 | Boosted trees | `Booster`, a regressor on histograms with missing values, for the squared, Poisson, Tweedie and quantile loss |
-| Reconciliation | bottom-up |
+| Model choice | `BestPerStratum`, `FrozenBestPerStratum`, `ExpWeights` |
+| Reconciliation | bottom-up, `Ols`, `WlsStruct`, `WlsVar`, `MinTShrink`, for forecasts and their errors |
 | Conformal | rolling split, also on pools of nodes, NexCP, EnbPI, SPCI, delayed ACI, DtACI, conformal PID, quantile tracking and risk control, per step or on spans of steps, with a level per node, a seed from the errors of a fit, and the guarantee of each method |
 | Scores | one-sided, symmetric or asymmetric on point forecasts, CQR and quantile curves on quantile forecasts, and the pinball loss |
 | Censored sales | Kaplan-Meier split and ACI, online risk control and Bellman conformal inference, with score scales and pools of nodes |
@@ -103,10 +104,6 @@ You need Blood 0.0.22, and Clang 16 or newer on Linux.
 
 `./repro.py all` also fuzzes and times it against the Python library. That needs a version of it that
 isn't public yet.
-
-## Next
-
-MinT.
 
 ## License
 

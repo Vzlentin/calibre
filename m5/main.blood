@@ -93,7 +93,7 @@ priv fn run(move sales: Sales, out: Option<str>) -> str needs { std.tasks.Tasks,
     let average = calibre.Model.WindowAverage { window: WINDOW }
     let models: Vec<calibre.Forecasts> = [average.forecast(panel, origins, HORIZON)?, naive.forecast(panel, origins, HORIZON)?]
     ensemble.lap("forecast_s")
-    let weights = calibre.ExpWeights { eta: 1.0, window: WINDOW, max_weight: 0.8 }
+    let weights = calibre.ExpWeights { eta: 1.0, window: .Some(WINDOW), max_weight: 0.8 }
     let mixed = weights.combine(models, panel, Vec.filled<u32>(n, 0))?
     ensemble.lap("combine_s")
     let whole = calibre.bottom_up(mixed, hierarchy)?
@@ -108,10 +108,11 @@ priv fn run(move sales: Sales, out: Option<str>) -> str needs { std.tasks.Tasks,
 }
 
 @derive(Copy)
-pub enum Workload { Pipeline, Censored, Conformal }
+pub enum Workload { Pipeline, Censored, Conformal, Reconcile }
 
 /// `PROGRAM SOURCE [KEEP] [DUMP]`: the M5 CSV folder, keep every KEEP-th series (1 is all of
-/// them), and a folder for the raw float32 outputs.
+/// them), and a folder for the raw float32 outputs. `Reconcile` reads the name of a reconciler
+/// instead of the folder.
 pub fn program(workload: Workload) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } {
     let args = std.os.args()
     if args.len() == 0 {
@@ -119,7 +120,7 @@ pub fn program(workload: Workload) -> u8 needs { std.sys.Fs, std.sys.Env, std.sy
         return 2
     }
     let default: u64 = match workload {
-        .Pipeline => 1
+        .Pipeline | .Reconcile => 1
         .Censored | .Conformal => 32
     }
     let keep = if args.len() > 1 { std.num.parse_u64(args[1]) ?? default } else { default }
@@ -132,6 +133,7 @@ pub fn program(workload: Workload) -> u8 needs { std.sys.Fs, std.sys.Env, std.sy
             .Pipeline => run(move sales, out)?
             .Censored => run_censored(move sales, out)?
             .Conformal => run_conformal(move sales, out)?
+            .Reconcile => run_reconcile(move sales, out ?? "")?
         }
         std.sys.Stdio.write_out(report)?
         0

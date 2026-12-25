@@ -1,18 +1,29 @@
 namespace calibre
 
+/// Loss of the forecasts of a model: the mean absolute error, or the root of the mean squared error.
+@derive(Copy)
+pub enum ModelLoss { Mae, Rmse }
+
 /// Exponential weights: each model weighs `exp(-eta * loss / mean loss)`.
 ///
-/// The loss is the mean absolute error of the series of a stratum, over the last `window`
-/// origins whose target is known. One weight never passes `max_weight`.
+/// The loss is that of the series of a stratum, over the last `window` origins whose target is
+/// known, or all of them. One weight never passes `max_weight`.
 @derive(Copy)
 pub struct ExpWeights {
     pub eta: f64 = 1.0
-    pub window: u64
+    pub window: Option<u64>
     pub max_weight: f64 = 1.0
+    pub loss: ModelLoss = .Mae
 }
 
-/// Mean absolute error of each origin over the series of each stratum, into `[K, O]`.
-priv fn pooled_errors(f: Forecasts, p: Panel, strata: [u32], h: u64, mut mean: [f64]) {
+/// Losses `[M, H, K, O]` of the models for each stratum, from the targets known at each origin.
+priv struct Losses {
+    values: Vec<f64>
+    strata: u64
+}
+
+/// Mean absolute or squared error of each origin over the series of each stratum, into `[K, O]`.
+priv fn pooled_errors(f: Forecasts, p: Panel, strata: [u32], h: u64, loss: ModelLoss, mut mean: [f64]) {
     let n = f.origins.len()
     let counts: Vec<u64> = Vec.filled<u64>(mean.len(), 0)
     for s in 0..f.count {
@@ -21,7 +32,7 @@ priv fn pooled_errors(f: Forecasts, p: Panel, strata: [u32], h: u64, mut mean: [
         for o in 0..n {
             let e = points[o].to_f64() - p.at(s, f.origins[o] + h + 1).to_f64()
             if !e.is_nan() {
-                mean[row + o] += std.f64.abs(e)
+                mean[row + o] += if loss is .Rmse { e * e } else { std.f64.abs(e) }
                 counts[row + o] += 1
             }
         }
@@ -56,6 +67,46 @@ priv fn delayed_mean(errors: [f64], origins: [u64], h: u64, window: u64, mut kno
     for o in 0..n {
         while next < n && origins[next] + h + 1 <= origins[o] { next += 1 }
         known[o] = if next == 0 { std.f64.NAN } else { rolled[next - 1] }
+    }
+}
+
+/// Causal losses of models that share the series, steps and origins. `strata` holds the label
+/// `0..K` of each series, and `window` the last known origins that count.
+priv fn causal_losses(models: [Forecasts], truth: Panel, strata: [u32], window: Option<u64>, loss: ModelLoss) -> Losses needs { std.tasks.Tasks } fails { Invalid } {
+    let last = window ?? std.u64.MAX
+    if last == 0 { fail Invalid { reason: "the window of a loss needs at least 1 origin" } }
+    check_models(models, truth, strata)?
+    let m = models.len()
+    let first = models[0]
+    let horizon = first.horizon
+    let n = first.origins.len()
+    let groups: u64 = 1
+    for k in strata { groups = std.num.max(groups, k.to_u64() + 1) }
+    let row = groups * n
+    // Every (model, step) pair reads the series in the same order.
+    let losses: Vec<f64> = Vec.filled<f64>(m * horizon * row, 0.0)
+    std.tasks.par_for_chunks_mut(mut losses, row) { i, mut out =>
+        let h = i % horizon
+        let errors: Vec<f64> = Vec.filled<f64>(row, 0.0)
+        pooled_errors(models[i / horizon], truth, strata, h, loss, mut errors.items.slice_mut(0, row))
+        for k in 0..groups { delayed_mean(errors[k * n..(k + 1) * n], first.origins, h, last, mut out[k * n..(k + 1) * n]) }
+        if loss is .Rmse {
+            // A sliding sum can end a little below 0, and an unknown loss stays NaN.
+            for x in mut out { x = if x < 0.0 { 0.0 } else { x.sqrt() } }
+        }
+    }
+    Losses { values: move losses, strata: groups }
+}
+
+/// Models that a combiner compares: at least one, on the same series, steps and origins.
+priv fn check_models(models: [Forecasts], truth: Panel, strata: [u32]) fails { Invalid } {
+    if models.len() == 0 { fail Invalid { reason: "a combiner needs a model" } }
+    let first = models[0]
+    for f in models {
+        check_points(f)?
+        if f.count != first.count || f.horizon != first.horizon || !f.origins.view_of().eq(first.origins) || strata.len() != first.count || truth.count() != first.count {
+            fail Invalid { reason: "models, truth and strata must share the series, steps and origins" }
+        }
     }
 }
 
@@ -110,35 +161,21 @@ priv fn ExpWeights.weigh(set: ExpWeights, mut w: [f64]) {
 /// One forecast per series, step and origin from those of several models. `strata` holds the
 /// label `0..K` of each series. A model without a forecast gives its weight to the others.
 pub fn ExpWeights.combine(set: ExpWeights, models: [Forecasts], truth: Panel, strata: [u32]) -> Forecasts needs { std.tasks.Tasks } fails { Invalid } {
-    let m = models.len()
-    if m == 0 || set.window == 0 || !(set.eta >= 0.0) || !(set.max_weight > 0.0 && set.max_weight <= 1.0) {
-        fail Invalid { reason: "exponential weights need a model, a window, eta >= 0 and 0 < max_weight <= 1" }
+    if !(set.eta >= 0.0 && set.eta.is_finite()) || !(set.max_weight > 0.0 && set.max_weight <= 1.0) {
+        fail Invalid { reason: "exponential weights need a finite eta >= 0 and max_weight in (0, 1]" }
     }
+    let losses = causal_losses(models, truth, strata, set.window, set.loss)?
+    let m = models.len()
     let first = models[0]
     let count = first.count
     let horizon = first.horizon
     let n = first.origins.len()
-    for f in models {
-        check_points(f)?
-        if f.count != count || f.horizon != horizon || !f.origins.view_of().eq(first.origins) || strata.len() != count || truth.count() != count {
-            fail Invalid { reason: "models, truth and strata must share the series, steps and origins" }
-        }
-    }
-    let groups: u64 = 1
-    for k in strata { groups = std.num.max(groups, k.to_u64() + 1) }
+    let groups = losses.strata
     let row = groups * n
-    // Losses `[M, H, K, O]`: every (model, step) pair reads the series in the same order.
-    let losses: Vec<f64> = Vec.filled<f64>(m * horizon * row, 0.0)
-    std.tasks.par_for_chunks_mut(mut losses, row) { i, mut out =>
-        let h = i % horizon
-        let errors: Vec<f64> = Vec.filled<f64>(row, 0.0)
-        pooled_errors(models[i / horizon], truth, strata, h, mut errors.items.slice_mut(0, row))
-        for k in 0..groups { delayed_mean(errors[k * n..(k + 1) * n], first.origins, h, set.window, mut out[k * n..(k + 1) * n]) }
-    }
     // Weights `[H, K, O, M]`, next to each other per cell.
     let weights: Vec<f64> = Vec.filled<f64>(horizon * row * m, 0.0)
     for cell in 0..horizon * row {
-        for i in 0..m { weights[cell * m + i] = losses[i * horizon * row + cell] }
+        for i in 0..m { weights[cell * m + i] = losses.values[i * horizon * row + cell] }
         set.weigh(mut weights.items.slice_mut(cell * m, (cell + 1) * m))
     }
     let size = horizon * n

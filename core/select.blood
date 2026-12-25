@@ -1,0 +1,195 @@
+namespace calibre
+
+/// The forecasts of the only model. More than one model is refused.
+@derive(Copy)
+pub struct PassThrough {}
+
+pub fn PassThrough.combine(_: PassThrough, models: [Forecasts]) -> Forecasts fails { Invalid } {
+    if models.len() != 1 { fail Invalid { reason: "a pass-through takes one model" } }
+    let f = models[0]
+    Forecasts { points: f.points.clone(), count: f.count, horizon: f.horizon, origins: f.origins.clone(), quantiles: f.quantiles.clone() }
+}
+
+/// The model with the lowest loss of each stratum, step and origin, among those of `ExpWeights`.
+///
+/// Before the first known loss, the forecast is the mean of the models that have one. The first of
+/// equal models wins.
+@derive(Copy)
+pub struct BestPerStratum {
+    pub window: Option<u64>
+    pub loss: ModelLoss = .Mae
+}
+
+pub fn BestPerStratum.combine(set: BestPerStratum, models: [Forecasts], truth: Panel, strata: [u32]) -> Forecasts needs { std.tasks.Tasks } fails { Invalid } {
+    let losses = causal_losses(models, truth, strata, set.window, set.loss)?
+    let first = models[0]
+    let n = first.origins.len()
+    let cells = first.horizon * losses.strata * n
+    // Best model `[H, K, O]`, `.None` without a known loss.
+    let best: Vec<Option<u64>> = Vec.with_capacity<Option<u64>>(cells)
+    for cell in 0..cells {
+        let choice: Option<u64> = .None
+        let least = std.f64.INFINITY
+        for m in 0..models.len() {
+            let loss = losses.values[m * cells + cell]
+            if loss < least {
+                least = loss
+                choice = .Some(m)
+            }
+        }
+        best.push(choice)
+    }
+    let size = first.horizon * n
+    let points: Vec<f32> = Vec.filled<f32>(first.count * size, 0.0)
+    std.tasks.par_for_chunks_mut(mut points, size) { s, mut out =>
+        for i in 0..size {
+            let cell = (i / n * losses.strata + strata[s].to_u64()) * n + i % n
+            out[i] = match best[cell] {
+                .Some(m) => models[m].points[s * size + i]
+                .None => mean_forecast(models, s * size + i)
+            }
+        }
+    }
+    Forecasts { points: move points, count: first.count, horizon: first.horizon, origins: first.origins.clone() }
+}
+
+/// Mean of the models that have the forecast `at`, NaN without any.
+priv fn mean_forecast(models: [Forecasts], at: u64) -> f32 {
+    let sum: f64 = 0.0
+    let known: u64 = 0
+    for f in models {
+        let x = f.points[at]
+        if !x.is_nan() {
+            sum += x.to_f64()
+            known += 1
+        }
+    }
+    if known > 0 { (sum / known.to_f64()).to_f32() } else { std.f32.NAN }
+}
+
+/// One model per stratum for every step and origin, by the scaled one-step errors of a validation.
+///
+/// The validation has the `window` origins whose next period ends at the period `validation_end`.
+/// The choice reads no later sale. The error of a series is its mean absolute error where every
+/// eligible model has a forecast, over the mean step of its sales. The series of a stratum weigh
+/// the same, and the first of equal models wins. A stratum without an error has no model, and no
+/// forecast.
+pub struct FrozenBestPerStratum {
+    pub validation_end: u64
+    pub window: u64
+    /// Flags `[K, M]` of the models that each stratum can have. `.None` allows all of them.
+    pub eligible: Option<Vec<bool>>
+}
+
+/// Origins of the validation, on a calendar of `periods`.
+priv fn validation_origins(set: FrozenBestPerStratum, periods: u64) -> Vec<u64> fails { Invalid } {
+    if set.window == 0 || set.validation_end < set.window || set.validation_end >= periods {
+        fail Invalid { reason: "the validation needs a window of at least 1 origin inside the calendar" }
+    }
+    [o for o in set.validation_end - set.window..set.validation_end]
+}
+
+/// Origins whose one-step errors fit the reconciler: those of the validation, on a calendar of `periods`.
+///
+/// The calibration origins go from `first` to the period before `decision`, the first one that
+/// decides. The other combiners fit on all of them.
+pub fn FrozenBestPerStratum.fit_origins(set: FrozenBestPerStratum, periods: u64, first: u64, decision: u64) -> Vec<u64> fails { Invalid } {
+    let origins = validation_origins(set, periods)?
+    if set.validation_end > decision { fail Invalid { reason: "the validation must end before or at the first decision" } }
+    if origins[0] < first { fail Invalid { reason: "the calibration must cover every validation origin" } }
+    origins
+}
+
+/// Model of each series, `.None` where its stratum has no error to compare.
+pub fn FrozenBestPerStratum.select(set: FrozenBestPerStratum, models: [Forecasts], truth: Panel, strata: [u32]) -> Vec<Option<u64>> needs { std.tasks.Tasks } fails { Invalid } {
+    check_models(models, truth, strata)?
+    let origins = validation_origins(set, truth.periods)?
+    let columns = find_origins(models[0], origins)?
+    let m = models.len()
+    let groups: u64 = 0
+    for k in strata { groups = std.num.max(groups, k.to_u64() + 1) }
+    let allowed: Vec<bool> = match set.eligible {
+        .None => Vec.filled<bool>(groups * m, true)
+        .Some(flags) => flags.clone()
+    }
+    if allowed.len() % m != 0 || allowed.len() / m < groups { fail Invalid { reason: "each stratum needs its eligible models" } }
+    for k in 0..allowed.len() / m {
+        if !std.slice.any(allowed.view_of()[k * m..(k + 1) * m], { flag => flag }) { fail Invalid { reason: "each stratum needs an eligible model" } }
+    }
+    // Scaled error `[S, M]` of the eligible models, NaN without a common target.
+    let errors: Vec<f64> = Vec.filled<f64>(strata.len() * m, std.f64.NAN)
+    std.tasks.par_for_chunks_mut(mut errors, m) { s, mut row =>
+        let k = strata[s].to_u64()
+        scaled_errors(models, truth, s, allowed.view_of()[k * m..(k + 1) * m], origins, columns, mut row)
+    }
+    let best: Vec<Option<u64>> = []
+    for k in 0..groups {
+        let sums: Vec<f64> = Vec.filled<f64>(m, 0.0)
+        let scored: u64 = 0
+        for s in 0..strata.len() {
+            if strata[s].to_u64() != k || errors.view_of()[s * m..(s + 1) * m].all({ e => e.is_nan() }) { continue }
+            for i in 0..m { sums[i] += errors[s * m + i] }
+            scored += 1
+        }
+        let choice: Option<u64> = .None
+        let least = std.f64.INFINITY
+        for i in 0..m {
+            // The error of a model that is not eligible is NaN.
+            let mean = sums[i] / scored.to_f64()
+            if mean < least {
+                least = mean
+                choice = .Some(i)
+            }
+        }
+        best.push(choice)
+    }
+    [best[k.to_u64()] for k in strata]
+}
+
+/// Mean absolute one-step error of each allowed model for a series, over its naive scale.
+priv fn scaled_errors(models: [Forecasts], truth: Panel, s: u64, allowed: [bool], origins: [u64], columns: [u64], mut out: [f64]) {
+    let sums: Vec<f64> = Vec.filled<f64>(models.len(), 0.0)
+    let count: u64 = 0
+    for i in 0..origins.len() {
+        let sales = truth.at(s, origins[i] + 1).to_f64()
+        let known = !sales.is_nan()
+        for m in 0..models.len() { known = known && (!allowed[m] || models[m].block(s)[columns[i]].is_finite()) }
+        if !known { continue }
+        count += 1
+        for m in 0..models.len() {
+            if allowed[m] { sums[m] += std.f64.abs(models[m].block(s)[columns[i]].to_f64() - sales) }
+        }
+    }
+    if count == 0 { return }
+    let end = origins[origins.len() - 1] + 1
+    let scale = naive_scale(truth.row(s)[0..truth.visible(s, end)])
+    for m in 0..models.len() {
+        if allowed[m] { out[m] = sums[m] / count.to_f64() / scale }
+    }
+}
+
+/// Mean absolute step between the sales of consecutive periods. Without a step, it is the mean
+/// absolute sale, then 1.
+priv fn naive_scale(sales: [f32]) -> f64 {
+    let steps: f64 = 0.0
+    let level: f64 = 0.0
+    for t in 0..sales.len() {
+        level += std.f64.abs(sales[t].to_f64())
+        if t > 0 { steps += std.f64.abs(sales[t].to_f64() - sales[t - 1].to_f64()) }
+    }
+    if steps > 0.0 {
+        steps / (sales.len() - 1).to_f64()
+    } else if level > 0.0 {
+        level / sales.len().to_f64()
+    } else { 1.0 }
+}
+
+pub fn FrozenBestPerStratum.combine(set: FrozenBestPerStratum, models: [Forecasts], truth: Panel, strata: [u32]) -> Forecasts needs { std.tasks.Tasks } fails { Invalid } {
+    let selected = set.select(models, truth, strata)?
+    let first = models[0]
+    let points: Vec<f32> = Vec.filled<f32>(first.points.len(), std.f32.NAN)
+    std.tasks.par_for_chunks_mut(mut points, first.horizon * first.origins.len()) { s, mut out =>
+        if selected[s] is .Some(m) { let _ = std.slice.copy_from(mut out, models[m].block(s)) }
+    }
+    Forecasts { points: move points, count: first.count, horizon: first.horizon, origins: first.origins.clone() }
+}

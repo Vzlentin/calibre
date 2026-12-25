@@ -1,0 +1,63 @@
+namespace calibre
+
+/// Singular values at or below this share of the largest one are 0, as in `LinearRegression` of scikit-learn.
+const RANK_SHARE: f64 = 1e-6
+
+/// Sweeps of the Jacobi method. It needs about ten.
+const SWEEPS: u64 = 60
+
+/// The `b [L]` with the smallest norm that minimizes `|x b - y|`, for `y [R]` and the columns
+/// `x [L, R]`, which it overwrites.
+///
+/// It turns pairs of columns until they are all orthogonal (one-sided Jacobi, Hestenes 1958). Then
+/// their norms are the singular values, so a matrix without full rank needs no special case.
+priv fn least_squares(mut x: Vec<f64>, y: [f64]) -> Vec<f64> {
+    let rows = y.len()
+    let columns = x.len() / rows
+    // The turns `[L, L]`, one row per column of `x`.
+    let turns: Vec<f64> = Vec.filled<f64>(columns * columns, 0.0)
+    for l in 0..columns { turns[l * columns + l] = 1.0 }
+    for _ in 0..SWEEPS {
+        let done = true
+        for p in 0..columns {
+            for q in p + 1..columns {
+                let (a, b, c) = (dot_columns(x, rows, p, p), dot_columns(x, rows, q, q), dot_columns(x, rows, p, q))
+                if !(std.f64.abs(c) > std.f64.EPSILON * (a * b).sqrt()) { continue }
+                done = false
+                let z = (b - a) / (2.0 * c)
+                let tangent = std.f64.copysign(1.0, z) / (std.f64.abs(z) + (1.0 + z * z).sqrt())
+                let cosine = 1.0 / (1.0 + tangent * tangent).sqrt()
+                turn(mut x, rows, p, q, cosine, cosine * tangent)
+                turn(mut turns, columns, p, q, cosine, cosine * tangent)
+            }
+        }
+        if done { break }
+    }
+    let largest: f64 = 0.0
+    for l in 0..columns { largest = std.f64.max(largest, dot_columns(x, rows, l, l)) }
+    let out: Vec<f64> = Vec.filled<f64>(columns, 0.0)
+    for l in 0..columns {
+        let square = dot_columns(x, rows, l, l)
+        if !(square > RANK_SHARE * RANK_SHARE * largest) { continue }
+        let along: f64 = 0.0
+        for r in 0..rows { along += x[l * rows + r] * y[r] }
+        for i in 0..columns { out[i] += along / square * turns[l * columns + i] }
+    }
+    out
+}
+
+priv fn dot_columns(x: [f64], size: u64, p: u64, q: u64) -> f64 {
+    let sum: f64 = 0.0
+    for i in 0..size { sum += x[p * size + i] * x[q * size + i] }
+    sum
+}
+
+/// Turn the rows `p` and `q` of `size` values.
+priv fn turn(mut x: [f64], size: u64, p: u64, q: u64, cosine: f64, sine: f64) {
+    for i in 0..size {
+        let a = x[p * size + i]
+        let b = x[q * size + i]
+        x[p * size + i] = cosine * a - sine * b
+        x[q * size + i] = sine * a + cosine * b
+    }
+}

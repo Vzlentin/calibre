@@ -2,33 +2,53 @@ namespace calibre
 
 /// Coherent forecasts of every node: each aggregate is the sum of its bottom series.
 ///
-/// A node sums the bottoms that have a forecast. It is NaN only when none has one.
+/// The forecasts are those of the bottom series, or of every node: then it reads the bottom series
+/// only. A node sums the bottoms that have a forecast. It is NaN only when none has one.
 pub fn bottom_up(f: Forecasts, h: Hierarchy) -> Forecasts needs { std.tasks.Tasks } fails { Invalid } {
     check_points(f)?
-    if f.count != h.bottoms { fail Invalid { reason: "bottom-up needs the forecasts of every bottom series" } }
+    if f.count != h.bottoms && f.count != h.count() { fail Invalid { reason: "bottom-up needs the forecasts of every bottom series, or of every node" } }
     let size = f.horizon * f.origins.len()
-    let missing = has_nan(f.points)
-    let points: Vec<f32> = Vec.filled<f32>(h.count() * size, 0.0)
-    std.tasks.par_for_chunks_mut(mut points, size) { node, mut out =>
-        if node < h.bottoms {
-            let _ = std.slice.copy_from(mut out, f.block(node))
-        } else if missing {
-            sum_known(f, h.children(node), mut out)
-        } else {
-            let sum: Vec<f64> = Vec.filled<f64>(size, 0.0)
-            for s in h.children(node) { accumulate(mut sum.items.slice_mut(0, size), f.block(s.to_u64())) }
-            for i in 0..size { out[i] = sum[i].to_f32() }
-        }
-    }
+    let bottoms = f.points.view_of()[0..h.bottoms * size]
+    let points = sum_bottoms(bottoms, size, h, has_nan(bottoms))
     Forecasts { points: move points, count: h.count(), horizon: f.horizon, origins: f.origins.clone() }
 }
 
-priv fn sum_known(f: Forecasts, children: [u32], mut out: [f32]) {
-    for i in 0..out.len() {
+/// Node errors of `bottom_up`, from the errors of the bottom series or of every node.
+///
+/// An error is known only when each series of its node has one: a missing error is not a zero.
+pub fn bottom_up_errors(e: FitErrors, h: Hierarchy) -> FitErrors needs { std.tasks.Tasks } fails { Invalid } {
+    if e.count != h.bottoms && e.count != h.count() { fail Invalid { reason: "bottom-up needs the errors of every bottom series, or of every node" } }
+    let size = e.horizon * e.origins.len()
+    let errors = sum_bottoms(e.errors.view_of()[0..h.bottoms * size], size, h, false)
+    keep_finite(mut errors)
+    FitErrors { errors: move errors, count: h.count(), horizon: e.horizon, origins: e.origins.clone() }
+}
+
+/// Values `[N, size]` of the nodes from those of the bottom series. With `skip`, a node leaves out
+/// the NaN values of its series.
+priv fn sum_bottoms(bottoms: [f32], size: u64, h: Hierarchy, skip: bool) -> Vec<f32> needs { std.tasks.Tasks } {
+    let nodes: Vec<f32> = Vec.filled<f32>(h.count() * size, 0.0)
+    std.tasks.par_for_chunks_mut(mut nodes, size) { node, mut out =>
+        if node < h.bottoms {
+            let _ = std.slice.copy_from(mut out, bottoms[node * size..(node + 1) * size])
+        } else if skip {
+            sum_known(bottoms, h.children(node), mut out)
+        } else {
+            let sum: Vec<f64> = Vec.filled<f64>(size, 0.0)
+            for s in h.children(node) { accumulate(mut sum.items.slice_mut(0, size), bottoms[s.to_u64() * size..(s.to_u64() + 1) * size]) }
+            for i in 0..size { out[i] = sum[i].to_f32() }
+        }
+    }
+    nodes
+}
+
+priv fn sum_known(bottoms: [f32], children: [u32], mut out: [f32]) {
+    let size = out.len()
+    for i in 0..size {
         let sum: f64 = 0.0
         let known = false
         for s in children {
-            let x = f.block(s.to_u64())[i]
+            let x = bottoms[s.to_u64() * size + i]
             if !x.is_nan() {
                 sum += x.to_f64()
                 known = true

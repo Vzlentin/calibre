@@ -1,0 +1,180 @@
+namespace calibre
+
+/// What a bag learns from its rows: the last values of a series, and the next one.
+@derive(Copy)
+pub enum Learner {
+    /// The mean of the next values.
+    Mean,
+    /// Least squares with an intercept. The coefficients have the smallest norm when several fit.
+    Linear,
+}
+
+/// Bootstrap ensemble of one-step learners, one per series, as in EnbPI (Xu and Xie, 2021).
+///
+/// It is fitted once, on the history at the first origin. A row has `lags` values and the next one.
+/// Each bag draws rows, and all the series share the bags, so only the series with the longest
+/// history are fitted. The bags stop when there are `estimators` of them and each row is out of a
+/// bag. A row that is in all the `max_estimators` bags is refused.
+@derive(Copy)
+pub struct BootstrapEnsemble {
+    pub learner: Learner
+    pub lags: u64
+    pub estimators: u64
+    pub max_estimators: u64
+}
+
+/// Forecasts of a bootstrap ensemble.
+pub struct Bagged {
+    /// Step 1 only. A series that is not fitted has no forecast.
+    pub points: Forecasts
+    /// Error of each row from the bags without it. `.None` when no series is fitted.
+    pub errors: Option<FitErrors>
+    /// Weight of each bag in the forecast.
+    pub weights: Vec<f64>
+}
+
+/// Bags of `R` rows each, and the rows that each one leaves out.
+priv struct Bags {
+    rows: u64
+    draws: [u64]
+    /// `[M, R]`
+    out: Vec<bool>
+    /// Bags without each row.
+    counts: Vec<u64>
+}
+
+/// Rows of the longest history at the first origin, 0 when it is too short to fit.
+priv fn bag_rows(set: BootstrapEnsemble, p: Panel, origin: u64, most: u64) -> u64 {
+    let longest: u64 = 0
+    for s in 0..p.count() { longest = std.num.max(longest, std.num.min(p.visible(s, origin), most)) }
+    if longest < set.lags || longest - set.lags < 2 { 0 } else { longest - set.lags }
+}
+
+priv fn check_ensemble(set: BootstrapEnsemble) fails { Invalid } {
+    if set.lags == 0 || set.estimators == 0 || set.max_estimators < set.estimators {
+        fail Invalid { reason: "an ensemble needs a lag, a bag, and max_estimators at or above estimators" }
+    }
+}
+
+/// Rows `[max_estimators, R]` of the bags, drawn from a seed, for `BootstrapEnsemble.forecast`.
+pub fn BootstrapEnsemble.draw(set: BootstrapEnsemble, p: Panel, origins: [u64], max_history: Option<u64>, seed: u64) -> Vec<u64> fails { Invalid } {
+    check_ensemble(set)?
+    check_origins(p, origins)?
+    let rows = bag_rows(set, p, origins[0], history_limit(max_history)?)
+    let random = std.rand.seeded(seed)
+    let out: Vec<u64> = []
+    for _ in 0..set.max_estimators * rows { out.push(random.below(rows)) }
+    out
+}
+
+/// One-step forecasts at every origin, with the bags of `draw`. An origin sees the last
+/// `max_history` observations only.
+pub fn BootstrapEnsemble.forecast(set: BootstrapEnsemble, p: Panel, origins: [u64], max_history: Option<u64>, draws: [u64]) -> Bagged needs { std.tasks.Tasks } fails { Invalid } {
+    check_ensemble(set)?
+    check_origins(p, origins)?
+    let most = history_limit(max_history)?
+    let rows = bag_rows(set, p, origins[0], most)
+    if draws.len() != set.max_estimators * rows || !(draws.all { row => row < rows }) {
+        fail Invalid { reason: "the draws must hold max_estimators bags of the rows of the fit" }
+    }
+    let n = origins.len()
+    let count = p.count()
+    let none = Forecasts { points: Vec.filled<f32>(count * n, std.f32.NAN), count, horizon: 1, origins: origins.to_vec() }
+    if rows == 0 { return Bagged { points: move none, errors: .None, weights: [] } }
+    let bags = open_bags(set, rows, draws)?
+    let used = bags.out.len() / rows
+    let weights: Vec<f64> = []
+    for m in 0..used {
+        let sum: f64 = 0.0
+        for r in 0..rows { sum += if bags.out[m * rows + r] { 1.0 / bags.counts[r].to_f64() } else { 0.0 } }
+        weights.push(sum / rows.to_f64())
+    }
+    // The forecasts `[O]` of a series, then its errors `[R]`.
+    let cells: Vec<f32> = Vec.filled<f32>(count * (n + rows), std.f32.NAN)
+    std.tasks.par_for_chunks_mut(mut cells, n + rows) { s, mut out =>
+        let seen = p.visible(s, origins[0])
+        if std.num.min(seen, most) == set.lags + rows {
+            bag_series(set, p, s, origins, bags, weights, p.row(s)[seen - rows - set.lags..seen], mut out)
+        }
+    }
+    let points: Vec<f32> = []
+    let errors: Vec<f32> = []
+    for s in 0..count {
+        for x in cells.view_of()[s * (n + rows)..s * (n + rows) + n] { points.push(x) }
+        for x in cells.view_of()[s * (n + rows) + n..(s + 1) * (n + rows)] { errors.push(x) }
+    }
+    // The last row predicts the first origin, one period after its own.
+    let issued: Vec<u64> = [origins[0] - rows + r for r in 0..rows]
+    Bagged {
+        points: Forecasts { points: move points, ..none }
+        errors: .Some(FitErrors { errors: move errors, count, horizon: 1, origins: move issued })
+        weights: move weights
+    }
+}
+
+/// The first bags that are enough.
+priv fn open_bags(set: BootstrapEnsemble, rows: u64, draws: [u64]) -> Bags fails { Invalid } {
+    let out: Vec<bool> = []
+    let counts: Vec<u64> = Vec.filled<u64>(rows, 0)
+    for m in 0..set.max_estimators {
+        for _ in 0..rows { out.push(true) }
+        for row in draws[m * rows..(m + 1) * rows] { out[m * rows + row] = false }
+        for r in 0..rows { counts[r] += if out[m * rows + r] { 1 } else { 0 } }
+        if m + 1 >= set.estimators && !counts.contains(0) { return Bags { rows, draws, out: move out, counts: move counts } }
+    }
+    fail Invalid { reason: "a row is in every bag: raise max_estimators" }
+}
+
+/// Fit the bags of a series on its `history`, and fill its forecasts `[O]` and errors `[R]`.
+priv fn bag_series(set: BootstrapEnsemble, p: Panel, s: u64, origins: [u64], bags: Bags, weights: [f64], history: [f32], mut out: [f32]) {
+    let n = origins.len()
+    let rows = bags.rows
+    let lags = set.lags
+    let sums: Vec<f64> = Vec.filled<f64>(n + rows, 0.0)
+    for m in 0..weights.len() {
+        let line = fit_bag(set.learner, history, lags, bags.draws[m * rows..(m + 1) * rows])
+        for o in 0..n {
+            // A later origin sees at least the history of the fit.
+            let seen = p.visible(s, origins[o])
+            sums[o] += weights[m] * predict(line, p.row(s)[seen - lags..seen])
+        }
+        for r in 0..rows {
+            if bags.out[m * rows + r] { sums[n + r] += predict(line, history[r..r + lags]) }
+        }
+    }
+    for o in 0..n { out[o] = sums[o].to_f32() }
+    for r in 0..rows { out[n + r] = (history[r + lags].to_f64() - sums[n + r] / bags.counts[r].to_f64()).to_f32() }
+}
+
+/// An intercept, then a coefficient per lag.
+priv fn predict(line: [f64], x: [f32]) -> f64 {
+    let sum = line[0]
+    for l in 0..x.len() { sum += line[l + 1] * x[l].to_f64() }
+    sum
+}
+
+/// Fit a learner on the rows of a bag.
+priv fn fit_bag(learner: Learner, history: [f32], lags: u64, bag: [u64]) -> Vec<f64> {
+    let n = bag.len().to_f64()
+    // Mean of each lag, then of the next value.
+    let means: Vec<f64> = Vec.filled<f64>(lags + 1, 0.0)
+    for row in bag {
+        for l in 0..=lags { means[l] += history[row + l].to_f64() }
+    }
+    for mean in mut means { mean = mean / n }
+    let line: Vec<f64> = Vec.filled<f64>(lags + 1, 0.0)
+    line[0] = means[lags]
+    if learner is .Linear {
+        let x: Vec<f64> = []
+        for l in 0..lags {
+            for row in bag { x.push(history[row + l].to_f64() - means[l]) }
+        }
+        let y: Vec<f64> = [history[row + lags].to_f64() - means[lags] for row in bag]
+        let slopes = least_squares(mut x, y)
+        for l in 0..lags {
+            line[l + 1] = slopes[l]
+            line[0] -= slopes[l] * means[l]
+        }
+    }
+    line
+}

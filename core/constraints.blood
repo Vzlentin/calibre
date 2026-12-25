@@ -1,0 +1,105 @@
+namespace calibre
+
+/// A row changes the node that it fixes when another one has a variance this many times larger.
+const SPREAD: f64 = 100.0
+
+/// The coefficients are ratios of whole numbers, and below this size they are a rounding error.
+const LEAST_WEIGHT: f64 = 1e-9
+
+/// The term `weight * x[at]` of a sum.
+@derive(Copy)
+priv struct Term { at: u64, weight: f64 }
+
+/// Rows `C`, one per aggregate, where `C x = 0` says that `x [N]` is coherent. The terms are in
+/// increasing order of node, and `own` has the variance of each node.
+///
+/// Each row fixes one node, which no other row holds. It starts as the aggregate less its series.
+/// When the variance of the aggregate is tiny next to those of the series, `C W C'` rounds it away,
+/// and two such aggregates of the same series give a singular matrix. So a row trades its node for
+/// one with a larger variance, times the square of its coefficient. The pivots of the scaled `C W C'`
+/// are then at least `1 / (1 + SPREAD * terms)` for any diagonal `W`. A trade multiplies the square
+/// of the determinant of the fixed nodes, times their variances, by more than `SPREAD`, so it ends.
+priv fn constraints(h: Hierarchy, own: [f64]) -> Vec<Vec<Term>> {
+    let rows: Vec<Vec<Term>> = []
+    let fixed: Vec<u64> = [node for node in h.bottoms..h.count()]
+    // The rows that hold each node, and maybe some that do not any more.
+    let holders: Vec<Vec<u64>> = [[] for _ in 0..h.count()]
+    for node in fixed {
+        let row = [Term { at: s.to_u64(), weight: -1.0 } for s in h.children(node)]
+        row.push(Term { at: node, weight: 1.0 })
+        for term in row { holders[term.at].push(rows.len()) }
+        rows.push(move row)
+    }
+    let traded = true
+    while traded {
+        traded = false
+        for i in 0..rows.len() {
+            let node = largest_term(rows[i], own, fixed[i])
+            if node == fixed[i] { continue }
+            traded = true
+            fixed[i] = node
+            let whole = weight_of(rows[i], node)
+            let row = [Term { at: term.at, weight: term.weight / whole } for term in rows[i]]
+            for r in std.mem.take(mut holders[node]) {
+                let weight = weight_of(rows[r], node)
+                if r == i || weight == 0.0 { continue }
+                for term in row {
+                    if weight_of(rows[r], term.at) == 0.0 { holders[term.at].push(r) }
+                }
+                rows[r] = subtract_terms(rows[r], weight, row)
+            }
+            holders[node].push(i)
+            rows[i] = move row
+        }
+    }
+    rows
+}
+
+/// Node of the row with the largest variance, when it is `SPREAD` times that of the node `fixed`.
+priv fn largest_term(row: [Term], own: [f64], fixed: u64) -> u64 {
+    let node = fixed
+    let largest = SPREAD * own[fixed]
+    for term in row {
+        let variance = term.weight * term.weight * own[term.at]
+        if variance > largest {
+            node = term.at
+            largest = variance
+        }
+    }
+    node
+}
+
+/// Coefficient of a node, 0 when the row does not hold it.
+priv fn weight_of(row: [Term], node: u64) -> f64 {
+    let i = std.slice.partition_point(row) { term => term.at < node }
+    if i < row.len() && row[i].at == node { row[i].weight } else { 0.0 }
+}
+
+/// `a - weight * b`.
+priv fn subtract_terms(a: [Term], weight: f64, b: [Term]) -> Vec<Term> {
+    let out: Vec<Term> = Vec.with_capacity<Term>(a.len() + b.len())
+    let i: u64 = 0
+    for term in b {
+        while i < a.len() && a[i].at < term.at {
+            out.push(a[i])
+            i += 1
+        }
+        let rest = -weight * term.weight
+        if i < a.len() && a[i].at == term.at {
+            rest += a[i].weight
+            i += 1
+        }
+        if std.f64.abs(rest) > LEAST_WEIGHT { out.push(Term { at: term.at, weight: rest }) }
+    }
+    for term in a[i..] { out.push(term) }
+    out
+}
+
+/// The same matrix by column: the rows that hold each of the `count` nodes, in increasing order.
+priv fn transpose(rows: [Vec<Term>], count: u64) -> Vec<Vec<Term>> {
+    let out: Vec<Vec<Term>> = [[] for _ in 0..count]
+    for i in 0..rows.len() {
+        for term in rows[i] { out[term.at].push(Term { at: i, weight: term.weight }) }
+    }
+    out
+}

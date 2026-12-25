@@ -1,0 +1,105 @@
+namespace calibre
+
+/// Errors `truth - forecast` `[S, H, K]` of forecasts that the fit did not see, origins last.
+///
+/// NaN means that the error is unknown. `FitErrors.new` is the only way in, so every other function
+/// trusts the shape.
+pub struct FitErrors {
+    pub errors: Vec<f32>
+    priv count: u64
+    priv horizon: u64
+    pub origins: Vec<u64>
+}
+
+pub fn FitErrors.new(move errors: Vec<f32>, count: u64, horizon: u64, move origins: Vec<u64>) -> FitErrors fails { Invalid } {
+    if errors.len() == 0 || errors.len() != count * horizon * origins.len() { fail Invalid { reason: "the errors need a value for each series, step and origin" } }
+    for i in 1..origins.len() {
+        if origins[i] <= origins[i - 1] { fail Invalid { reason: "the origins of the errors must be strictly increasing" } }
+    }
+    for x in errors {
+        if !x.is_finite() && !x.is_nan() { fail Invalid { reason: "an error is finite, or NaN when it is unknown" } }
+    }
+    FitErrors { errors: move errors, count, horizon, origins: move origins }
+}
+
+/// Turn each infinite value into an unknown one.
+priv fn keep_finite(mut errors: Vec<f32>) {
+    for x in mut errors { x = if x.is_finite() { x } else { std.f32.NAN } }
+}
+
+/// One-step errors of `f` at `origins`: the history of `WlsVar` and `MinTShrink`.
+///
+/// A series sells 0 outside its observations, as in `Hierarchy.aggregate`. Give origins before the
+/// first decision: the error of an origin reads the sales of the next period.
+pub fn residual_window(f: Forecasts, truth: Panel, origins: [u64]) -> FitErrors needs { std.tasks.Tasks } fails { Invalid } {
+    check_points(f)?
+    check_origins(truth, origins)?
+    if f.count != truth.count() { fail Invalid { reason: "the forecasts and the truth must have the same series" } }
+    let columns = find_origins(f, origins)?
+    for origin in origins {
+        if origin + 1 >= truth.periods { fail Invalid { reason: "the target of a residual must be a period of the panel" } }
+    }
+    let t = origins.len()
+    let out: Vec<f32> = Vec.filled<f32>(f.count * t, 0.0)
+    std.tasks.par_for_chunks_mut(mut out, t) { s, mut row =>
+        let points = f.block(s)
+        for i in 0..t {
+            let sales = truth.at(s, origins[i] + 1)
+            row[i] = (if sales.is_nan() { 0.0 } else { sales }) - points[columns[i]]
+        }
+    }
+    keep_finite(mut out)
+    FitErrors { errors: move out, count: f.count, horizon: 1, origins: origins.to_vec() }
+}
+
+/// Position of each origin in those of the forecasts.
+priv fn find_origins(f: Forecasts, origins: [u64]) -> Vec<u64> fails { Invalid } {
+    let out: Vec<u64> = []
+    for origin in origins {
+        let at = std.slice.partition_point(f.origins) { x => x < origin }
+        if at == f.origins.len() || f.origins[at] != origin { fail Invalid { reason: "the forecasts miss an origin" } }
+        out.push(at)
+    }
+    out
+}
+
+/// Errors of the model that each series has in `selected`, on all the origins of these models.
+///
+/// `errors` has one entry per model. A series without a model has no known error. The result is
+/// `.None` when a selected model has no errors. With one model, `PassThrough`, `BestPerStratum` and
+/// `ExpWeights` select it for every series. A mix of several models has no errors.
+pub fn selected_errors(errors: [Option<FitErrors>], selected: [Option<u64>]) -> Option<FitErrors> fails { Invalid } {
+    let used: Vec<bool> = Vec.filled<bool>(errors.len(), false)
+    for choice in selected {
+        if choice is .Some(m) {
+            if m >= errors.len() { fail Invalid { reason: "each model needs an entry in the errors" } }
+            used[m] = true
+        }
+    }
+    let horizon: u64 = 0
+    let origins: Vec<u64> = []
+    for m in 0..errors.len() {
+        if !used[m] { continue }
+        let .Some(e) = errors[m] else { return .None }
+        if e.count != selected.len() || (horizon > 0 && e.horizon != horizon) { fail Invalid { reason: "the errors must share the series and the steps" } }
+        horizon = e.horizon
+        origins.append_copy(e.origins)
+    }
+    if horizon == 0 { return .None }
+    origins.sort()
+    origins.dedup()
+    let k = origins.len()
+    let out: Vec<f32> = Vec.filled<f32>(selected.len() * horizon * k, std.f32.NAN)
+    for m in 0..errors.len() {
+        if !used[m] { continue }
+        let .Some(e) = errors[m] else { continue }
+        let places: Vec<u64> = [std.slice.partition_point(origins) { x => x < origin } for origin in e.origins]
+        for s in 0..selected.len() {
+            if selected[s] != .Some(m) { continue }
+            for h in 0..horizon {
+                for i in 0..places.len() { out[(s * horizon + h) * k + places[i]] = e.errors[(s * horizon + h) * places.len() + i] }
+            }
+        }
+    }
+    .Some(FitErrors { errors: move out, count: selected.len(), horizon, origins: move origins })
+}

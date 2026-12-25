@@ -1,0 +1,450 @@
+namespace calibre
+
+/// Nodes that sum these series, with the `bottoms` series first.
+priv fn tree(members: [Vec<u32>], bottoms: u64) -> Hierarchy {
+    let h = Hierarchy { nodes: named(members.len()), level: Vec.filled<u32>(members.len(), 0), indptr: [0], members: [], bottoms }
+    for sums in members {
+        h.members.append_copy(sums)
+        h.indptr.push(h.members.len())
+    }
+    h
+}
+
+/// Two series, a node equal to the first, and their total.
+priv fn only_child() -> Hierarchy { tree([[0], [1], [0], [0, 1]], 2) }
+
+/// Three series, two aggregates that share the second, and their total.
+priv fn crossed() -> Hierarchy { tree([[0], [1], [2], [0, 1], [1, 2], [0, 1, 2]], 3) }
+
+/// One-step errors of `nodes` nodes, at the origins from 0.
+priv fn one_step(errors: [f32], nodes: u64) -> FitErrors fails { Invalid } {
+    FitErrors.new(errors.to_vec(), nodes, 1, [o for o in 0..errors.len() / nodes])?
+}
+
+/// Errors `[N, columns]` where node `n` has the row of the node `source(n)`, times `scale(n)`.
+priv fn errors(nodes: u64, columns: u64, source: u64 -> u64, scale: u64 -> f32) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for n in 0..nodes {
+        for t in 0..columns { out.push(scale(n) * (((source(n) * 7 + t * 5 + source(n) * t * 3) % 11).to_f32() - 4.0)) }
+    }
+    out
+}
+
+priv fn histories(nodes: u64) -> Vec<Vec<f32>> {
+    [
+        errors(nodes, 8, { n => n }, { _ => 1.0 }),
+        errors(nodes, 2, { n => n }, { _ => 1.0 }),
+        // Equal rows.
+        errors(nodes, 8, { _ => 0 }, { _ => 1.0 }),
+        errors(nodes, 2, { _ => 0 }, { _ => 1.0 }),
+        // The first series, then the total, has no error.
+        errors(nodes, 8, { n => n }, { n => if n == 0 { 0.0 } else { 1.0 } }),
+        errors(nodes, 8, { n => n }, { n => if n + 1 == nodes { 0.0 } else { 1.0 } }),
+        errors(nodes, 8, { n => n }, { _ => 0.0 }),
+        // The variances go from 1e-6 to 1e6 and more, so the covariance is close to singular.
+        errors(nodes, 8, { n => n }, { n => if n % 2 == 0 { 0.001 } else { 1000.0 } }),
+    ]
+}
+
+/// Every reconciler, with every history for those that read one.
+priv fn reconcilers(nodes: u64) -> Vec<Reconciler> fails { Invalid } {
+    let all: Vec<Reconciler> = [.Ols, .WlsStruct]
+    for history in histories(nodes) {
+        all.push(.WlsVar { history: one_step(history, nodes)? })
+        all.push(.MinTShrink { history: one_step(history, nodes)? })
+    }
+    all
+}
+
+/// The forecasts of the nodes from bottom-up, then from every reconciler.
+priv fn reconciled(f: Forecasts, h: Hierarchy) -> Vec<Forecasts> needs { std.tasks.Tasks } fails { Invalid } {
+    let size = f.horizon * f.origins.len()
+    let series = Forecasts { points: f.points.view_of()[0..h.bottoms * size].to_vec(), count: h.bottoms, horizon: f.horizon, origins: f.origins.clone() }
+    let out: Vec<Forecasts> = [bottom_up(series, h)?]
+    for method in reconcilers(h.count())? { out.push(reconcile(f, h, method)?) }
+    out
+}
+
+/// True when both have the same shape, and values within 1e-6 of the largest one.
+priv fn close(x: Forecasts, y: Forecasts) -> bool {
+    if x.count != y.count || x.horizon != y.horizon || x.origins != y.origins || x.points.len() != y.points.len() { return false }
+    let largest: f32 = 0.0
+    for v in y.points { largest = std.f32.max(largest, std.f32.abs(v)) }
+    for i in 0..y.points.len() {
+        if !(std.f32.abs(x.points[i] - y.points[i]) <= 1e-6 * largest) { return false }
+    }
+    true
+}
+
+/// Whole forecasts of 2 steps and 3 origins, where each aggregate is the sum of its series.
+priv fn coherent(h: Hierarchy) -> Forecasts {
+    let points: Vec<f32> = Vec.filled<f32>(h.count() * 6, 0.0)
+    for node in 0..h.count() {
+        for s in h.children(node) {
+            for i in 0..6u64 { points[node * 6 + i] += ((s.to_u64() * 17 + i * 5) % 23 + 1).to_f32() }
+        }
+    }
+    Forecasts { points: move points, count: h.count(), horizon: 2, origins: [3, 4, 6] }
+}
+
+test "a hierarchy with one series gives back its forecasts" {
+    provide { std.tasks.PoolTasks } {
+        let h = Hierarchy.from_attributes(named(1), [], [], true)?
+        let f = Forecasts { points: [0.1, 7.3, -2.6, 1234.5, 0.0, 3.3], count: 1, horizon: 2, origins: [3, 4, 6] }
+        let all = reconciled(f, h)?
+        for i in 0..all.len() {
+            if !close(all[i], f) { std.test.fail_msg("the result ${i} is not the forecast") }
+        }
+    }
+}
+
+test "a node has the forecast of its only child, and an aggregate is the sum of its series" {
+    provide { std.tasks.PoolTasks } {
+        let h = only_child()
+        // The node and its child do not agree, and neither do the total and its series.
+        let f = Forecasts { points: [1.3, 8.1, 2.7, 4.4, 3.9, 2.2, 6.6, 20.7], count: 4, horizon: 1, origins: [3, 4] }
+        let all = reconciled(f, h)?
+        for i in 0..all.len() {
+            let nodes = all[i]
+            for o in 0..2u64 {
+                let first = nodes.block(0)[o]
+                let second = nodes.block(1)[o]
+                let sum = (first.to_f64() + second.to_f64()).to_f32()
+                if !(first.is_finite() && nodes.block(2)[o] == first && nodes.block(3)[o] == sum) { std.test.fail_msg("the result ${i} is not coherent") }
+            }
+        }
+    }
+}
+
+test "coherent forecasts come back unchanged" {
+    provide { std.tasks.PoolTasks } {
+        for h in [only_child(), crossed()] {
+            let f = coherent(h)
+            let all = reconciled(f, h)?
+            for i in 0..all.len() {
+                if !close(all[i], f) { std.test.fail_msg("the result ${i} for ${h.count()} nodes is not the forecast") }
+            }
+        }
+    }
+}
+
+/// Two rows and two columns of series, and their total: the total is the sum of the rows, and of the columns.
+priv fn square() -> Hierarchy { tree([[0], [1], [2], [3], [0, 1], [2, 3], [0, 2], [1, 3], [0, 1, 2, 3]], 4) }
+
+test "WlsVar gives the exact answer for variances of any size" {
+    provide { std.tasks.PoolTasks } {
+        let f = Forecasts { points: [3.0, 1.0, 7.0, 6.0, 2.0, 8.0, 11.0, 4.0, 30.0], count: 9, horizon: 1, origins: [3] }
+        let known: Vec<f32> = [5.8125, 1.8125, 8.3125, 5.3125, 7.625, 13.625, 14.125, 7.125, 21.25]
+        // One error per node, and the answer from exact fractions.
+        let cases: Vec<(Vec<f32>, Vec<f32>)> = [
+            // The aggregates are far better known than the series.
+            ([1e3, 1e3, 1e3, 1e3, 1e-3, 1e-3, 1e-3, 1e-3, 1e-3], known.clone()),
+            ([1e4, 1e4, 1e4, 1e4, 1e-3, 1e-3, 1e-3, 1e-3, 1e-3], known.clone()),
+            ([1e6, 1e6, 1e6, 1e6, 0.0, 0.0, 0.0, 0.0, 0.0], known.clone()),
+            // The errors of two series cancel in their row and in the total.
+            ([20.0, -20.0, 0.0, 0.0, 0.0, 0.0, 20.0, -20.0, 0.0], [6.4375, 2.4375, 7.625, 6.625, 8.875, 14.25, 14.0625, 9.0625, 23.125]),
+            // Every aggregate has another variance.
+            ([1e4, 1e4, 1e4, 1e4, 0.0, 1e-2, 0.0, 1.0, 1e-4], [-0.7495, 2.7495001, 11.7495, 16.2485, 2.0, 27.998, 11.0, 18.998, 29.998]),
+        ]
+        for i in 0..cases.len() {
+            let nodes = reconcile(f, square(), .WlsVar { history: one_step(cases[i].0, 9)? })?
+            for node in 0..9u64 {
+                if !(std.f32.abs(nodes.points[node] - cases[i].1[node]) <= 1e-5) { std.test.fail_msg("the case ${i} gives ${nodes.points[node]} for the node ${node}") }
+            }
+        }
+    }
+}
+
+test "MinTShrink refuses errors that are all one error" {
+    provide { std.tasks.PoolTasks } {
+        let f = Forecasts { points: Vec.filled<f32>(9, 1.0), count: 9, horizon: 1, origins: [3] }
+        // Errors of one size have no shrinkage, so the covariance has rank 1.
+        let flat: Vec<f32> = [if i % 2 == 0 { 1.0 } else { -1.0 } for i in 0..9 * 8u64]
+        assert (try reconcile(f, square(), .MinTShrink { history: one_step(flat, 9)? })).is_err()
+        // The aggregates have the errors of their series, so the gaps have no variance at all.
+        let coherent: Vec<f32> = []
+        for node in 0..9u64 {
+            for i in 0..8u64 { coherent.push(square().children(node).len().to_f32() * (if i % 2 == 0 { 1.0 } else { -1.0 })) }
+        }
+        assert (try reconcile(f, square(), .MinTShrink { history: one_step(coherent, 9)? })).is_err()
+        // With one aggregate, the gap of the first errors is only the rounding of float32, and that of the second ones is 0.5.
+        for sizes in [[0.1f32, 0.2, 0.3], [1.0f32, 2.0, 3.5]] {
+            for t in [2u64, 5, 28] {
+                let history: Vec<f32> = [sizes[i / t] for i in 0..3 * t]
+                assert !reconciles([10.0, 20.0, 31.0], .MinTShrink { history: one_step(history, 3)? })
+            }
+        }
+    }
+}
+
+test "MinTShrink takes errors with little or no shrinkage when they are not all one error" {
+    provide { std.tasks.PoolTasks } {
+        let histories: Vec<Vec<f32>> = [
+            // Two nodes whose errors have a constant product, so the shrinkage is 0.
+            [1.0, 2.0, 2.0, 1.0, 0.0, 0.0],
+            // The floor of the variance holds for two of the nodes.
+            [1.0, 1.0, 1e-8, 1e-8, 1e-8, 1e-8],
+            [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            // A shrinkage near 1e-11.
+            [1.0, 1.00001, 2.0, 2.0, 3.0, 3.0],
+        ]
+        for i in 0..histories.len() {
+            if !reconciles([10.0, 20.0, 31.0], .MinTShrink { history: one_step(histories[i], 3)? }) { std.test.fail_msg("the history ${i} is refused") }
+        }
+    }
+}
+
+test "MinTShrink gives the exact answer for a covariance close to singular" {
+    provide { std.tasks.PoolTasks } {
+        // Each node has errors of one size and of both signs, with a relative noise of a few 2^-17. They are exact in float32.
+        let history: Vec<f32> = []
+        for node in 0..9u64 {
+            let size = (1 + node * 3 % 7).to_f32()
+            for t in 0..8u64 {
+                let noise = ((node * 5 + t * 7 + node * t * 3) % 11).to_f32() - 5.0
+                history.push((if t % 2 == 0 { size } else { -size }) * (1.0 + noise / 131072.0))
+            }
+        }
+        let f = Forecasts { points: [3.0, 1.0, 7.0, 6.0, 2.0, 8.0, 11.0, 4.0, 30.0], count: 9, horizon: 1, origins: [3] }
+        // From exact fractions. The error is near 1e-6, and near 1.5e-4 with one pass of the projection.
+        let known: Vec<f32> = [2.873027, -0.2705353, 5.5895090, 3.3188152, 2.6024919, 8.9083242, 8.4625359, 3.0482800, 11.5108156]
+        let nodes = reconcile(f, square(), .MinTShrink { history: one_step(history, 9)? })?
+        for node in 0..9u64 {
+            if !(std.f32.abs(nodes.points[node] - known[node]) <= 1e-5) { std.test.fail_msg("the node ${node} gets ${nodes.points[node]}") }
+        }
+    }
+}
+
+test "a covariance is refused when its smallest pivot is a rounding error" {
+    provide { std.tasks.PoolTasks } {
+        for (share, valid) in [(1.0f64 - 1e-12, true), (1.0f64 - 1e-15, false), (1.0f64, false)] {
+            let m = new_tiles(2)
+            for (i, j, x) in [(0u64, 0u64, 4.0f64), (0u64, 1u64, 6.0 * share), (1u64, 1u64, 9.0f64)] { add_at(mut m, i, j, x) }
+            assert (try factor_cholesky(move m)).is_ok() == valid
+        }
+    }
+}
+
+/// True when `reconcile` takes this method and these forecasts of one step and one origin, for two series and their total.
+priv fn reconciles(points: [f32], method: Reconciler) -> bool needs { std.tasks.Tasks } {
+    let f = Forecasts { points: points.to_vec(), count: points.len(), horizon: 1, origins: [3] }
+    (try reconcile(f, tree([[0], [1], [0, 1]], 2), method)).is_ok()
+}
+
+test "a reconciler refuses forecasts or a history that do not fit the nodes" {
+    provide { std.tasks.PoolTasks } {
+        let points: Vec<f32> = [1.0, 2.0, 4.0]
+        let two: Vec<f32> = [1.0, -2.0, 3.0, 1.0, 2.0, -1.0]
+        let methods: Vec<Reconciler> = [.Ols, .WlsStruct, .WlsVar { history: one_step(two, 3)? }, .MinTShrink { history: one_step(two, 3)? }]
+        for method in methods {
+            assert reconciles(points, method)
+            assert !reconciles([1.0, 2.0], method)
+            for bad in [std.f32.NAN, std.f32.INFINITY, -std.f32.INFINITY] { assert !reconciles([1.0, 2.0, bad], method) }
+        }
+        // The same six errors, for two series over three origins, then for two steps.
+        for history in [one_step(two, 2)?, FitErrors.new(two.clone(), 3, 2, [0])?] {
+            assert !reconciles(points, .WlsVar { history: history.clone() })
+            assert !reconciles(points, .MinTShrink { history: history.clone() })
+        }
+        let none = std.f32.NAN
+        assert reconciles(points, .WlsVar { history: one_step([1.0, -2.0, 3.0], 3)? })
+        assert reconciles(points, .WlsVar { history: one_step([none, 1.0, -2.0, 1.0, 3.0, 1.0], 3)? })
+        assert !reconciles(points, .WlsVar { history: one_step([none, none, -2.0, 1.0, 3.0, 1.0], 3)? })
+        // The shrinkage needs two columns without NaN.
+        assert !reconciles(points, .MinTShrink { history: one_step([1.0, -2.0, 3.0], 3)? })
+        assert !reconciles(points, .MinTShrink { history: one_step([1.0, -2.0, 3.0, none, 2.0, -1.0], 3)? })
+        assert (try Reconciler.MinTShrink { history: one_step([1.0], 1)? }.fit(tree([[0]], 1))).is_err()
+        assert reconciles(points, .MinTShrink { history: one_step([1.0, -2.0, 4.0, 3.0, none, 5.0, 2.0, -1.0, 3.0], 3)? })
+    }
+}
+
+test "errors have one finite or unknown value for each series, step and origin" {
+    let none = std.f32.NAN
+    assert (try FitErrors.new([1.0, none, 3.0, 4.0], 2, 1, [3, 5])).is_ok()
+    assert (try FitErrors.new([], 2, 1, [])).is_err()
+    assert (try FitErrors.new([1.0, 2.0, 3.0], 2, 1, [3, 5])).is_err()
+    assert (try FitErrors.new([1.0, 2.0], 2, 2, [3])).is_err()
+    for origins in [[3u64, 3u64], [5u64, 3u64]] { assert (try FitErrors.new([1.0, 2.0], 1, 1, origins.to_vec())).is_err() }
+    for bad in [std.f32.INFINITY, -std.f32.INFINITY] { assert (try FitErrors.new([1.0, bad], 2, 1, [3])).is_err() }
+}
+
+test "a residual that is not finite is unknown" {
+    provide { std.tasks.PoolTasks } {
+        // The forecasts of the origin 0 for the sales of the period 1.
+        let truth = full([0.0, 2.0, 0.0, 2.0, 0.0, 2.0, 0.0, 2.0], 4)?
+        let f = Forecasts { points: [1.5, std.f32.INFINITY, -std.f32.INFINITY, std.f32.NAN], count: 4, horizon: 1, origins: [0] }
+        let e = residual_window(f, truth, [0])?.errors
+        assert e[0] == 0.5
+        for s in 1..4u64 { assert e[s].is_nan() }
+    }
+}
+
+/// One model per value: it always forecasts this value, for the two series of `pair`, one step and the origins 0 to 39.
+priv fn constants(values: [f32]) -> Vec<Forecasts> {
+    [Forecasts { points: Vec.filled<f32>(2 * 40, value), count: 2, horizon: 1, origins: [o for o in 0..40u64] } for value in values]
+}
+
+/// The combiners that choose again at each origin.
+priv fn online(models: [Forecasts], truth: Panel, strata: [u32]) -> Vec<Forecasts> needs { std.tasks.Tasks } fails { Invalid } {
+    [
+        BestPerStratum { window: .None, loss: .Mae }.combine(models, truth, strata)?,
+        BestPerStratum { window: .Some(3), loss: .Rmse }.combine(models, truth, strata)?,
+        ExpWeights { eta: 1.0, window: .None, max_weight: 1.0, loss: .Rmse }.combine(models, truth, strata)?,
+        ExpWeights { eta: 1.0, window: .Some(3), max_weight: 0.8, loss: .Mae }.combine(models, truth, strata)?,
+    ]
+}
+
+test "the choice of a combiner at an origin never reads a later sale" {
+    provide { std.tasks.PoolTasks } {
+        // After the cut, the sales of the second series are closest to the last model.
+        let models: Vec<Forecasts> = [Forecasts { points: Vec.filled<f32>(2 * 4 * 31, value), ..flat() } for value in [2.0f32, 6.0, 12.0]]
+        let origins = models[0].origins.clone()
+        let n = origins.len()
+        let whole = pair(40)?
+        for strata in [[0u32, 1u32], [0u32, 0u32]] {
+            let before = online(models, whole, strata)?
+            for m in 0..before.len() {
+                let reacts: Vec<bool> = [false, false]
+                for cut in 12..=30u64 {
+                    let after = online(models, pair(cut)?, strata)?
+                    for s in 0..2u64 {
+                        for i in 0..4 * n {
+                            let same = before[m].block(s)[i] == after[m].block(s)[i]
+                            if origins[i % n] <= cut { assert same } else if !same { reacts[s] = true }
+                        }
+                    }
+                }
+                // The first series never changes, so its choice moves only when it shares a stratum with the second.
+                assert reacts[1]
+                assert reacts[0] == (strata[1] == 0)
+            }
+        }
+    }
+}
+
+test "the frozen choice reads the sales up to the end of the validation, and none after" {
+    provide { std.tasks.PoolTasks } {
+        let models = constants([5.0, 9.0, 12.0])
+        let whole = pair(40)?
+        let set = FrozenBestPerStratum { validation_end: 20, window: 4, eligible: .None }
+        // In one stratum the first series prefers 5 and the second 9, so the scale of each series decides.
+        for strata in [[0u32, 0u32], [0u32, 1u32]] {
+            let before = set.combine(models, whole, strata)?
+            assert before.block(1)[0] == 9.0
+            assert before.points == set.combine(models, pair(20)?, strata)?.points
+        }
+        // The only target is the period 20: its sale is 9, then 900.
+        let last = FrozenBestPerStratum { validation_end: 20, window: 1, eligible: .None }
+        assert last.combine(models, whole, [0, 1])?.block(1)[0] == 9.0
+        assert last.combine(models, pair(19)?, [0, 1])?.block(1)[0] == 12.0
+    }
+}
+
+priv fn best_ok(set: BestPerStratum, models: [Forecasts], strata: [u32]) -> bool needs { std.tasks.Tasks } fails { Invalid } {
+    let truth = pair(40)?
+    (try set.combine(models, truth, strata)).is_ok()
+}
+
+priv fn exp_ok(set: ExpWeights, models: [Forecasts], strata: [u32]) -> bool needs { std.tasks.Tasks } fails { Invalid } {
+    let truth = pair(40)?
+    (try set.combine(models, truth, strata)).is_ok()
+}
+
+priv fn frozen_ok(set: FrozenBestPerStratum, models: [Forecasts], strata: [u32]) -> bool needs { std.tasks.Tasks } fails { Invalid } {
+    let truth = pair(40)?
+    (try set.combine(models, truth, strata)).is_ok()
+}
+
+test "a combiner that chooses at each origin refuses settings outside their range" {
+    provide { std.tasks.PoolTasks } {
+        // One model needs no choice, and its settings count all the same.
+        for models in [constants([5.0]), constants([5.0, 9.0])] {
+            assert best_ok(BestPerStratum { window: .Some(1), loss: .Mae }, models, [0, 0])?
+            assert !best_ok(BestPerStratum { window: .Some(0), loss: .Mae }, models, [0, 0])?
+
+            let set = ExpWeights { eta: 0.0, window: .Some(1), max_weight: 1.0, loss: .Mae }
+            assert exp_ok(set, models, [0, 0])?
+            assert exp_ok(ExpWeights { max_weight: 1e-9, ..set }, models, [0, 0])?
+            let bad: Vec<ExpWeights> = [
+                ExpWeights { window: .Some(0), ..set },
+                ExpWeights { eta: -1e-9, ..set },
+                ExpWeights { eta: std.f64.INFINITY, ..set },
+                ExpWeights { eta: std.f64.NAN, ..set },
+                ExpWeights { max_weight: 0.0, ..set },
+                ExpWeights { max_weight: 1.0 + 1e-9, ..set },
+                ExpWeights { max_weight: std.f64.NAN, ..set },
+            ]
+            for i in 0..bad.len() {
+                if exp_ok(bad[i], models, [0, 0])? { std.test.fail_msg("the bad weights ${i} are accepted") }
+            }
+        }
+        let set = BestPerStratum { window: .Some(1), loss: .Mae }
+        assert !best_ok(set, constants([5.0, 9.0]), [0])?
+        assert !best_ok(set, [], [0, 0])?
+        // The second model has the size of the first one, with other steps, origins or series.
+        for (count, horizon, first) in [(2u64, 1u64, 0u64), (2u64, 2u64, 0u64), (2u64, 1u64, 1u64), (1u64, 2u64, 0u64)] {
+            let models = constants([5.0])
+            let n = 80 / count / horizon
+            models.push(Forecasts { points: Vec.filled<f32>(80, 9.0), count, horizon, origins: [first + o for o in 0..n] })
+            assert best_ok(set, models, [0, 0])? == (count == 2 && horizon == 1 && first == 0)
+        }
+        let one = Panel.new(named(1), 40, Vec.filled<f32>(40, 1.0), [0, 40], [0], .None)?
+        assert (try set.combine(constants([5.0, 9.0]), one, [0, 0])).is_err()
+    }
+}
+
+test "the frozen choice refuses a validation or eligible models that do not fit" {
+    provide { std.tasks.PoolTasks } {
+        let models = constants([5.0, 9.0])
+        // The calendar has the periods 0 to 39, and the window ends one period before the last target.
+        for (validation_end, window, valid) in [(39u64, 1u64, true), (40u64, 1u64, false), (5u64, 5u64, true), (4u64, 5u64, false), (20u64, 0u64, false)] {
+            assert frozen_ok(FrozenBestPerStratum { validation_end, window, eligible: .None }, models, [0, 0])? == valid
+        }
+        // One row per stratum and one flag per model. Each stratum needs a row with a model.
+        let tables: Vec<(Vec<bool>, bool)> = [
+            ([false, true], true),
+            ([], false),
+            ([false, false], false),
+            ([true], false),
+            ([true, true, false], false),
+            ([true, true, false, true], true),
+            ([true, true, false, false], false),
+        ]
+        for i in 0..tables.len() {
+            let set = FrozenBestPerStratum { validation_end: 20, window: 4, eligible: .Some(tables[i].0.clone()) }
+            if frozen_ok(set, models, [0, 0])? != tables[i].1 { std.test.fail_msg("the table ${i} of eligible models has the wrong answer") }
+        }
+        assert !frozen_ok(FrozenBestPerStratum { validation_end: 20, window: 4, eligible: .None }, models, [0])?
+    }
+}
+
+test "AR1 refuses a slope limit that is not strictly between 0 and 1" {
+    provide { std.tasks.PoolTasks } {
+        let p = full([1.0, 3.0, 2.0, 5.0], 1)?
+        for slope_limit in [1e-9f64, 1.0 - 1e-9] { assert (try Model.AR1 { slope_limit }.forecast(p, [3], 2)).is_ok() }
+        for slope_limit in [0.0f64, 1.0, -0.5, std.f64.INFINITY, std.f64.NAN] { assert (try Model.AR1 { slope_limit }.forecast(p, [3], 2)).is_err() }
+    }
+}
+
+/// True when the ensemble takes these settings and draws, for one series with 3 observations.
+priv fn bags_ok(lags: u64, estimators: u64, max_estimators: u64, draws: [u64]) -> bool needs { std.tasks.Tasks } fails { Invalid } {
+    let p = full([1.0, 3.0, 2.0], 1)?
+    (try BootstrapEnsemble { learner: .Mean, lags, estimators, max_estimators }.forecast(p, [2], .None, draws)).is_ok()
+}
+
+test "a bootstrap ensemble refuses counts below 1, and draws that do not fit its rows" {
+    provide { std.tasks.PoolTasks } {
+        // One lag leaves 2 rows. Each of the 2 bags leaves one of them out.
+        let draws: Vec<u64> = [0, 0, 1, 1]
+        assert bags_ok(1, 1, 2, draws)?
+        assert bags_ok(1, 2, 2, draws)?
+        // Without a lag there are 3 rows, and these bags leave out each of them.
+        assert !bags_ok(0, 1, 2, [0, 0, 1, 2, 2, 2])?
+        assert !bags_ok(1, 0, 2, draws)?
+        assert !bags_ok(1, 3, 2, draws)?
+        // The row 0 is in both bags.
+        assert !bags_ok(1, 2, 2, [0, 0, 0, 1])?
+        assert !bags_ok(1, 2, 2, [0, 0, 1])?
+        assert !bags_ok(1, 2, 2, [0, 0, 1, 2])?
+    }
+}

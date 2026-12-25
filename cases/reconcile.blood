@@ -1,0 +1,212 @@
+namespace cases
+
+/// 0 is no limit.
+priv fn limit_of(n: u64) -> Option<u64> { if n == 0 { .None } else { .Some(n) } }
+
+priv fn labels_of(codes: [u64]) -> Vec<u32> { [k.to_u32() for k in codes] }
+
+priv fn push_origins(mut out: Vec<f32>, origins: [u64]) {
+    for origin in origins { out.push(origin.to_f32()) }
+}
+
+priv fn push_errors(mut out: Vec<f32>, e: calibre.FitErrors) {
+    out.append_copy(e.errors)
+    push_origins(mut out, e.origins)
+}
+
+/// The fields of a panel in `python/reconcile_cases.py`, and its origins.
+priv struct Sold {
+    periods: u64
+    starts: Vec<u64>
+    lengths: Vec<u64>
+    data: Vec<f32>
+    origins: Vec<u64>
+}
+
+priv fn read_sold(mut w: Words) -> Sold {
+    Sold { periods: w.count(), starts: w.counts(), lengths: w.counts(), data: w.reals(), origins: w.counts() }
+}
+
+priv fn panel_of(move c: Sold) -> calibre.Panel fails { calibre.Invalid } {
+    let n = c.starts.len()
+    let indptr: Vec<u64> = [0]
+    for s in 0..n { indptr.push(indptr[s] + c.lengths[s]) }
+    let Sold { periods, starts, data, .. } = move c
+    calibre.Panel.new(["s${100000 + i}" for i in 0..n], periods, move data, move indptr, move starts, .None)?
+}
+
+priv fn forecast_case(mut w: Words) -> Vec<f32> needs { std.tasks.Tasks } fails { calibre.Invalid } {
+    let sold = read_sold(mut w)
+    let horizon = w.count()
+    let max_history = limit_of(w.count())
+    let kind = w.count()
+    let size = w.count()
+    let min_samples = w.count()
+    let slope_limit = w.milli()
+    let model: calibre.Model = match kind {
+        0 => .SeasonalNaive { season: size }
+        1 => .WindowAverage { window: size, min_samples: .Some(min_samples) }
+        _ => .AR1 { slope_limit }
+    }
+    let origins = sold.origins.clone()
+    model.forecast_within(panel_of(move sold)?, origins, horizon, max_history)?.points
+}
+
+priv fn ensemble_case(mut w: Words) -> Vec<f32> needs { std.tasks.Tasks } fails { calibre.Invalid } {
+    let sold = read_sold(mut w)
+    let max_history = limit_of(w.count())
+    let learner: calibre.Learner = if w.count() == 0 { .Mean } else { .Linear }
+    let set = calibre.BootstrapEnsemble { learner, lags: w.count(), estimators: w.count(), max_estimators: w.count() }
+    // The seed is for calibre only.
+    let _ = w.count()
+    let draws = w.counts()
+    let origins = sold.origins.clone()
+    let fitted = set.forecast(panel_of(move sold)?, origins, max_history, draws)?
+    let out = fitted.points.points.clone()
+    if fitted.errors is .Some(errors) {
+        push_errors(mut out, errors)
+        for x in fitted.weights { out.push(x.to_f32()) }
+    }
+    out
+}
+
+priv fn combine_case(mut w: Words) -> Vec<f32> needs { std.tasks.Tasks } fails { calibre.Invalid } {
+    let sold = read_sold(mut w)
+    let horizon = w.count()
+    let points = w.reals()
+    let method = w.count()
+    let strata = labels_of(w.counts())
+    let window = w.count()
+    let loss: calibre.ModelLoss = if w.count() == 0 { .Mae } else { .Rmse }
+    let eta = w.real().to_f64()
+    let max_weight = w.milli()
+    let validation_end = w.count()
+    let eligible: Vec<bool> = [x > 0 for x in w.counts()]
+    let calibration = w.counts()
+    let error_models = w.counts()
+    let errors = w.reals()
+    let error_origins = w.counts()
+
+    let count = sold.starts.len()
+    let origins = sold.origins.clone()
+    let truth = panel_of(move sold)?
+    let size = count * horizon * origins.len()
+    let models: Vec<calibre.Forecasts> = []
+    for m in 0..points.len() / size {
+        models.push(calibre.Forecasts { points: points.slice(m * size, (m + 1) * size), count, horizon, origins: origins.clone() })
+    }
+    if strata.len() == 0 { strata = Vec.filled<u32>(count, 0) }
+    let kept: Vec<Option<calibre.FitErrors>> = [.None for _ in 0..models.len()]
+    for e in 0..error_models.len() {
+        let columns = error_origins.len() / error_models.len()
+        let cells = errors.len() / error_models.len()
+        kept[error_models[e]] = .Some(calibre.FitErrors.new(errors.slice(e * cells, (e + 1) * cells), count, horizon, error_origins.slice(e * columns, (e + 1) * columns))?)
+    }
+
+    let frozen = calibre.FrozenBestPerStratum { validation_end, window, eligible: if eligible.len() == 0 { .None } else { .Some(move eligible) } }
+    let mixed = match method {
+        0 => calibre.PassThrough {}.combine(models)?
+        1 => calibre.BestPerStratum { window: limit_of(window), loss }.combine(models, truth, strata)?
+        2 => frozen.combine(models, truth, strata)?
+        _ => calibre.ExpWeights { eta, window: limit_of(window), max_weight, loss }.combine(models, truth, strata)?
+    }
+    let selected: Vec<Option<u64>> = if method == 2 { frozen.select(models, truth, strata)? } else { Vec.filled<Option<u64>>(count, .Some(0)) }
+    let out = mixed.points.clone()
+    if method == 2 || models.len() == 1 {
+        if calibre.selected_errors(kept, selected)? is .Some(e) { push_errors(mut out, e) }
+    }
+    if method == 2 {
+        for choice in selected {
+            out.push(match choice {
+                .Some(m) => m.to_f32()
+                .None => -1.0
+            })
+        }
+        let fit = frozen.fit_origins(truth.periods, calibration[0], calibration[1])?
+        push_origins(mut out, [fit[0], fit.len()])
+    } else {
+        push_origins(mut out, [calibration[0], calibration[1] - calibration[0]])
+    }
+    out
+}
+
+priv fn residuals_case(mut w: Words) -> Vec<f32> needs { std.tasks.Tasks } fails { calibre.Invalid } {
+    let sold = read_sold(mut w)
+    let horizon = w.count()
+    let points = w.reals()
+    let wanted = w.counts()
+    let f = calibre.Forecasts { points: move points, count: sold.starts.len(), horizon, origins: sold.origins.clone() }
+    calibre.residual_window(f, panel_of(move sold)?, wanted)?.errors
+}
+
+/// Errors at the origins from 0.
+priv fn errors_of(move errors: Vec<f32>, count: u64, horizon: u64) -> calibre.FitErrors fails { calibre.Invalid } {
+    let origins: Vec<u64> = [o for o in 0..errors.len() / count / horizon]
+    calibre.FitErrors.new(move errors, count, horizon, move origins)?
+}
+
+priv fn reconcile_case(mut w: Words) -> Vec<f32> needs { std.tasks.Tasks } fails { calibre.Invalid } {
+    let attributes: Vec<calibre.Attribute> = []
+    for name in ["a", "b"] { attributes.push(calibre.Attribute { name: name.clone(), values: ["v${c}" for c in w.counts()] }) }
+    let total = w.count() == 1
+    let method = w.count()
+    let all_nodes = w.count() == 1
+    let horizon = w.count()
+    let points = w.reals()
+    let history = w.reals()
+    let fitted = w.count() == 1
+    let errors = w.reals()
+
+    let bottoms = attributes[0].values.len()
+    let names: Vec<str> = ["s${100000 + i}" for i in 0..bottoms]
+    let h = calibre.Hierarchy.from_attributes(names, attributes, [[0], [1], [0, 1]], total)?
+    let count = if all_nodes { h.count() } else { bottoms }
+    let base = calibre.Forecasts { origins: [o for o in 0..points.len() / count / horizon], points: move points, count, horizon }
+    let missed = errors_of(move errors, count, horizon)?
+    if method == 0 {
+        let out = calibre.bottom_up(base, h)?.points
+        out.append_copy(calibre.bottom_up_errors(missed, h)?.errors)
+        return out
+    }
+    let reconciler: calibre.Reconciler = match method {
+        1 => .Ols
+        2 => .WlsStruct
+        3 => .WlsVar { history: errors_of(move history, count, 1)? }
+        _ => .MinTShrink { history: errors_of(move history, count, 1)? }
+    }
+    let projection = reconciler.fit(h)?
+    let out = (if fitted { projection.reconcile(base)? } else { calibre.reconcile(base, h, reconciler)? }).points
+    out.append_copy(projection.reconcile_errors(missed)?.errors)
+    out
+}
+
+/// One case of `python/reconcile_cases.py`. Its answer is one array, empty when the core refuses it.
+pub fn run_reconcile(mut w: Words, mut out: std.bytes.Bytes) needs { std.tasks.Tasks } {
+    // Each case reads all its words before the core can refuse it.
+    let answer = try {
+        match w.count() {
+            0 => forecast_case(mut w)?
+            1 => ensemble_case(mut w)?
+            2 => combine_case(mut w)?
+            3 => residuals_case(mut w)?
+            _ => reconcile_case(mut w)?
+        }
+    } catch {
+        calibre.Invalid { .. } => []
+    }
+    put(mut out, answer)
+}
+
+// `blood build cases.reconcile` needs `main` to be the only function here.
+namespace cases.reconcile
+
+/// `cases.reconcile INPUT OUTPUT`: the combiners, the reconcilers and the small models on the cases
+/// of `python/fuzz_reconcile.py`.
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    provide { std.tasks.PoolTasks } {
+        cases.over_cases() { mut w, mut out =>
+            cases.run_reconcile(mut w, mut out)
+            .Ok(())
+        }
+    }
+}

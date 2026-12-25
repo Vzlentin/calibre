@@ -29,39 +29,65 @@ pub fn Forecasts.block(f: Forecasts, s: u64) -> [f32] {
 pub enum Model {
     /// The value one season before each step. Steps past one season repeat it.
     SeasonalNaive { season: u64 },
-    /// The mean of the last `window` observations, the same for every step.
-    WindowAverage { window: u64 },
+    /// The mean of the last `window` observations, the same for every step. A history shorter than
+    /// `min_samples`, which is `window` by default, has no forecast. Any other gives the mean of what
+    /// it has, and 0 when it is empty.
+    WindowAverage { window: u64, min_samples: Option<u64> = .None },
+    /// First-order autoregression with an intercept, by least squares on the history. The slope
+    /// stays within `slope_limit`, which is in (0, 1). It needs 3 observations.
+    AR1 { slope_limit: f64 },
     /// ARIMA(1,0,1)(0,1,0) with a constant, fitted at each origin. It needs two seasons and 3 observations.
     SeasonalArima { season: u64 },
 }
 
 /// Forecasts of `model` at every origin, from the data that each origin can see.
 pub fn Model.forecast(m: Model, p: Panel, origins: [u64], horizon: u64) -> Forecasts needs { std.tasks.Tasks } fails { Invalid } {
+    m.forecast_within(p, origins, horizon, .None)?
+}
+
+/// `Model.forecast` where an origin sees the last `max_history` observations of a series only.
+///
+/// As in calibre, `WindowAverage` counts `min_samples` among them, but its mean can read older ones.
+pub fn Model.forecast_within(m: Model, p: Panel, origins: [u64], horizon: u64, max_history: Option<u64>) -> Forecasts needs { std.tasks.Tasks } fails { Invalid } {
     check_origins(p, origins)?
     if horizon == 0 { fail Invalid { reason: "horizon must be at least 1" } }
-    let size = m.span()
-    if size == 0 { fail Invalid { reason: "a season or a window needs at least 1 period" } }
+    let most = history_limit(max_history)?
+    m.check()?
     let n_origins = origins.len()
     let points: Vec<f32> = Vec.filled<f32>(p.count() * horizon * n_origins, 0.0)
     std.tasks.par_for_chunks_mut(mut points, horizon * n_origins) { s, mut block =>
         match m {
-            .SeasonalNaive { season } => seasonal(p, s, origins, season, mut block)
-            .WindowAverage { window } => average(p, s, origins, window, mut block)
-            .SeasonalArima { season } => arima(p, s, origins, season, mut block)
+            .SeasonalNaive { season } => seasonal(p, s, origins, season, most, mut block)
+            .WindowAverage { window, min_samples } => average(p, s, origins, window, min_samples ?? window, most, mut block)
+            .AR1 { slope_limit } => autoregression(p, s, origins, slope_limit, most, mut block)
+            .SeasonalArima { season } => arima(p, s, origins, season, most, mut block)
         }
     }
     Forecasts { points: move points, count: p.count(), horizon, origins: origins.to_vec() }
 }
 
-priv fn Model.span(m: Model) -> u64 {
-    match m {
-        .SeasonalNaive { season } => season
-        .WindowAverage { window } => window
-        .SeasonalArima { season } => season
+priv fn Model.check(m: Model) fails { Invalid } {
+    let valid = match m {
+        .SeasonalNaive { season } => season > 0
+        .WindowAverage { window, min_samples } => window > 0 && (min_samples ?? window) <= window
+        .AR1 { slope_limit } => slope_limit > 0.0 && slope_limit < 1.0
+        .SeasonalArima { season } => season > 0
     }
+    if !valid { fail Invalid { reason: "a model needs a season or a window of at least 1 period, min_samples within it, and a slope limit in (0, 1)" } }
 }
 
-priv fn seasonal(p: Panel, s: u64, origins: [u64], season: u64, mut block: [f32]) {
+/// Most observations that an origin sees.
+priv fn history_limit(max_history: Option<u64>) -> u64 fails { Invalid } {
+    let most = max_history ?? std.u64.MAX
+    if most == 0 { fail Invalid { reason: "an origin must see at least 1 observation" } }
+    most
+}
+
+priv fn seasonal(p: Panel, s: u64, origins: [u64], season: u64, most: u64, mut block: [f32]) {
+    if season > most {
+        std.slice.fill(mut block, std.f32.NAN)
+        return
+    }
     let row = p.row(s)
     let n = origins.len()
     let horizon = block.len() / n
@@ -82,29 +108,31 @@ priv fn seasonal(p: Panel, s: u64, origins: [u64], season: u64, mut block: [f32]
     }
 }
 
-priv fn average(p: Panel, s: u64, origins: [u64], window: u64, mut block: [f32]) {
+priv fn average(p: Panel, s: u64, origins: [u64], window: u64, min_samples: u64, most: u64, mut block: [f32]) {
     let row = p.row(s)
     let n = origins.len()
     for o in 0..n {
         let seen = p.visible(s, origins[o])
-        if seen < window {
+        if std.num.min(seen, most) < min_samples {
             block[o] = std.f32.NAN
             continue
         }
+        let size = std.num.min(seen, window)
         let sum: f64 = 0.0
-        for x in row[seen - window..seen] { sum += x.to_f64() }
-        block[o] = (sum / window.to_f64()).to_f32()
+        for x in row[seen - size..seen] { sum += x.to_f64() }
+        block[o] = if size == 0 { 0.0 } else { (sum / size.to_f64()).to_f32() }
     }
     for h in 1..block.len() / n { std.slice.copy_within(mut block, h * n, 0, n) }
 }
 
-priv fn arima(p: Panel, s: u64, origins: [u64], season: u64, mut block: [f32]) {
+priv fn arima(p: Panel, s: u64, origins: [u64], season: u64, most: u64, mut block: [f32]) {
     let row = p.row(s)
     let n = origins.len()
     let horizon = block.len() / n
     for o in 0..n {
         let seen = p.visible(s, origins[o])
-        let ahead = if seen < 2 * season + 3 { Vec.filled<f64>(horizon, std.f64.NAN) } else { arima_after(row[0..seen], season, horizon) }
+        let size = std.num.min(seen, most)
+        let ahead = if size < 2 * season + 3 { Vec.filled<f64>(horizon, std.f64.NAN) } else { arima_after(row[seen - size..seen], season, horizon) }
         for h in 0..horizon { block[h * n + o] = ahead[h].to_f32() }
     }
 }

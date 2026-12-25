@@ -69,7 +69,7 @@ priv fn put_stages(mut w: Words, mut out: std.bytes.Bytes) needs { std.tasks.Tas
     put(mut out, seasonal)
     let size = n * horizon * origins.len()
     for cell in holes { models[cell / size].points[cell % size] = std.f32.NAN }
-    let mixed = calibre.ExpWeights { eta, window: memory, max_weight }.combine(models, panel, strata)?
+    let mixed = calibre.ExpWeights { eta, window: .Some(memory), max_weight }.combine(models, panel, strata)?
     put(mut out, mixed.points)
     let nodes = calibre.bottom_up(mixed, hierarchy)?
     put(mut out, nodes.points)
