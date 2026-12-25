@@ -1,0 +1,6 @@
+namespace cases.models
+
+/// `cases.models INPUT OUTPUT`: the forecasting models on the cases of `python/model_cases.py`.
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    provide { std.tasks.PoolTasks } { cases.over_cases() { mut w, mut out => try cases.run_model(mut w, mut out) } }
+}

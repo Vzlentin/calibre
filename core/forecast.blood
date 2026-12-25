@@ -31,6 +31,8 @@ pub enum Model {
     SeasonalNaive { season: u64 },
     /// The mean of the last `window` observations, the same for every step.
     WindowAverage { window: u64 },
+    /// ARIMA(1,0,1)(0,1,0) with a constant, fitted at each origin. It needs two seasons and 3 observations.
+    SeasonalArima { season: u64 },
 }
 
 /// Forecasts of `model` at every origin, from the data that each origin can see.
@@ -45,6 +47,7 @@ pub fn Model.forecast(m: Model, p: Panel, origins: [u64], horizon: u64) -> Forec
         match m {
             .SeasonalNaive { season } => seasonal(p, s, origins, season, mut block)
             .WindowAverage { window } => average(p, s, origins, window, mut block)
+            .SeasonalArima { season } => arima(p, s, origins, season, mut block)
         }
     }
     Forecasts { points: move points, count: p.count(), horizon, origins: origins.to_vec() }
@@ -54,6 +57,7 @@ priv fn Model.span(m: Model) -> u64 {
     match m {
         .SeasonalNaive { season } => season
         .WindowAverage { window } => window
+        .SeasonalArima { season } => season
     }
 }
 
@@ -92,4 +96,15 @@ priv fn average(p: Panel, s: u64, origins: [u64], window: u64, mut block: [f32])
         block[o] = (sum / window.to_f64()).to_f32()
     }
     for h in 1..block.len() / n { std.slice.copy_within(mut block, h * n, 0, n) }
+}
+
+priv fn arima(p: Panel, s: u64, origins: [u64], season: u64, mut block: [f32]) {
+    let row = p.row(s)
+    let n = origins.len()
+    let horizon = block.len() / n
+    for o in 0..n {
+        let seen = p.visible(s, origins[o])
+        let ahead = if seen < 2 * season + 3 { Vec.filled<f64>(horizon, std.f64.NAN) } else { arima_after(row[0..seen], season, horizon) }
+        for h in 0..horizon { block[h * n + o] = ahead[h].to_f32() }
+    }
 }

@@ -1,0 +1,70 @@
+namespace calibre
+
+@derive(Copy, Eq, Show)
+pub enum DateFeature {
+    /// ISO week, so the first days of January can be in week 52 or 53.
+    Week,
+    Month,
+    /// 0 is Monday.
+    DayOfWeek,
+    DayOfYear,
+    Quarter,
+    Year,
+    Day,
+}
+
+/// Value of the feature on `day`, in days since 1970-01-01.
+pub fn DateFeature.of(f: DateFeature, day: i64) -> f32 {
+    let date = std.time.civil_from_days(day)
+    match f {
+        .Week => {
+            // An ISO week belongs to the year of its Thursday.
+            let thursday = day - weekday(day) + 3
+            ((day_of_year(thursday) - 1) / 7 + 1).to_f32()
+        }
+        .Month => date.month.to_f32()
+        .DayOfWeek => weekday(day).to_f32()
+        .DayOfYear => day_of_year(day).to_f32()
+        .Quarter => ((date.month.to_i64() - 1) / 3 + 1).to_f32()
+        .Year => date.year.to_f32()
+        .Day => date.day.to_f32()
+    }
+}
+
+/// 1970-01-01 is a Thursday.
+priv fn weekday(day: i64) -> i64 { ((day + 3) % 7 + 7) % 7 }
+
+priv fn day_of_year(day: i64) -> i64 {
+    let date = std.time.civil_from_days(day)
+    day - std.time.days_from_civil(std.time.Date { month: 1, day: 1, ..date }) + 1
+}
+
+/// What is known of every period of a panel and of the horizon after it: dates and covariates.
+pub struct Known {
+    priv days: Vec<i64>
+    priv covariates: Vec<f32>
+    priv series: u64
+}
+
+/// `days [T]` are days since 1970-01-01, and `covariates [K, S, T]` can be empty.
+pub fn Known.new(move days: Vec<i64>, series: u64, move covariates: Vec<f32>) -> Known fails { Invalid } {
+    let n = days.len()
+    if n == 0 || series == 0 { fail Invalid { reason: "a calendar needs a period and a series" } }
+    if days[0] < std.time.CIVIL_MIN_DAY + 7 || days[n - 1] > std.time.CIVIL_MAX_DAY - 7 { fail Invalid { reason: "a date is out of range" } }
+    for t in 1..n {
+        if days[t] <= days[t - 1] { fail Invalid { reason: "dates must be strictly increasing" } }
+    }
+    if covariates.len() % (series * n) != 0 { fail Invalid { reason: "a covariate needs a value for each series and period" } }
+    if largest_bits(covariates) >= 0x7f80_0000 { fail Invalid { reason: "covariates must be finite" } }
+    Known { days: move days, covariates: move covariates, series }
+}
+
+/// Number of covariates.
+pub fn Known.covariates(k: Known) -> u64 { k.covariates.len() / (k.series * k.days.len()) }
+
+/// Values `[T]` of covariate `c` for series `s`.
+pub fn Known.covariate(k: Known, c: u64, s: u64) -> [f32] {
+    let n = k.days.len()
+    let at = (c * k.series + s) * n
+    k.covariates.view_of()[at..at + n]
+}

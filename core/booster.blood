@@ -1,0 +1,120 @@
+namespace calibre
+
+/// Gradient boosted trees on histograms, a regressor for `GlobalForecaster`. NaN is a missing value: each split learns its side.
+///
+/// Trees grow leaf by leaf, the best split first. The same seed gives the same model, for any number of threads.
+pub struct Booster {
+    pub loss: Objective
+    pub trees: u64
+    /// Share of the value of each tree that the model takes.
+    pub rate: f64
+    /// Most leaves of a tree, 0 is no limit.
+    pub leaves: u64
+    /// Most splits above a leaf, 0 is no limit.
+    pub depth: u64
+    /// Fewest rows of a leaf. With the Poisson and the Tweedie loss, a leaf has about that many.
+    pub min_leaf: u64
+    /// Share of the rows that each tree draws.
+    pub rows: f64
+    /// Share of the columns that each tree draws.
+    pub columns: f64
+    /// Penalty on the square of the leaf values.
+    pub l2: f64
+    pub seed: u64
+}
+
+/// The trees that `Booster.fit` trained.
+pub struct Boosted {
+    priv columns: u64
+    /// The scores are logarithms.
+    priv log: bool
+    priv start: f64
+    priv trees: Vec<Vec<Node>>
+}
+
+/// How many of `count` a share draws, at least 1.
+priv fn share_of(count: u64, share: f64) -> u64 { std.num.clamp((count.to_f64() * share).round().to_u64(), 1, count) }
+
+priv fn is_share(x: f64) -> bool { x > 0.0 && x <= 1.0 }
+
+priv fn Booster.check(b: Booster, x: Table, y: [f32]) fails { Invalid } {
+    let valid = match b.loss {
+        .Squared | .Poisson => true
+        .Tweedie { power } => power > 1.0 && power < 2.0
+        .Quantile { level } => level > 0.0 && level < 1.0
+    }
+    if !valid { fail Invalid { reason: "a Tweedie power lies between 1 and 2, and a quantile level between 0 and 1" } }
+    if b.trees == 0 || b.leaves == 1 || b.min_leaf == 0 { fail Invalid { reason: "a booster needs a tree, 2 leaves and a row in each leaf" } }
+    if !is_share(b.rows) || !is_share(b.columns) { fail Invalid { reason: "the share of the rows and of the columns must be above 0 and at most 1" } }
+    if !(b.rate > 0.0) || !b.rate.is_finite() || !(b.l2 >= 0.0) || !b.l2.is_finite() { fail Invalid { reason: "the rate must be above 0, and l2 at least 0" } }
+    if y.is_empty() || x.rows != y.len() { fail Invalid { reason: "a fit needs a target for each row of the table" } }
+    if largest_bits(y) >= 0x7f80_0000 { fail Invalid { reason: "targets must be finite" } }
+    if b.loss is .Poisson | .Tweedie { .. } && (y.any({ v => v < 0.0 }) || !y.any({ v => v > 0.0 })) {
+        fail Invalid { reason: "the Poisson and the Tweedie loss need targets of at least 0, and one above 0" }
+    }
+}
+
+/// A share of the columns, in increasing order.
+priv fn draw(columns: [u64], share: f64, seed: u64) -> Vec<u64> {
+    let random = std.rand.seeded(seed)
+    let wanted = if columns.is_empty() { 0 } else { share_of(columns.len(), share) }
+    let drawn: Vec<u64> = []
+    for i in 0..columns.len() {
+        if random.below(columns.len() - i) < wanted - drawn.len() { drawn.push(columns[i]) }
+    }
+    drawn
+}
+
+/// Train on a table and the target of each of its rows.
+pub fn Booster.fit(b: Booster, x: Table, y: [f32]) -> Boosted needs { std.tasks.Tasks } fails { Invalid } {
+    b.check(x, y)?
+    let start = start_of(b.loss, y)
+    let binned = binned_of(x, b.min_leaf, std.rand.splitmix_word(b.seed, 0))
+    let shape = Shape { leaves: b.leaves, depth: b.depth, min_leaf: b.min_leaf, l2: b.l2 }
+    let blocks = blocks_of(y.len(), start)
+    let trees: Vec<Vec<Node>> = []
+    for t in 0..(if binned.useful.is_empty() { 0 } else { b.trees }) {
+        let seed = std.rand.splitmix_word(b.seed, t + 1)
+        let drawn = draw(binned.useful, b.columns, std.rand.splitmix_word(seed, 0))
+        let units = begin(mut blocks, b.loss, y, b.rows, std.rand.splitmix_word(seed, 1))
+        let (nodes, leaves) = grow(mut blocks, binned, drawn, units, shape)
+        if leaves.len() == 1 { continue }
+        let values: Vec<f64> = if b.loss is .Quantile { level } { residuals(blocks, y, level, leaves.len()) } else { [step_of(leaf, units, b.l2) for leaf in leaves] }
+        for i in 0..values.len() {
+            values[i] *= b.rate
+            nodes[leaves[i].node] = .Leaf(values[i])
+        }
+        settle_blocks(mut blocks, binned, nodes, values)
+        trees.push(move nodes)
+    }
+    Boosted { columns: x.columns, log: b.loss is .Poisson | .Tweedie { .. }, start, trees: move trees }
+}
+
+/// Quantile of what the scores miss on the drawn rows of each leaf. Its slopes only say on which side a row is, so they place the
+/// cuts and not the values.
+priv fn residuals(blocks: [Block], y: [f32], level: f64, leaves: u64) -> Vec<f64> needs { std.tasks.Tasks } {
+    let numbers: Vec<u64> = [i for i in 0..leaves]
+    std.tasks.par_map_dynamic(numbers, 1, { leaf =>
+        let values: Vec<f64> = []
+        for b in blocks {
+            for r in rows_of(b, leaf) { values.push(y[b.first + r.to_u64()].to_f64() - b.scores[r.to_u64()]) }
+        }
+        quantile(mut values.view_of_mut(), level)
+    })
+}
+
+/// Predictions of the rows from `first` on.
+priv fn Boosted.fill(m: Boosted, x: Table, first: u64, mut out: [f32]) {
+    let scores: Vec<f64> = Vec.filled<f64>(out.len(), m.start)
+    for nodes in m.trees {
+        for i in 0..out.len() { scores[i] += descend(nodes, { s => takes_value(s, x.values[s.column.to_u64() * x.rows + first + i]) }) }
+    }
+    for i in 0..out.len() { out[i] = (if m.log { scores[i].exp() } else { scores[i] }).to_f32() }
+}
+
+/// A prediction for each row of a table with the columns of the fit.
+pub fn Boosted.predict(m: Boosted, x: Table) -> Vec<f32> needs { std.tasks.Tasks } requires x.columns == m.columns {
+    let out: Vec<f32> = Vec.filled<f32>(x.rows, 0.0)
+    std.tasks.par_for_chunks_mut(mut out, 1024) { i, mut part => m.fill(x, i * 1024, mut part) }
+    out
+}

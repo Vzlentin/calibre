@@ -1,0 +1,37 @@
+namespace cases
+
+/// The regressor `Probe` of `python/reference.py`: `target / 4 + level / 4 + row / 2`. Any wrong feature
+/// or fit row moves its predictions.
+@derive(Copy)
+priv struct Probe { target: f64, level: f64 }
+
+/// Weighted mean of the values of each row that are not NaN, 0 when all are. Column `c` weighs `1 / (c + 1)`.
+priv fn row_means(x: calibre.Table) -> Vec<f64> {
+    let sums: Vec<f64> = Vec.filled<f64>(x.rows(), 0.0)
+    let weights: Vec<f64> = Vec.filled<f64>(x.rows(), 0.0)
+    for c in 0..x.columns() {
+        let weight = 1.0 / (c + 1).to_f64()
+        let column = x.column(c)
+        for r in 0..x.rows() {
+            if !column[r].is_nan() {
+                sums[r] += column[r].to_f64() * weight
+                weights[r] += weight
+            }
+        }
+    }
+    for r in 0..x.rows() { sums[r] = if weights[r] > 0.0 { sums[r] / weights[r] } else { 0.0 } }
+    sums
+}
+
+priv fn mean(xs: [f64]) -> f64 {
+    let sum: f64 = 0.0
+    for x in xs { sum += x }
+    sum / xs.len().to_f64()
+}
+
+priv fn fit_probe(x: calibre.Table, y: [f32]) -> Probe {
+    let targets: Vec<f64> = [v.to_f64() for v in y]
+    Probe { target: mean(targets), level: mean(row_means(x)) }
+}
+
+priv fn probed(p: Probe, x: calibre.Table) -> Vec<f32> { [(p.target / 4.0 + p.level / 4.0 + row / 2.0).to_f32() for row in row_means(x)] }

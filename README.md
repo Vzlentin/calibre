@@ -10,7 +10,9 @@ This branch is a rewrite of the Python library on `main`. It's early, and Blood 
 | | |
 |---|---|
 | Data | `Panel` with series of different lengths, `Hierarchy` from attributes |
-| Forecasts | `SeasonalNaive`, `WindowAverage`, combined with `ExpWeights` |
+| Forecasts | `SeasonalNaive`, `WindowAverage`, `SeasonalArima` for ARIMA(1,0,1)(0,1,0) with a constant, combined with `ExpWeights` |
+| Global models | `GlobalForecaster` trains any regressor on lags, rolling and expanding means, date features, covariates and scaled series, with refits and pools |
+| Boosted trees | `Booster`, a regressor on histograms with missing values, for the squared, Poisson, Tweedie and quantile loss |
 | Reconciliation | bottom-up |
 | Conformal | rolling split, also on pools of nodes, NexCP, EnbPI, SPCI, delayed ACI, DtACI, conformal PID, quantile tracking and risk control, per step or on spans of steps, with a level per node, a seed from the errors of a fit, and the guarantee of each method |
 | Scores | one-sided, symmetric or asymmetric on point forecasts, CQR and quantile curves on quantile forecasts, and the pinball loss |
@@ -53,6 +55,30 @@ stepper.record(j, 0, scores, censored)?   // the scores of the target of origin 
 let thresholds = stepper.step(o)?
 ```
 
+## Accuracy
+
+`Booster` on the features of `GlobalForecaster`, against LightGBM and XGBoost on the same features. Lower is better.
+
+| | Blood | LightGBM, XGBoost | |
+|---|---:|---:|---:|
+| M5, 28 days ahead, WRMSSE | 0.6081 | 0.6590 | -7.7% |
+| M5, 1 day ahead, RMSE | 1.9426 | 1.9388 | +0.2% |
+| M5, 1 day ahead, Tweedie deviance | 1.4158 | 1.4154 | +0.0% |
+| VN2, inventory cost, squared loss | 5169 | 5148 | +0.4% |
+| VN2, inventory cost, Tweedie and Poisson loss | 6502 | 6526 | -0.4% |
+
+M5 is all 30,490 series at 3 cutoffs, with a Tweedie loss. The 28-day score is a mean over 5 seeds, and
+LightGBM alone is the reference. Its bin for zero has an edge next to 0, so a forecast of 0.3 counts as a sale
+when the next day reads it. `Booster` puts that edge at 0.5, and its forecasts drift less.
+
+The VN2 cost is a mean over 120 seeds, and chance alone moves the difference by up to 0.4%.
+
+One fit and forecast of M5 takes about a minute on an M5 Pro: 23.5 million rows, 20 features, 600 trees of 128 leaves.
+
+`SeasonalArima` is compared with the ARIMA of statsforecast on 500 random series, by `./repro.py models --cases 2000`.
+For 98% of them, every forecast is within 2% of the mean level of the series. The average error is within 0.2% of
+that of statsforecast, above or below it with the draw of the series.
+
 ## Speed
 
 All of M5: 42,840 nodes, 64 origins, 28 steps, on an M5 Pro. Median of 5 runs.
@@ -80,8 +106,7 @@ isn't public yet.
 
 ## Next
 
-Our own models to replace the Nixtla ones: lag features, gradient boosting and ARIMA. MinT comes
-after.
+MinT.
 
 ## License
 

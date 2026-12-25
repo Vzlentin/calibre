@@ -1,0 +1,69 @@
+namespace calibre
+
+test "an ISO week belongs to the year of its Thursday" {
+    // 2021-01-03 is a Sunday, 2024-12-30 a Monday, 2024-12-31 day 366.
+    assert DateFeature.Week.of(18630) == 53.0
+    assert DateFeature.Week.of(20087) == 1.0
+    assert DateFeature.DayOfWeek.of(18630) == 6.0
+    assert DateFeature.DayOfYear.of(20088) == 366.0
+    assert DateFeature.Quarter.of(20088) == 4.0
+}
+
+priv fn average_of(xs: [f32]) -> f32 {
+    let sum: f32 = 0.0
+    for x in xs { sum += x }
+    sum / xs.len().to_f32()
+}
+
+/// Forecasts of lag 1 plus the mean target of the fit, for two series on 6 periods and 2 more.
+priv fn echo(data: [f32], set: GlobalSettings, origins: [u64]) -> Vec<f32> needs { std.tasks.Tasks } fails { Invalid } {
+    let p = Panel.new(["a", "b"], 6, data.to_vec(), [0, 6, 12], [0, 0], .None)?
+    let known = Known.new([d for d in 0..8i64], 2, [])?
+    let forecaster = GlobalForecaster.new(set.clone())?
+    let out = forecaster.forecast<f32>(p, known, origins, 2, 1, { _, y => .Ok([average_of(y)]) }, { level, x => [v + level for v in x.column(0)] })?
+    out[0].points.clone()
+}
+
+priv fn lag_one() -> GlobalSettings { GlobalSettings { features: Features { lags: [1], means: [], dates: [] } } }
+
+test "a global forecast is a past target of the next step, and reads nothing after its origin" {
+    provide { std.tasks.PoolTasks } {
+        // At origin 2 the fit has the targets 2, 3, 20 and 30: lag 1 misses on the first row of each series.
+        let near = echo([1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 10.0, 20.0, 30.0, 40.0, 50.0, 60.0], lag_one(), [2])?
+        let far = echo([1.0, 2.0, 3.0, 9.0, 9.0, 9.0, 10.0, 20.0, 30.0, 9.0, 9.0, 9.0], lag_one(), [2])?
+        assert near == [16.75, 30.5, 43.75, 57.5]
+        assert far == near
+    }
+}
+
+test "each pool has its own fit, and a series in no pool has no forecast" {
+    provide { std.tasks.PoolTasks } {
+        let set = GlobalSettings { pools: .Some([.None, .Some(7)]), ..lag_one() }
+        let points = echo([1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 10.0, 20.0, 30.0, 40.0, 50.0, 60.0], set, [2])?
+        assert points[0].is_nan() && points[1].is_nan()
+        assert points[2] == 55.0 && points[3] == 80.0
+    }
+}
+
+test "ARIMA needs two seasons and 3 observations" {
+    provide { std.tasks.PoolTasks } {
+        let p = Panel.new(["a"], 11, [1.0, 2.0, 3.0, 4.0, 3.0, 4.0, 5.0, 6.0, 5.0, 6.0, 7.0], [0, 11], [0], .None)?
+        let f = Model.SeasonalArima { season: 4 }.forecast(p, [9, 10], 2)?
+        assert f.points[0].is_nan() && f.points[2].is_nan()
+        assert f.points[1] == 8.0 && f.points[3] == 7.0
+    }
+}
+
+test "bad settings of a global model are refused at the door" {
+    let refused: [GlobalSettings; 5] = [
+        GlobalSettings { features: Features { lags: [0], means: [], dates: [] } },
+        GlobalSettings { features: Features { lags: [2, 2], means: [], dates: [] } },
+        GlobalSettings { refit_every: 0, ..lag_one() },
+        GlobalSettings { lookback: .Some(0), ..lag_one() },
+        GlobalSettings { pools: .Some([.None, .None]), ..lag_one() },
+    ]
+    for set in refused { assert (try GlobalForecaster.new(set.clone())).is_err() }
+    assert (try Known.new([3, 3], 1, [])).is_err()
+    assert (try Known.new([3, 4], 1, [1.0])).is_err()
+    assert (try Table.from_rows([1.0, 2.0, 3.0], 2)).is_err()
+}

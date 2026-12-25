@@ -1,4 +1,4 @@
-/// Runs the core on random cases that `python/fuzz.py` writes, to compare them with calibre.
+/// Runs the core on random cases that `python/fuzz.py` and `python/fuzz_models.py` write, to compare them with calibre.
 Package {
     name: "cases"
     entry: "cases.main"

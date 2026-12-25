@@ -1,0 +1,58 @@
+namespace calibre
+
+/// What the trees of a `Booster` lower. `Poisson` and `Tweedie` need targets of at least 0, and learn the logarithm of the mean.
+@derive(Copy)
+pub enum Objective {
+    Squared,
+    Poisson,
+    /// The variance grows as the mean to `power`, between 1 and 2.
+    Tweedie { power: f64 },
+    /// The forecast is the quantile `level` of the target, between 0 and 1.
+    Quantile { level: f64 },
+}
+
+/// Poisson curvature is taken this much higher on the log scale, to keep steps small. The value is that of LightGBM and XGBoost.
+priv const POISSON_MARGIN: f64 = 0.7
+
+/// The slope of the loss of a row at `score`.
+@inline
+priv fn slope_of(loss: Objective, y: f64, score: f64) -> Slope {
+    match loss {
+        .Squared => Slope { pull: (score - y).to_f32(), curve: 1.0 }
+        .Poisson => {
+            let mean = score.exp()
+            Slope { pull: (mean - y).to_f32(), curve: (score + POISSON_MARGIN).exp().to_f32() }
+        }
+        .Tweedie { power } => {
+            let a = y * ((1.0 - power) * score).exp()
+            let b = ((2.0 - power) * score).exp()
+            Slope { pull: (b - a).to_f32(), curve: ((2.0 - power) * b - (1.0 - power) * a).to_f32() }
+        }
+        .Quantile { level } => Slope { pull: (if score >= y { 1.0 - level } else { -level }).to_f32(), curve: 1.0 }
+    }
+}
+
+/// Quantile of values that this sorts, between the two values around rank `level * (count - 1)` from 0.
+priv fn quantile(mut values: [f64], level: f64) -> f64 {
+    std.slice.sort_f64(mut values)
+    let last = values.len() - 1
+    let rank = level * last.to_f64()
+    let below = rank.to_u64()
+    let above = std.num.min(below + 1, last)
+    values[below] + (values[above] - values[below]) * (rank - below.to_f64())
+}
+
+/// The best score that is the same for every row.
+priv fn start_of(loss: Objective, y: [f32]) -> f64 {
+    let sum: f64 = 0.0
+    for v in y { sum += v.to_f64() }
+    let mean = sum / y.len().to_f64()
+    match loss {
+        .Squared => mean
+        .Poisson | .Tweedie { .. } => mean.ln()
+        .Quantile { level } => {
+            let values: Vec<f64> = [v.to_f64() for v in y]
+            quantile(mut values.view_of_mut(), level)
+        }
+    }
+}

@@ -1,0 +1,356 @@
+namespace calibre
+
+/// Rows of a block. Each block keeps its own rows in the order of the leaves, so blocks can work apart.
+priv const BLOCK: u64 = 32768
+
+/// Fewest rows that are worth a task.
+priv const SHARE: u64 = 16384
+
+/// Least curvature of a leaf.
+priv const LEAST_CURVE: f64 = 0.001
+
+/// First and second derivative of the loss of a row by its score.
+@derive(Copy)
+priv struct Slope { pull: f32, curve: f32 }
+
+/// Sums of slopes, as whole numbers of a small unit. So no order of the rows changes a sum.
+@derive(Copy)
+priv struct Sums { pull: i64, curve: i64 }
+
+priv const NOTHING: Sums = Sums { pull: 0, curve: 0 }
+
+@inline
+@overflow(wrap)
+priv fn Sums.plus(a: Sums, b: Sums) -> Sums { Sums { pull: a.pull + b.pull, curve: a.curve + b.curve } }
+
+@inline
+@overflow(wrap)
+priv fn Sums.minus(a: Sums, b: Sums) -> Sums { Sums { pull: a.pull - b.pull, curve: a.curve - b.curve } }
+
+/// How many units make 1, for each part of `Sums`.
+@derive(Copy)
+priv struct Units { pull: f64, curve: f64 }
+
+/// The largest power of two that keeps a sum of `rows` values up to `largest` under `2^62`.
+priv fn unit_count(largest: f32, rows: u64) -> f64 {
+    let sum = largest.to_f64() * rows.to_f64()
+    if !(sum > 0.0) || !sum.is_finite() { return 1.0 }
+    let power = std.f64.from_bits(((sum.to_bits() >> 52) + 1) << 52)
+    4611686018427387904.0 / power
+}
+
+/// Values up to `edge` go left, and missing values when `missing_left`.
+@derive(Copy)
+priv struct BinSplit {
+    column: u32
+    missing_left: bool
+    /// The bin that ends at `edge`.
+    bin: u8
+    edge: f32
+}
+
+@inline
+priv fn BinSplit.takes_code(s: BinSplit, code: u8) -> bool { code <= s.bin || (code == MISSING && s.missing_left) }
+
+@inline
+priv fn takes_value(s: BinSplit, x: f32) -> bool { if x.is_nan() { s.missing_left } else { x <= s.edge } }
+
+@derive(Copy)
+priv enum Node {
+    Leaf { value: f64 },
+    /// The right node follows the node `left`.
+    Fork { split: BinSplit, left: u32 },
+}
+
+/// The value of the leaf that a row reaches. `left_at` says whether the row goes left.
+@inline
+priv fn descend(nodes: [Node], left_at: (BinSplit) -> bool) -> f64 {
+    let at: u64 = 0
+    loop {
+        match nodes[at] {
+            .Leaf { value } => return value
+            .Fork { split, left } => at = left.to_u64() + (if left_at(split) { 0 } else { 1 })
+        }
+    }
+}
+
+/// A split of the leaf `leaf`, with what it brings.
+@derive(Copy)
+priv struct Cut { leaf: u64, split: BinSplit, gain: f64, left: Sums }
+
+/// Consecutive rows of the table, with what a fit knows of them.
+priv struct Block {
+    first: u64
+    /// Scores of the rows.
+    scores: Vec<f64>
+    slopes: Vec<Slope>
+    /// Offsets of the rows: those of each leaf together, then those that the tree does not draw.
+    rows: Vec<u32>
+    /// How many rows the tree draws.
+    drawn: u64
+    spare: Vec<u32>
+    /// Where the rows of each leaf start and end in `rows`.
+    marks: Vec<(u64, u64)>
+    /// Largest magnitude of each part of the drawn slopes.
+    largest: Slope
+}
+
+/// The blocks of `rows` rows that all start with `score`.
+priv fn blocks_of(rows: u64, score: f64) -> Vec<Block> {
+    let still = Slope { pull: 0.0, curve: 0.0 }
+    let blocks: Vec<Block> = []
+    for i in 0..(rows + BLOCK - 1) / BLOCK {
+        let size = std.num.min(BLOCK, rows - i * BLOCK)
+        blocks.push(Block {
+            first: i * BLOCK
+            scores: Vec.filled<f64>(size, score)
+            slopes: Vec.filled<Slope>(size, still)
+            rows: Vec.filled<u32>(size, 0)
+            drawn: 0
+            spare: Vec.filled<u32>(size, 0)
+            marks: []
+            largest: still
+        })
+    }
+    blocks
+}
+
+priv fn Block.codes(b: Block, x: Binned) -> [u8] { x.codes.view_of()[b.first * x.columns..(b.first + b.rows.len()) * x.columns] }
+
+/// Offsets of the drawn rows of a leaf.
+priv fn rows_of(b: Block, leaf: u64) -> [u32] { b.rows.view_of()[b.marks[leaf].0..b.marks[leaf].1] }
+
+/// Draw a share of the rows, and take their slopes.
+priv fn Block.begin(mut b: Block, loss: Objective, y: [f32], share: f64, seed: u64) {
+    let n = b.rows.len()
+    let wanted = share_of(n, share)
+    let random = std.rand.seeded(seed)
+    let drawn: u64 = 0
+    let largest = Slope { pull: 0.0, curve: 0.0 }
+    for r in 0..n {
+        let taken = wanted == n || random.unit() * (n - r).to_f64() < (wanted - drawn).to_f64()
+        if !taken {
+            b.rows[wanted + r - drawn] = r.to_u32()
+            continue
+        }
+        b.rows[drawn] = r.to_u32()
+        drawn += 1
+        let slope = slope_of(loss, y[b.first + r].to_f64(), b.scores[r])
+        b.slopes[r] = slope
+        largest.pull = std.f32.max(largest.pull, std.f32.abs(slope.pull))
+        largest.curve = std.f32.max(largest.curve, slope.curve)
+    }
+    b.drawn = wanted
+    b.largest = largest
+    b.marks.clear()
+    b.marks.push((0, wanted))
+}
+
+/// Start a tree: each block draws its share of the rows. The slopes are whole numbers of the units.
+priv fn begin(mut blocks: Vec<Block>, loss: Objective, y: [f32], share: f64, seed: u64) -> Units needs { std.tasks.Tasks } {
+    std.tasks.par_for_chunks_mut(mut blocks, 1) { i, mut one => one[0].begin(loss, y, share, std.rand.splitmix_word(seed, i)) }
+    let largest = Slope { pull: 0.0, curve: 0.0 }
+    for b in blocks { largest = Slope { pull: std.f32.max(largest.pull, b.largest.pull), curve: std.f32.max(largest.curve, b.largest.curve) } }
+    Units { pull: unit_count(largest.pull, y.len()), curve: unit_count(largest.curve, y.len()) }
+}
+
+/// Move the rows of the leaf that go right to a new leaf.
+@overflow(wrap)
+priv fn Block.divide(mut b: Block, x: Binned, cut: Cut) {
+    let (from, to) = b.marks[cut.leaf]
+    let column = cut.split.column.to_u64()
+    let codes = b.codes(x)
+    let rows = b.rows.slice_mut(from, to)
+    let spare = b.spare.slice_mut(0, to - from)
+    let left: u64 = 0
+    let right: u64 = 0
+    for i in 0..rows.len() {
+        let r = rows[i]
+        let goes: u64 = if cut.split.takes_code(codes[r.to_u64() * x.columns + column]) { 1 } else { 0 }
+        rows[left] = r
+        spare[right] = r
+        left += goes
+        right += 1 - goes
+    }
+    let _ = std.slice.copy_from(mut rows[left..left + right], spare[0..right])
+    b.marks[cut.leaf] = (from, from + left)
+    b.marks.push((from + left, to))
+}
+
+/// Add the slopes of the rows of `leaf` to the histograms `[K, CODES]` of the `drawn` columns.
+@overflow(wrap)
+priv fn Block.tally(b: Block, x: Binned, drawn: [u64], units: Units, leaf: u64, mut cells: [Sums]) {
+    let codes = b.codes(x)
+    for r in rows_of(b, leaf) {
+        let slope = b.slopes[r.to_u64()]
+        let pull = (slope.pull.to_f64() * units.pull).to_i64()
+        let curve = (slope.curve.to_f64() * units.curve).to_i64()
+        let row = codes[r.to_u64() * x.columns..(r.to_u64() + 1) * x.columns]
+        for k in 0..drawn.len() {
+            let at = k * CODES + row[drawn[k]].to_u64()
+            let cell = cells[at]
+            cells[at] = Sums { pull: cell.pull + pull, curve: cell.curve + curve }
+        }
+    }
+}
+
+/// How the trees of a booster grow.
+@derive(Copy)
+priv struct Shape { leaves: u64, depth: u64, min_leaf: u64, l2: f64 }
+
+priv struct Leaf {
+    node: u64
+    depth: u64
+    rows: u64
+    sums: Sums
+    /// Histograms `[K, CODES]`, empty in a leaf that cannot split.
+    cells: Vec<Sums>
+}
+
+/// How much a leaf with these sums lowers the loss.
+@inline
+priv fn worth(pull: f64, curve: f64, l2: f64) -> f64 { pull * pull / (curve + l2) }
+
+/// The best cut of the leaf number `at` over the `drawn` columns.
+///
+/// As in LightGBM, the rows of a bin come from its share of the curvature: a count would need a third sum.
+/// They are exact for the squared and the quantile loss.
+priv fn best_cut(x: Binned, drawn: [u64], units: Units, shape: Shape, at: u64, leaf: Leaf) -> Option<Cut> {
+    let best: Option<Cut> = .None
+    let pulls = leaf.sums.pull.to_f64() / units.pull
+    let curves = leaf.sums.curve.to_f64() / units.curve
+    let whole = worth(pulls, curves, shape.l2)
+    // Rounding alone is no gain.
+    let most = whole * 1e-10
+    let density = leaf.rows.to_f64() / leaf.sums.curve.to_f64()
+    let least = shape.min_leaf.to_f64()
+    for k in 0..drawn.len() {
+        let cells = leaf.cells.view_of()[k * CODES..(k + 1) * CODES]
+        let bins = x.bins[drawn[k]]
+        // One side grows bin by bin, and the missing values are on the other one.
+        let missing = cells[MISSING.to_u64()]
+        for rising in [false, true] {
+            if rising && missing.curve == 0 && missing.pull == 0 { continue }
+            let side = NOTHING
+            let rows: f64 = 0.0
+            // The falling side leaves the lowest bin: the rising one covers a cut that only sets the missing values apart.
+            for i in 0..(if rising { bins } else { bins - 1 }) {
+                let b = if rising { i } else { bins - 1 - i }
+                let cell = cells[b]
+                if cell.curve == 0 && cell.pull == 0 { continue }
+                side = side.plus(cell)
+                rows += (cell.curve.to_f64() * density).round()
+                let pull = side.pull.to_f64() / units.pull
+                let curve = side.curve.to_f64() / units.curve
+                if rows < least || curve < LEAST_CURVE { continue }
+                if leaf.rows.to_f64() - rows < least || curves - curve < LEAST_CURVE { break }
+                let gain = worth(pull, curve, shape.l2) + worth(pulls - pull, curves - curve, shape.l2) - whole
+                if gain > most {
+                    most = gain
+                    let bin = if rising { b } else { b - 1 }
+                    let split = BinSplit {
+                        column: drawn[k].to_u32()
+                        missing_left: !rising
+                        bin: bin.to_u8()
+                        edge: x.edges[drawn[k] * CODES + bin]
+                    }
+                    best = .Some(Cut { leaf: at, split, gain, left: if rising { side } else { leaf.sums.minus(side) } })
+                }
+            }
+        }
+    }
+    best
+}
+
+priv fn borrow_cells(parts: std.sync.Mutex<Vec<Vec<Sums>>>) -> Option<Vec<Sums>> { parts.with { mut all => all.try_pop() } }
+
+priv fn return_cells(parts: std.sync.Mutex<Vec<Vec<Sums>>>, move cells: Vec<Sums>) { parts.with { mut all => all.push(move cells) } }
+
+/// Divide the leaf of `cut`, then return the histograms of the leaf `tallied`.
+priv fn pass(mut blocks: Vec<Block>, x: Binned, drawn: [u64], units: Units, rows: u64, cut: Option<Cut>, tallied: Option<u64>) -> Vec<Sums> needs { std.tasks.Tasks } {
+    let parts = std.sync.Mutex.new<Vec<Vec<Sums>>>([])
+    // Blocks that hold together enough rows for a task.
+    let together = std.num.clamp(blocks.len() * SHARE / std.num.max(rows, 1), 1, blocks.len())
+    std.tasks.par_for_chunks_mut(mut blocks, together) { _, mut group =>
+        if cut is .Some(c) { for b in mut group { b.divide(x, c) } }
+        if tallied is .Some(leaf) {
+            let cells = borrow_cells(parts) ?? Vec.filled<Sums>(drawn.len() * CODES, NOTHING)
+            for b in group { b.tally(x, drawn, units, leaf, mut cells.view_of_mut()) }
+            return_cells(parts, move cells)
+        }
+    }
+    let total: Vec<Sums> = []
+    for part in move std.sync.Mutex.into_inner(move parts) {
+        if total.is_empty() { total = move part } else { for i in 0..total.len() { total[i] = total[i].plus(part[i]) } }
+    }
+    total
+}
+
+/// Take the next cut to make.
+priv fn next_cut(mut open: Vec<Cut>, shape: Shape) -> Option<Cut> {
+    // Without a limit every cut is made, and the last one first keeps the fewest histograms.
+    if shape.leaves == 0 { return open.try_pop() }
+    let best: u64 = 0
+    for i in 0..open.len() { if open[i].gain > open[best].gain { best = i } }
+    (try open.swap_remove(best)).ok()
+}
+
+/// Grow a tree on the drawn rows of `blocks`, the best cut first. The leaves have no value yet.
+priv fn grow(mut blocks: Vec<Block>, x: Binned, drawn: [u64], units: Units, shape: Shape) -> (Vec<Node>, Vec<Leaf>) needs { std.tasks.Tasks } {
+    let nodes: Vec<Node> = [.Leaf(0.0)]
+    let rows: u64 = 0
+    for b in blocks { rows += b.drawn }
+    let root = pass(mut blocks, x, drawn, units, rows, .None, .Some(0))
+    let sums = NOTHING
+    for cell in root.view_of()[0..CODES] { sums = sums.plus(cell) }
+    let leaves: Vec<Leaf> = [Leaf { node: 0, depth: 0, rows, sums, cells: move root }]
+    let open: Vec<Cut> = []
+    if best_cut(x, drawn, units, shape, 0, leaves[0]) is .Some(cut) { open.push(cut) }
+    while next_cut(mut open, shape) is .Some(cut) {
+        let new = leaves.len()
+        let (node, depth, whole) = (leaves[cut.leaf].node, leaves[cut.leaf].depth + 1, leaves[cut.leaf].rows)
+        let right = leaves[cut.leaf].sums.minus(cut.left)
+        let full = new + 1 == shape.leaves
+        let splits = !full && depth != shape.depth && whole >= 2 * shape.min_leaf
+        // The histograms of the larger side are those of the parent without the smaller side.
+        let small = if cut.left.curve <= right.curve { cut.leaf } else { new }
+        let less = pass(mut blocks, x, drawn, units, whole, .Some(cut), if splits { .Some(small) } else { .None })
+        let more = std.mem.take(mut leaves[cut.leaf].cells)
+        for i in 0..less.len() { more[i] = more[i].minus(less[i]) }
+        let moved: u64 = 0
+        for b in blocks { moved += rows_of(b, new).len() }
+        if small == new { std.mem.swap(mut less, mut more) }
+        leaves[cut.leaf] = Leaf { node: nodes.len(), depth, rows: whole - moved, sums: cut.left, cells: move less }
+        leaves.push(Leaf { node: nodes.len() + 1, depth, rows: moved, sums: right, cells: move more })
+        nodes[node] = .Fork { split: cut.split, left: nodes.len().to_u32() }
+        nodes.push(.Leaf(0.0))
+        nodes.push(.Leaf(0.0))
+        if full { break }
+        for i in [cut.leaf, new] {
+            let found: Option<Cut> = if splits { best_cut(x, drawn, units, shape, i, leaves[i]) } else { .None }
+            if found is .Some(next) { open.push(next) } else { leaves[i].cells = [] }
+        }
+    }
+    (move nodes, move leaves)
+}
+
+/// Add to the scores the value of the leaf of each row. The rows that the tree did not draw walk down to theirs.
+priv fn Block.settle(mut b: Block, x: Binned, nodes: [Node], values: [f64]) {
+    for leaf in 0..values.len() {
+        for i in b.marks[leaf].0..b.marks[leaf].1 { b.scores[b.rows[i].to_u64()] += values[leaf] }
+    }
+    let from = b.first * x.columns
+    for i in b.drawn..b.rows.len() {
+        let r = b.rows[i].to_u64()
+        let codes = x.codes.view_of()[from + r * x.columns..from + (r + 1) * x.columns]
+        b.scores[r] += descend(nodes, { s => s.takes_code(codes[s.column.to_u64()]) })
+    }
+}
+
+/// End a tree: add its leaf values to the scores.
+priv fn settle_blocks(mut blocks: Vec<Block>, x: Binned, nodes: [Node], values: [f64]) needs { std.tasks.Tasks } {
+    std.tasks.par_for_chunks_mut(mut blocks, 1) { _, mut one => one[0].settle(x, nodes, values) }
+}
+
+/// The value that lowers the loss of a leaf most, by its slopes.
+priv fn step_of(leaf: Leaf, units: Units, l2: f64) -> f64 { -(leaf.sums.pull.to_f64() / units.pull) / (leaf.sums.curve.to_f64() / units.curve + l2) }

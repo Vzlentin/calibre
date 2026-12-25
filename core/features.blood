@@ -1,0 +1,264 @@
+namespace calibre
+
+/// A mean of past targets.
+@derive(Copy, Eq)
+pub enum LagMean {
+    /// The mean of `window` targets, the last one `lag` periods before the row.
+    Rolling { lag: u64, window: u64 },
+    /// The mean of every target up to `lag` periods before the row.
+    Expanding { lag: u64 },
+}
+
+/// Columns of a feature table, in this order: the covariates, `lags`, `means`, `dates`.
+pub struct Features {
+    pub lags: Vec<u64>
+    pub means: Vec<LagMean>
+    pub dates: Vec<DateFeature>
+    /// Standardize the targets of each series, before every other step.
+    pub scaled: bool = false
+}
+
+priv fn distinct<T: std.Eq>(xs: [T]) -> bool {
+    for i in 0..xs.len() {
+        for j in 0..i { if xs[i] == xs[j] { return false } }
+    }
+    true
+}
+
+priv fn check_features(f: Features) fails { Invalid } {
+    for lag in f.lags { if lag == 0 { fail Invalid { reason: "a lag must be at least 1" } } }
+    for mean in f.means {
+        let short = match mean {
+            .Rolling { lag, window } => lag == 0 || window == 0
+            .Expanding { lag } => lag == 0
+        }
+        if short { fail Invalid { reason: "a lag and a window must be at least 1" } }
+    }
+    if !distinct(f.lags) || !distinct(f.means) || !distinct(f.dates) { fail Invalid { reason: "features must be distinct" } }
+}
+
+@derive(Copy)
+priv enum Column {
+    /// Covariate `at` of `Known`.
+    Covariate { at: u64 },
+    Lag { lag: u64 },
+    Rolling { lag: u64, window: u64 },
+    /// `at` counts the expanding means.
+    Expanding { lag: u64, at: u64 },
+    /// `at` counts the date features.
+    Date { at: u64 },
+}
+
+/// Most past targets that a value of the column reads. The earlier rows of a series have no value.
+priv fn Column.reach(c: Column) -> u64 {
+    match c {
+        .Lag { lag } => lag
+        .Rolling { lag, window } => lag + window - 1
+        .Expanding { lag, .. } => lag
+        .Covariate { .. } | .Date { .. } => 0
+    }
+}
+
+/// The columns of a table, with the values of the date features `[D, T]`.
+priv struct Layout {
+    columns: Vec<Column>
+    dates: Vec<f32>
+    /// The largest `Column.reach`.
+    reach: u64
+}
+
+priv fn layout_of(f: Features, known: Known) -> Layout {
+    let columns: Vec<Column> = [Column.Covariate { at } for at in 0..known.covariates()]
+    for lag in f.lags { columns.push(.Lag { lag }) }
+    let expanding: u64 = 0
+    for mean in f.means {
+        match mean {
+            .Rolling { lag, window } => columns.push(.Rolling { lag, window })
+            .Expanding { lag } => {
+                columns.push(.Expanding { lag, at: expanding })
+                expanding += 1
+            }
+        }
+    }
+    let dates: Vec<f32> = []
+    for i in 0..f.dates.len() {
+        columns.push(.Date { at: i })
+        for day in known.days { dates.push(f.dates[i].of(day)) }
+    }
+    let reach: u64 = 0
+    for c in columns { reach = std.num.max(reach, c.reach()) }
+    Layout { columns: move columns, dates: move dates, reach }
+}
+
+/// Mean and standard deviation of a window.
+@derive(Copy)
+priv struct Standard { mean: f32, deviation: f32 }
+
+priv fn Standard.of(x: [f32]) -> Standard {
+    let n = x.len().to_f64()
+    let sum: f64 = 0.0
+    for v in x { sum += v.to_f64() }
+    let mean = sum / n
+    let squares: f64 = 0.0
+    for v in x { squares += (v.to_f64() - mean) * (v.to_f64() - mean) }
+    let deviation = (squares / n).sqrt().to_f32()
+    // A constant series only loses its mean.
+    Standard { mean: mean.to_f32(), deviation: if deviation < std.f32.EPSILON { 1.0 } else { deviation } }
+}
+
+@inline
+priv fn Standard.apply(s: Standard, x: f32) -> f32 { (x - s.mean) / s.deviation }
+
+@inline
+priv fn unscale(s: Standard, x: f32) -> f32 { x * s.deviation + s.mean }
+
+/// The scale of a window, or the one that changes nothing.
+priv fn scale_of(f: Features, x: [f32]) -> Standard { if f.scaled { Standard.of(x) } else { Standard { mean: 0.0, deviation: 1.0 } } }
+
+/// Observations `from..to` of the row of series `s`.
+@derive(Copy)
+priv struct Span { s: u64, from: u64, to: u64 }
+
+priv fn length(w: Span) -> u64 { w.to - w.from }
+
+/// The last `size` observations of the span, all without a size.
+priv fn last_of(w: Span, size: Option<u64>) -> Span {
+    if size is .Some(n) && length(w) > n { Span { from: w.to - n, ..w } } else { w }
+}
+
+priv fn observed(w: Span, p: Panel) -> [f32] { p.row(w.s)[w.from..w.to] }
+
+/// Values of a lag column on the rows of one window, without its first `skip` rows.
+priv fn Column.fill(c: Column, x: [f32], skip: u64, mut out: [f32]) {
+    let n = out.len()
+    // Rows without enough past targets.
+    let empty = std.num.min(n, c.reach() - std.num.min(c.reach(), skip))
+    for i in 0..empty { out[i] = std.f32.NAN }
+    let sum: f64 = 0.0
+    match c {
+        .Lag { lag } => {
+            if empty < n {
+                let from = skip + empty - lag
+                let _ = std.slice.copy_from(mut out[empty..n], x[from..from + n - empty])
+            }
+        }
+        .Rolling { lag, window } => {
+            for r in lag..skip + n {
+                sum += x[r - lag].to_f64()
+                if r - lag >= window { sum -= x[r - lag - window].to_f64() }
+                if r >= skip + empty { out[r - skip] = (sum / window.to_f64()).to_f32() }
+            }
+        }
+        .Expanding { lag, .. } => {
+            for r in lag..skip + n {
+                sum += x[r - lag].to_f64()
+                if r >= skip + empty { out[r - skip] = (sum / (r - lag + 1).to_f64()).to_f32() }
+            }
+        }
+        .Covariate { .. } | .Date { .. } => {}
+    }
+}
+
+/// Feature table and targets of the rows of `spans`, without the first `skip` rows of each.
+priv fn training(f: Features, l: Layout, p: Panel, known: Known, spans: [Span], skip: u64) -> (Table, Vec<f32>) needs { std.tasks.Tasks } {
+    let data: Vec<f32> = []
+    let y: Vec<f32> = []
+    let indptr: Vec<u64> = [0]
+    for w in spans {
+        let x = observed(w, p)
+        let scale = scale_of(f, x)
+        for i in 0..x.len() {
+            let v = scale.apply(x[i])
+            data.push(v)
+            if i >= skip { y.push(v) }
+        }
+        indptr.push(data.len())
+    }
+    let rows = y.len()
+    let periods = known.days.len()
+    let columns = l.columns.len()
+    let values: Vec<f32> = Vec.filled<f32>(rows * columns, 0.0)
+    if rows > 0 {
+        std.tasks.par_for_chunks_mut(mut values, rows) { c, mut out =>
+            let column = l.columns[c]
+            let at: u64 = 0
+            for i in 0..spans.len() {
+                let w = spans[i]
+                if length(w) <= skip { continue }
+                let n = length(w) - skip
+                let first = p.starts[w.s] + w.from + skip
+                match column {
+                    .Covariate { at: k } => { let _ = std.slice.copy_from(mut out[at..at + n], known.covariate(k, w.s)[first..first + n]) }
+                    .Date { at: d } => { let _ = std.slice.copy_from(mut out[at..at + n], l.dates.view_of()[d * periods + first..d * periods + first + n]) }
+                    .Lag { .. } | .Rolling { .. } | .Expanding { .. } => column.fill(data.view_of()[indptr[i]..indptr[i + 1]], skip, mut out[at..at + n])
+                }
+                at += n
+            }
+        }
+    }
+    (Table { values: move values, rows, columns }, move y)
+}
+
+/// The last targets of several series, to forecast one step after another.
+priv struct Recent {
+    spans: Vec<Span>
+    scales: Vec<Standard>
+    /// `[A, reach + H]`: the last targets, then room for the forecasts. NaN is before the first target.
+    tail: Vec<f32>
+    width: u64
+    /// Sums `[E, A]` of the expanding means at the first step.
+    sums: Vec<f64>
+}
+
+priv fn recent_of(f: Features, l: Layout, p: Panel, move spans: Vec<Span>, horizon: u64) -> Recent {
+    let width = l.reach + horizon
+    let n = spans.len()
+    let tail: Vec<f32> = Vec.filled<f32>(n * width, std.f32.NAN)
+    let scales = [scale_of(f, observed(w, p)) for w in spans]
+    let sums: Vec<f64> = []
+    for i in 0..n {
+        let x = observed(last_of(spans[i], .Some(l.reach)), p)
+        for j in 0..x.len() { tail[i * width + l.reach - x.len() + j] = scales[i].apply(x[j]) }
+    }
+    for c in l.columns {
+        let .Expanding { lag, .. } = c else { continue }
+        for i in 0..n {
+            let x = observed(spans[i], p)
+            // As in coreforecast, a mean without a value on the history stays without one over the horizon.
+            let sum = if x.len() > lag { 0.0 } else { std.f64.NAN }
+            if x.len() > lag { for v in x[0..x.len() - lag + 1] { sum += scales[i].apply(v).to_f64() } }
+            sums.push(sum)
+        }
+    }
+    Recent { spans: move spans, scales: move scales, tail: move tail, width, sums: move sums }
+}
+
+/// Move the expanding sums to step `h`, which is not the first.
+priv fn advance_sums(r: Recent, l: Layout, h: u64, mut sums: [f64]) {
+    let n = r.spans.len()
+    for c in l.columns {
+        let .Expanding { lag, at } = c else { continue }
+        for i in 0..n { sums[at * n + i] += r.tail[i * r.width + l.reach + h - lag].to_f64() }
+    }
+}
+
+/// Write the features of step `h`, at `period`, into `x`.
+priv fn step_features(r: Recent, l: Layout, known: Known, h: u64, period: u64, sums: [f64], mut x: Table) needs { std.tasks.Tasks } {
+    let n = r.spans.len()
+    std.tasks.par_for_chunks_mut(mut x.values, n) { c, mut out =>
+        match l.columns[c] {
+            .Covariate { at } => for i in 0..n { out[i] = known.covariate(at, r.spans[i].s)[period] }
+            .Date { at } => std.slice.fill(mut out, l.dates[at * known.days.len() + period])
+            .Lag { lag } => for i in 0..n { out[i] = r.tail[i * r.width + l.reach + h - lag] }
+            .Rolling { lag, window } => {
+                for i in 0..n {
+                    let end = i * r.width + l.reach + h - lag + 1
+                    let sum: f64 = 0.0
+                    for v in r.tail.view_of()[end - window..end] { sum += v.to_f64() }
+                    out[i] = (sum / window.to_f64()).to_f32()
+                }
+            }
+            .Expanding { lag, at } => for i in 0..n { out[i] = (sums[at * n + i] / ((length(r.spans[i]) + h + 1).to_f64() - lag.to_f64())).to_f32() }
+        }
+    }
+}

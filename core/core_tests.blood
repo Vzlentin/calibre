@@ -321,6 +321,38 @@ test "each method for censored sales refuses a law outside its range" {
     }
 }
 
+/// Predictions, on the rows of the fit, of trees that each draw a share of the rows and of the columns.
+priv fn boosted(x: Table, y: [f32], rows: f64, columns: f64, seed: u64) -> Vec<f32> needs { std.tasks.Tasks } fails { Invalid } {
+    let booster = Booster { loss: .Tweedie { power: 1.3 }, trees: 3, rate: 0.1, leaves: 15, depth: 6, min_leaf: 20, rows, columns, l2: 1.0, seed }
+    booster.fit(x, y)?.predict(x)
+}
+
+test "the seed alone decides the trees, not the number of threads" {
+    let random = std.tape.fresh(7)
+    let values: Vec<f32> = []
+    let y: Vec<f32> = []
+    // Two blocks, so two tasks add their histograms, and 1 value in 10 is missing.
+    for _ in 0..2 * BLOCK {
+        let sum: f32 = 0.0
+        for _ in 0..6u64 {
+            let v = random.pick(1000).to_f32() / 300.0
+            sum += v
+            values.push(if random.pick(10) == 0 { std.f32.NAN } else { v })
+        }
+        y.push(sum * random.pick(3).to_f32())
+    }
+    let x = Table.from_rows(values, 6)?
+    // Each share alone, then both: a share that is ignored cannot hide behind the other.
+    for (rows, columns) in [(0.5f64, 1.0f64), (1.0f64, 0.5f64), (0.5f64, 0.5f64)] {
+        let alone = provide { std.tasks.Tasks.Deterministic } { boosted(x, y, rows, columns, 1)? }
+        let pooled = provide { std.tasks.PoolTasks } { boosted(x, y, rows, columns, 1)? }
+        let other = provide { std.tasks.PoolTasks } { boosted(x, y, rows, columns, 2)? }
+        assert alone.len() == y.len()
+        assert alone == pooled
+        assert alone != other
+    }
+}
+
 test "bad input is refused at the door" {
     assert (try Panel.new(["a", "a"], 2, [1.0, 2.0], [0, 1, 2], [0, 0], .None)).is_err()
     assert (try Panel.new(["a"], 1, [std.f32.NAN], [0, 1], [0], .None)).is_err()

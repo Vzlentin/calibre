@@ -1,0 +1,74 @@
+namespace calibre
+
+/// One tree on squared loss, with every limit open.
+priv fn stump() -> Booster {
+    Booster { loss: .Squared, trees: 1, rate: 1.0, leaves: 0, depth: 0, min_leaf: 1, rows: 1.0, columns: 1.0, l2: 0.0, seed: 0 }
+}
+
+/// Predictions for `new` after a fit on one column.
+priv fn learned(b: Booster, x: [f32], y: [f32], new: [f32]) -> Vec<f32> needs { std.tasks.Tasks } fails { Invalid } {
+    b.fit(Table.from_rows(x, 1)?, y)?.predict(Table.from_rows(new, 1)?)
+}
+
+test "a missing value goes to the side that lowers the loss" {
+    provide { std.tasks.PoolTasks } {
+        let gap = std.f32.NAN
+        let one = Booster { leaves: 2, ..stump() }
+        assert learned(one, [1.0, 2.0, 3.0, 4.0, gap, gap], [0.0, 0.0, 6.0, 6.0, 6.0, 6.0], [1.0, 2.4, 2.6, gap])? == [0.0, 0.0, 6.0, 6.0]
+        assert learned(one, [1.0, 2.0, 3.0, 4.0, gap, gap], [0.0, 0.0, 6.0, 6.0, 0.0, 0.0], [1.0, 2.4, 2.6, gap])? == [0.0, 0.0, 6.0, 0.0]
+        // Only the missing rows differ, so they are a side of their own.
+        assert learned(one, [1.0, 2.0, 3.0, gap], [2.0, 2.0, 2.0, 8.0], [1.0, 9.0, gap])? == [2.0, 2.0, 8.0]
+    }
+}
+
+test "leaves, depth, min_leaf and l2 limit a tree" {
+    provide { std.tasks.PoolTasks } {
+        let x: [f32; 4] = [1.0, 2.0, 3.0, 4.0]
+        let y: [f32; 4] = [0.0, 4.0, 10.0, 26.0]
+        assert learned(stump(), x, y, x)? == [0.0, 4.0, 10.0, 26.0]
+        // The best cut sets 26 apart, the next one is between 4 and 10.
+        assert learned(Booster { leaves: 2, ..stump() }, x, y, x)? == [4.6666665, 4.6666665, 4.6666665, 26.0]
+        assert learned(Booster { leaves: 3, ..stump() }, x, y, x)? == [2.0, 2.0, 10.0, 26.0]
+        assert learned(Booster { depth: 1, ..stump() }, x, y, x)? == [4.6666665, 4.6666665, 4.6666665, 26.0]
+        assert learned(Booster { min_leaf: 2, ..stump() }, x, y, x)? == [2.0, 2.0, 18.0, 18.0]
+        // The mean is 10, and a penalty of 2 on 2 rows halves the step of 8.
+        assert learned(Booster { min_leaf: 2, l2: 2.0, ..stump() }, x, y, x)? == [6.0, 6.0, 14.0, 14.0]
+    }
+}
+
+test "a leaf of the quantile loss holds the quantile of its rows" {
+    provide { std.tasks.PoolTasks } {
+        let b = Booster { loss: .Quantile { level: 0.75 }, leaves: 2, min_leaf: 5, ..stump() }
+        let x: [f32; 10] = [0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0]
+        assert learned(b, x, [1.0, 2.0, 3.0, 4.0, 5.0, 50.0, 10.0, 40.0, 20.0, 30.0], [0.0, 1.0])? == [4.0, 40.0]
+    }
+}
+
+test "the Poisson and the Tweedie loss predict the mean of a constant target" {
+    provide { std.tasks.PoolTasks } {
+        for loss in [Objective.Poisson, Objective.Tweedie { power: 1.5 }] {
+            let got = learned(Booster { loss, trees: 5, ..stump() }, [1.0, 2.0, 3.0], [4.0, 4.0, 4.0], [1.0, 7.0])?
+            for v in got { assert std.f32.abs(v - 4.0) < 0.00001 }
+        }
+    }
+}
+
+test "bad settings and targets of a booster are refused" {
+    provide { std.tasks.PoolTasks } {
+        let x: [f32; 2] = [1.0, 2.0]
+        let refused: [Booster; 7] = [
+            Booster { trees: 0, ..stump() },
+            Booster { leaves: 1, ..stump() },
+            Booster { rows: 0.0, ..stump() },
+            Booster { columns: 1.5, ..stump() },
+            Booster { rate: std.f64.NAN, ..stump() },
+            Booster { loss: .Tweedie { power: 2.0 }, ..stump() },
+            Booster { loss: .Quantile { level: 0.0 }, ..stump() },
+        ]
+        for b in refused { assert (try learned(b, x, [1.0, 2.0], x)).is_err() }
+        assert (try learned(stump(), x, [1.0], x)).is_err()
+        assert (try learned(stump(), x, [1.0, std.f32.NAN], x)).is_err()
+        assert (try learned(Booster { loss: .Poisson, ..stump() }, x, [1.0, -1.0], x)).is_err()
+        assert (try learned(Booster { loss: .Poisson, ..stump() }, x, [0.0, 0.0], x)).is_err()
+    }
+}

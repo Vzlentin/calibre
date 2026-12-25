@@ -1,0 +1,122 @@
+namespace calibre
+
+/// Codes of a column: its bins, then the code of a missing value.
+priv const CODES: u64 = 256
+priv const MISSING: u8 = 255
+
+/// Fewest rows of a bin, or of a leaf when that is less. LightGBM has 3, and XGBoost has no such limit.
+priv const BIN_ROWS: u64 = 3
+
+/// Most rows that place the edges of the bins.
+priv const SAMPLE: u64 = 200000
+
+/// A table with each value replaced by its bin.
+priv struct Binned {
+    rows: u64
+    columns: u64
+    /// `[C, CODES]`: the largest value of each bin. The last bin of a column, and all after it, end at infinity.
+    edges: Vec<f32>
+    /// Bins of each column.
+    bins: Vec<u64>
+    /// `[R, C]`, row by row.
+    codes: Vec<u8>
+    /// Columns that can split rows.
+    useful: Vec<u64>
+}
+
+/// A number `e` with `low <= e < high`, in the middle when it can be.
+priv fn between(low: f32, high: f32) -> f32 {
+    let middle = low / 2.0 + high / 2.0
+    if middle >= low && middle < high { middle } else { low }
+}
+
+/// Edges of the bins of sorted values. A bin takes values until it has `least` rows. With too many distinct
+/// values for that, the bins hold about as many rows each, and a value with more rows than that has its own.
+priv fn edges_of(sorted: [f32], least: u64) -> Vec<f32> {
+    let values: Vec<f32> = []
+    let counts: Vec<u64> = []
+    for x in sorted {
+        let n = values.len()
+        if n > 0 && values[n - 1] == x { counts[n - 1] += 1 } else {
+            values.push(x)
+            counts.push(1)
+        }
+    }
+    let few = values.len() < CODES
+    let most = if few { CODES - 1 } else { std.num.min(CODES - 1, sorted.len() / least) }
+    let even = if few { std.f64.INFINITY } else { sorted.len().to_f64() / most.to_f64() }
+    // Rows and bins left for the values that do not fill a bin.
+    let rows: f64 = 0.0
+    let free = most.to_f64()
+    for n in counts { if n.to_f64() >= even { free -= 1.0 } else { rows += n.to_f64() } }
+    let share = if few { least.to_f64() } else { rows / free }
+    let filled: f64 = 0.0
+    let edges: Vec<f32> = []
+    for i in 1..values.len() {
+        let n = counts[i - 1].to_f64()
+        let alone = n >= even
+        filled += n
+        if !alone { rows -= n }
+        if alone || filled >= share || (counts[i].to_f64() >= even && filled >= share / 2.0) {
+            edges.push(between(values[i - 1], values[i]))
+            if edges.len() == most - 1 { break }
+            if !alone { free = std.f64.max(free - 1.0, 1.0) }
+            if !few { share = rows / free }
+            filled = 0.0
+        }
+    }
+    edges.push(std.f32.INFINITY)
+    edges
+}
+
+/// The bin of `x` among the `CODES` edges of its column.
+@inline
+priv fn code_of(edges: [f32], x: f32) -> u8 {
+    if x.is_nan() { return MISSING }
+    let at: u64 = 0
+    let step = CODES / 2
+    while step > 0 {
+        at += if edges[at + step - 1] < x { step } else { 0 }
+        step /= 2
+    }
+    at.to_u8()
+}
+
+priv fn binned_of(x: Table, min_leaf: u64, seed: u64) -> Binned needs { std.tasks.Tasks } {
+    let random = std.rand.seeded(seed)
+    let size = std.num.min(x.rows, SAMPLE)
+    let picked: Vec<u64> = []
+    for i in 0..size {
+        // One row of each of `size` equal parts of the table.
+        let from = i * x.rows / size
+        picked.push(from + random.below((i + 1) * x.rows / size - from))
+    }
+    let least = std.num.min(BIN_ROWS, min_leaf)
+    let numbers: Vec<u64> = [c for c in 0..x.columns]
+    let found = std.tasks.par_map(numbers, { c =>
+        let column = x.column(c)
+        let values: Vec<f32> = []
+        for r in picked { if !column[r].is_nan() { values.push(column[r]) } }
+        let missing = values.len() < size
+        std.slice.sort_f32(mut values.view_of_mut())
+        (edges_of(values, least), missing)
+    })
+    let edges: Vec<f32> = Vec.filled<f32>(x.columns * CODES, std.f32.INFINITY)
+    let bins: Vec<u64> = []
+    let useful: Vec<u64> = []
+    for c in 0..x.columns {
+        let own = found[c].0.view_of()
+        let _ = std.slice.copy_from(mut edges.slice_mut(c * CODES, c * CODES + own.len()), own)
+        bins.push(own.len())
+        if own.len() > 1 || found[c].1 { useful.push(c) }
+    }
+    let codes: Vec<u8> = Vec.filled<u8>(x.rows * x.columns, 0)
+    std.tasks.par_for_chunks_mut(mut codes, BLOCK * x.columns) { b, mut part =>
+        for c in 0..x.columns {
+            let own = edges.view_of()[c * CODES..(c + 1) * CODES]
+            let column = x.column(c)[b * BLOCK..b * BLOCK + part.len() / x.columns]
+            for r in 0..column.len() { part[r * x.columns + c] = code_of(own, column[r]) }
+        }
+    }
+    Binned { rows: x.rows, columns: x.columns, edges: move edges, bins: move bins, codes: move codes, useful: move useful }
+}

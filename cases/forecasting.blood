@@ -1,0 +1,159 @@
+namespace cases
+
+/// Index of `probe` in `LOSSES` of `python/model_cases.py`.
+const PROBE: u64 = 4
+
+/// A limit of the file, where 0 is none.
+priv fn limit(n: u64) -> Option<u64> { if n == 0 { .None } else { .Some(n) } }
+
+priv fn date_feature(index: u64) -> calibre.DateFeature fails { calibre.Invalid } {
+    match index {
+        0 => .Week
+        1 => .Month
+        2 => .DayOfWeek
+        3 => .DayOfYear
+        4 => .Quarter
+        5 => .Year
+        6 => .Day
+        _ => fail calibre.Invalid { reason: "unknown date feature $index" }
+    }
+}
+
+/// A model of a case.
+priv enum Regressor { Probe, Trees { booster: calibre.Booster } }
+
+priv enum Trained { Probe { probe: Probe }, Trees { trees: calibre.Boosted } }
+
+/// A loss from its index in `LOSSES` of `python/model_cases.py`. `power` is the variance power or the quantile level.
+priv fn loss_of(index: u64, power: f64) -> calibre.Objective fails { calibre.Invalid } {
+    match index {
+        0 => .Squared
+        1 => .Poisson
+        2 => .Tweedie { power }
+        3 => .Quantile { level: power }
+        _ => fail calibre.Invalid { reason: "unknown loss $index" }
+    }
+}
+
+priv fn read_models(mut w: Words) -> Vec<Regressor> fails { calibre.Invalid } {
+    let losses = w.counts()
+    let power = w.reals()
+    let trees = w.counts()
+    let rate = w.reals()
+    let leaves = w.counts()
+    let depth = w.counts()
+    let min_leaf = w.counts()
+    let rows = w.reals()
+    let columns = w.reals()
+    let l2 = w.reals()
+    let seed = w.count()
+    let models: Vec<Regressor> = []
+    for m in 0..losses.len() {
+        if losses[m] == PROBE {
+            models.push(.Probe)
+            continue
+        }
+        models.push(.Trees(calibre.Booster {
+            loss: loss_of(losses[m], power[m].to_f64())?
+            trees: trees[m], rate: rate[m].to_f64(), leaves: leaves[m], depth: depth[m], min_leaf: min_leaf[m]
+            rows: rows[m].to_f64(), columns: columns[m].to_f64(), l2: l2[m].to_f64(), seed
+        }))
+    }
+    models
+}
+
+priv fn train(models: [Regressor], x: calibre.Table, y: [f32]) -> Vec<Trained> needs { std.tasks.Tasks } fails { calibre.Invalid } {
+    let trained: Vec<Trained> = []
+    for m in models { trained.push(if m is .Trees(booster) { .Trees(booster.fit(x, y)?) } else { .Probe(fit_probe(x, y)) }) }
+    trained
+}
+
+priv fn predict(m: Trained, x: calibre.Table) -> Vec<f32> needs { std.tasks.Tasks } {
+    match m {
+        .Probe { probe } => probed(probe, x)
+        .Trees { trees } => trees.predict(x)
+    }
+}
+
+priv fn panel_case(mut w: Words, mut out: std.bytes.Bytes) needs { std.tasks.Tasks } fails { calibre.Invalid } {
+    // The dates already follow the frequency.
+    let _ = w.count()
+    let days: Vec<i64> = [d.to_i64() for d in w.counts()]
+    let horizon = w.count()
+    let starts = w.counts()
+    let lengths = w.counts()
+    let n = starts.len()
+    let indptr: Vec<u64> = [0]
+    for i in 0..n { indptr.push(indptr[i] + lengths[i]) }
+    let data = w.reals()
+    let history = w.reals()
+    let origins = w.counts()
+    let frozen = w.count() == 1
+    let refit_every = std.num.max(w.count(), 1)
+    let fit_periods = limit(w.count())
+    let lookback = limit(w.count())
+    let max_history = limit(w.count())
+    let lags = w.counts()
+    let mean_lags = w.counts()
+    let windows = w.counts()
+    let means: Vec<calibre.LagMean> = []
+    for i in 0..mean_lags.len() {
+        let lag = mean_lags[i]
+        means.push(if windows[i] == 0 { .Expanding(lag) } else { .Rolling { lag, window: windows[i] } })
+    }
+    let dates: Vec<calibre.DateFeature> = []
+    for index in w.counts() { dates.push(date_feature(index)?) }
+    let covariates = w.reals()
+    let scaled = w.count() == 1
+    let dropna = w.count() == 1
+    let count_targets = w.count() == 1
+    let labels = w.counts()
+    let pools: Option<Vec<Option<u32>>> = if labels.is_empty() { .None } else { .Some([if k == 0 { .None } else { .Some(k.to_u32()) } for k in labels]) }
+    let models = read_models(mut w)?
+    let periods = days.len() - horizon
+    let names: Vec<str> = ["s${100000 + i}" for i in 0..n]
+    let now: Option<calibre.Panel> = if history.is_empty() { .None } else { .Some(calibre.Panel.new(names.clone(), periods, move history, indptr.clone(), starts.clone(), .None)?) }
+    let past = calibre.Panel.new(move names, periods, move data, move indptr, move starts, .None)?
+    let known = calibre.Known.new(move days, n, move covariates)?
+    let forecaster = calibre.GlobalForecaster.new(calibre.GlobalSettings {
+        features: calibre.Features { lags: move lags, means: move means, dates: move dates, scaled }
+        refit_every, fit_periods, lookback, max_history, dropna, count_targets, pools: move pools
+    })?
+    let forecasts = if frozen {
+        let fit = forecaster.fit(past, known, origins[0], models.len(), { x, y => try train(models, x, y) })?
+        let seen = if now is .Some(p) { p } else { past }
+        forecaster.predict(fit, seen, known, origins, horizon, { m, x => predict(m, x) })?
+    } else {
+        forecaster.forecast(past, known, origins, horizon, models.len(), { x, y => try train(models, x, y) }, { m, x => predict(m, x) })?
+    }
+    out.push_u32_le((models.len() * n * horizon * origins.len()).to_u32())
+    for f in forecasts { for x in f.points { out.push_u32_le(x.to_bits()) } }
+}
+
+priv fn matrix_case(mut w: Words, mut out: std.bytes.Bytes) needs { std.tasks.Tasks } fails { calibre.Invalid } {
+    let columns = w.counts()[1]
+    let x = calibre.Table.from_rows(w.reals(), columns)?
+    let y = w.reals()
+    let new = calibre.Table.from_rows(w.reals(), columns)?
+    let models = read_models(mut w)?
+    put(mut out, predict(train(models, x, y)?[0], new))
+}
+
+priv fn sarima_case(mut w: Words, mut out: std.bytes.Bytes) needs { std.tasks.Tasks } fails { calibre.Invalid } {
+    let season = w.count()
+    let horizon = w.count()
+    let y = w.reals()
+    let n = y.len()
+    let panel = calibre.Panel.new(["y"], n, move y, [0, n], [0], .None)?
+    put(mut out, calibre.Model.SeasonalArima { season }.forecast(panel, [n - 1], horizon)?.points)
+}
+
+/// Run one case of `python/model_cases.py`.
+pub fn run_model(mut w: Words, mut out: std.bytes.Bytes) needs { std.tasks.Tasks } fails { calibre.Invalid } {
+    match w.count() {
+        0 => panel_case(mut w, mut out)?
+        1 => matrix_case(mut w, mut out)?
+        2 => sarima_case(mut w, mut out)?
+        _ => fail calibre.Invalid { reason: "unknown kind of case" }
+    }
+}

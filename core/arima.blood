@@ -1,0 +1,141 @@
+namespace calibre
+
+/// ARIMA(1,0,1)(0,1,0) with a constant.
+///
+/// The seasonal difference `w[t] = y[t + season] - y[t]` is an ARMA(1,1) around a mean:
+/// `w[t] - mean = ar * (w[t - 1] - mean) + e[t] + ma * e[t - 1]`.
+@derive(Copy)
+priv struct Arma { ar: f64, ma: f64, mean: f64 }
+
+/// Half the log of the mean squared error, when the first error counts as 0. Infinite when `ar` is not stationary.
+priv fn Arma.loss(m: Arma, w: [f64]) -> f64 {
+    if !(std.f64.abs(m.ar) < 1.0) { return std.f64.INFINITY }
+    let error: f64 = 0.0
+    let squares: f64 = 0.0
+    for t in 1..w.len() {
+        error = w[t] - m.mean - m.ar * (w[t - 1] - m.mean) - m.ma * error
+        squares += error * error
+    }
+    0.5 * (squares / (w.len() - 1).to_f64()).ln()
+}
+
+/// Distance from the mean of the best prediction of the value after `w`, by the innovations algorithm (Brockwell and Davis).
+priv fn Arma.ahead(m: Arma, w: [f64]) -> f64 {
+    let next: f64 = 0.0
+    let scale = 1.0 + m.ma * m.ma
+    // Variance of the next error, in units of the noise.
+    let variance = (scale + 2.0 * m.ar * m.ma) / (1.0 - m.ar * m.ar)
+    for x in w {
+        next = m.ar * (x - m.mean) + m.ma * (x - m.mean - next) / variance
+        variance = scale - m.ma * m.ma / variance
+    }
+    next
+}
+
+/// Gradient by central differences.
+priv fn slope(at: [f64; 3], loss: [f64; 3] -> f64) -> [f64; 3] {
+    let g: [f64; 3] = [0.0, 0.0, 0.0]
+    for i in 0..3u64 {
+        let up = at
+        let down = at
+        up[i] += 1e-5
+        down[i] -= 1e-5
+        g[i] = (loss(up) - loss(down)) / 2e-5
+    }
+    g
+}
+
+priv fn dot(a: [f64; 3], b: [f64; 3]) -> f64 { a[0] * b[0] + a[1] * b[1] + a[2] * b[2] }
+
+/// A local minimum near `start`, by BFGS with a bisection for the weak Wolfe conditions (Lewis and Overton).
+/// No value when 100 steps do not reach it.
+priv fn minimize(start: [f64; 3], loss: [f64; 3] -> f64) -> Option<[f64; 3]> {
+    let x = start
+    let fx = loss(x)
+    let g = slope(x, loss)
+    // Inverse of the curvature.
+    let inverse: [[f64; 3]; 3] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+    // Loss of the point before `x`: a guess at first, for a first step of about 1 in length.
+    let before = fx + dot(g, g).sqrt() / 2.0
+    for _ in 0..100u64 {
+        let size = dot(g, g).sqrt()
+        // The negation also stops at NaN.
+        if !(size > 1e-7) || !size.is_finite() { return .Some(x) }
+        let step: [f64; 3] = [-dot(inverse[0], g), -dot(inverse[1], g), -dot(inverse[2], g)]
+        let descent = dot(step, g)
+        let low: f64 = 0.0
+        let high = std.f64.INFINITY
+        // Expect the gain of the last step (Nocedal and Wright, 3.60).
+        let t = std.num.min(1.0, 2.02 * (fx - before) / descent)
+        let found = false
+        let next = x
+        let fnext = fx
+        let gnext = g
+        for _ in 0..40u64 {
+            next = [x[0] + t * step[0], x[1] + t * step[1], x[2] + t * step[2]]
+            fnext = loss(next)
+            if !(fnext <= fx + 1e-4 * t * descent) {
+                high = t
+            } else {
+                gnext = slope(next, loss)
+                if !(dot(gnext, step) < 0.9 * descent) {
+                    found = true
+                    break
+                }
+                low = t
+            }
+            t = if high.is_finite() { (low + high) / 2.0 } else { 2.0 * t }
+        }
+        if !found { return .Some(x) }
+        let s: [f64; 3] = [next[0] - x[0], next[1] - x[1], next[2] - x[2]]
+        let y: [f64; 3] = [gnext[0] - g[0], gnext[1] - g[1], gnext[2] - g[2]]
+        let sy = dot(s, y)
+        if !(sy > 0.0) { return .Some(x) }
+        let hy: [f64; 3] = [dot(inverse[0], y), dot(inverse[1], y), dot(inverse[2], y)]
+        let grown = (1.0 + dot(y, hy) / sy) / sy
+        for i in 0..3u64 {
+            for j in 0..3u64 { inverse[i][j] += grown * s[i] * s[j] - (hy[i] * s[j] + s[i] * hy[j]) / sy }
+        }
+        x = next
+        before = fx
+        fx = fnext
+        g = gnext
+    }
+    .None
+}
+
+/// Coefficients with the least squares, near no `ar` and no `ma`.
+///
+/// `statsforecast` 2 goes on from here with a maximum likelihood fit that never leaves its start: the covariance
+/// that it keeps between two evaluations makes every step look worse. So these coefficients are its answer too.
+/// Its fit can leave the stationary region, where it then fails. This one stays inside.
+priv fn fit_arma(w: [f64], season: u64) -> Arma {
+    let n = w.len().to_f64()
+    let sum: f64 = 0.0
+    for x in w { sum += x }
+    let mean = sum / n
+    let squares: f64 = 0.0
+    for x in w { squares += (x - mean) * (x - mean) }
+    // The search moves the drift per period, as `statsforecast` does, so that both tend to the same local minimum.
+    let unit = season.to_f64()
+    let flat = Arma { ar: 0.0, ma: 0.0, mean }
+    if (squares / n).sqrt() <= 1e-9 * std.f64.abs(mean) { return flat }
+    let .Some(c) = minimize([0.0, 0.0, 0.0], { c => Arma { ar: c[0], ma: c[1], mean: mean + unit * c[2] }.loss(w) }) else { return flat }
+    Arma { ar: c[0], ma: c[1], mean: mean + unit * c[2] }
+}
+
+/// Forecasts `[H]` after the history `y`, which has a value past the first season.
+priv fn arima_after(y: [f32], season: u64, horizon: u64) -> Vec<f64> {
+    let n = y.len()
+    let w: Vec<f64> = [y[t].to_f64() - y[t - season].to_f64() for t in season..n]
+    let model = fit_arma(w, season)
+    // Distance of the next difference from the mean.
+    let away = model.ahead(w)
+    let out: Vec<f64> = []
+    for h in 0..horizon {
+        let before = if h < season { y[n - season + h].to_f64() } else { out[h - season] }
+        out.push(before + model.mean + away)
+        away *= model.ar
+    }
+    out
+}
