@@ -9,6 +9,9 @@
     ./repro.py censored         the calibrators for censored sales: random cases, then M5
     ./repro.py models           the forecasting models: random cases, against calibre with LightGBM
     ./repro.py accuracy         the boosted trees: accuracy on all of M5, then inventory cost on VN2
+    ./repro.py conformal        the other calibrators and scores, seeds and steppers: random cases
+    ./repro.py reconcile        the reconcilers, the combiners, AR1 and the bootstrap ensemble: random cases
+    ./repro.py inventory        the policies, the settlement and the intervals: random cases, then VN2 from sales to cost
 
 `build` needs `blood` 0.0.22. The other steps also need `uv` and a checkout of the Python calibre
 that has `ExpWeights` and `RollingSplit` (`--calibre`), which is not public yet. It downloads the M5 files once.
@@ -43,6 +46,7 @@ M5_SCORE_SHA256 = {
     "sell_prices.csv": "5c7cf045b1abbdc8d5007809c40b3682c5216075937f93e2cef01caddc4a30d9",
 }
 MODEL_EXTRAS = ("ml", "stats")
+CASE_EXTRAS = ("bootstrap",)
 PEAK_GB = {"python": 13.0, "blood": 3.2}
 """Peak memory of each program on all of M5. It scales with the number of series."""
 WORKLOADS = {"gate": "Seasonal naive, bottom-up, 2 split calibrations", "ensemble": "2 models, ExpWeights, bottom-up, ACI"}
@@ -121,6 +125,20 @@ class Repro:
         self.fetch(M5_SHA256 | M5_SCORE_SHA256)
         self.run(*self.python("m5_accuracy.py", HERE / "modelsbin", self.data, extras=MODEL_EXTRAS))
         self.run(*self.python("vn2_cost.py", HERE / "modelsbin", self.vn2, self.calibre, extras=MODEL_EXTRAS))
+
+    def random_cases(self, name: str, *data: Path) -> None:
+        """Build `cases.NAME`, and compare it with calibre on the cases of `python/fuzz_NAME.py`."""
+        self.run("blood", "build", f"cases.{name}", "-o", f"./{name}bin")
+        self.run(*self.python(f"fuzz_{name}.py", HERE / f"{name}bin", *data, self.cases, time.time_ns() % 2**32, extras=CASE_EXTRAS))
+
+    def conformal(self) -> None:
+        self.random_cases("conformal")
+
+    def reconcile(self) -> None:
+        self.random_cases("reconcile")
+
+    def inventory(self) -> None:
+        self.random_cases("inventory", self.vn2)
 
     def check_memory(self, *names: str) -> None:
         need = max(PEAK_GB[name] for name in names) / self.keep + 0.3
@@ -217,7 +235,7 @@ def slug(name: str) -> str:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("step", choices=("all", "build", "fuzz", "same", "time", "censored", "models", "accuracy"))
+    parser.add_argument("step", choices=("all", "build", "fuzz", "same", "time", "censored", "models", "accuracy", "conformal", "reconcile", "inventory"))
     parser.add_argument("--keep", type=int, default=8, help="take every KEEP-th series (default 8, 1 is all of M5)")
     parser.add_argument("--runs", type=int, default=5, help="timed runs of each program")
     parser.add_argument("--cases", type=int, default=1000, help="random cases of the fuzzer")

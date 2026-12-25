@@ -8,8 +8,9 @@ u32, then the fields of `KINDS[kind]` in order.
 - `count`: one u32
 - `counts`: the length, then u32 values
 - `real`, `reals`: float32 bits, `reals` after its length
+- `milli`, `millis`: one u32, a thousandth of the value, `millis` after its length
 
-OUTPUT is one array per case, its length then float32 bits.
+The other checks write their own `kinds` in this format. OUTPUT is one array per case, its length then float32 bits.
 
 - `panel`: forecasts `[M, S, H, O]` of a global model on lag features. It behaves as `MLForecastEngine` in calibre.
 - `matrix`: predictions `[rows of test]` of one boosted model fitted on a plain table.
@@ -68,32 +69,42 @@ KINDS = {
 }
 
 
-def pack(kind: str, case: dict) -> bytes:
-    parts = [np.array([list(KINDS).index(kind)], "<u4").tobytes()]
-    for name, form in KINDS[kind].items():
+def pack(kind: str, case: dict, kinds: dict = KINDS) -> bytes:
+    parts = [np.array([list(kinds).index(kind)], "<u4").tobytes()]
+    for name, form in kinds[kind].items():
         value = np.ravel(case[name])
+        if form.startswith("milli"):
+            value = np.rint(np.asarray(value, float) * 1000)
         if form.endswith("s"):
             parts.append(np.array([value.size], "<u4").tobytes())
         parts.append(value.astype("<f4" if form.startswith("real") else "<u4").tobytes())
     return b"".join(parts)
 
 
-def write(path, cases: list[tuple[str, dict]]) -> None:
+def write(path, cases: list[tuple[str, dict]], kinds: dict = KINDS) -> None:
     with open(path, "wb") as out:
         out.write(np.array([len(cases)], "<u4").tobytes())
         for kind, case in cases:
-            out.write(pack(kind, case))
+            out.write(pack(kind, case, kinds))
 
 
-def read(path) -> list[tuple[str, dict]]:
+def unpack(words: np.ndarray, at: int = 0, kinds: dict = KINDS) -> tuple[str, dict, int]:
+    """The case at word `at`, and the word after it."""
+    kind, case, at = list(kinds)[words[at]], {}, at + 1
+    for name, form in kinds[kind].items():
+        size, at = (int(words[at]), at + 1) if form.endswith("s") else (1, at)
+        value, at = words[at : at + size], at + size
+        value = value.view("<f4") if form.startswith("real") else value.astype(np.int64)
+        if form.startswith("milli"):
+            value = value / 1000
+        case[name] = value if form.endswith("s") else value[0].item()
+    return kind, case, at
+
+
+def read(path, kinds: dict = KINDS) -> list[tuple[str, dict]]:
     words, at, cases = np.fromfile(path, "<u4"), 1, []
     for _ in range(int(words[0])):
-        kind, case, at = list(KINDS)[words[at]], {}, at + 1
-        for name, form in KINDS[kind].items():
-            size, at = (int(words[at]), at + 1) if form.endswith("s") else (1, at)
-            value, at = words[at : at + size], at + size
-            value = value.view("<f4") if form.startswith("real") else value.astype(np.int64)
-            case[name] = value if form.endswith("s") else value[0].item()
+        kind, case, at = unpack(words, at, kinds)
         cases.append((kind, case))
     return cases
 

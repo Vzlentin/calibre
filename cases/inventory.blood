@@ -130,9 +130,9 @@ pub fn run_inventory(mut w: Words, mut out: std.bytes.Bytes) fails { calibre.Inv
         2 => run_timeline(mut w, mut out)
         3 => run_interval(mut w, mut out)?
         4 => {
-            // periods, starts, lengths, data, censored, attributes, windows, validation_end,
+            // periods, starts, lengths, data, attributes, windows, validation_end,
             // validation_window, first_order, orders, calibration_origins, horizon
-            for fields in ["1nnnnnn111111", STOCK_FIELDS, POLICY_FIELDS, SETTINGS_FIELDS] { skip_fields(mut w, fields) }
+            for fields in ["1nnnnn111111", STOCK_FIELDS, POLICY_FIELDS, SETTINGS_FIELDS] { skip_fields(mut w, fields) }
             put(mut out, [])
         }
         kind => fail calibre.Invalid { reason: "there is no kind ${kind}" }
