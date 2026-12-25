@@ -204,11 +204,17 @@ priv fn replayed(mut w: Words) -> Vec<f32> needs { std.tasks.Tasks } fails { cal
     let b = calibre.replay(forecasts, truth, target, s.levels, score, method, seed)?
 
     let out: Vec<f32> = if b.points.len() == 0 { forecasts.points.clone() } else { b.points.clone() }
+    put_replay(mut out, b, score)
+    out
+}
+
+/// The truth, the score, the censoring flags, the threshold, the bounds and the claim.
+priv fn put_replay(mut out: Vec<f32>, b: calibre.Bounds, score: calibre.Score) {
     put_field(mut out, b, .Truth)
     put_field(mut out, b, .Score)
-    for i in 0..n * b.columns * b.origins { out.push(if b.censored.len() > 0 && b.censored[i] { 1.0 } else { 0.0 }) }
+    for i in 0..b.count * b.columns * b.origins { out.push(if b.censored.len() > 0 && b.censored[i] { 1.0 } else { 0.0 }) }
     if score is .Asymmetric {
-        for node in 0..n {
+        for node in 0..b.count {
             let low = b.of(node, .LowThreshold)
             let high = b.of(node, .Threshold)
             for i in 0..low.len() {
@@ -222,7 +228,6 @@ priv fn replayed(mut w: Words) -> Vec<f32> needs { std.tasks.Tasks } fails { cal
     put_field(mut out, b, .Lower)
     put_field(mut out, b, .Upper)
     put_claim(mut out, b.claim)
-    out
 }
 
 priv fn put_field(mut out: Vec<f32>, b: calibre.Bounds, field: calibre.Field) {

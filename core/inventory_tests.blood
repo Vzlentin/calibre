@@ -463,3 +463,368 @@ test "an interval refuses settings that do not fit its values" {
     // There are 2 series, so the position 2 does not exist.
     assert (try bootstrap_ci(values, 3, .None, .Mean, .Series, 7, 0.9, { _ => 2 })).is_err()
 }
+
+/// The arguments of a closed loop. Each test changes some of them.
+priv struct Loop {
+    on_hand: Vec<f32>
+    in_transit: Vec<f32>
+    /// Slots of `in_transit` per series.
+    slots: u64
+    kind: PolicyKind
+    lead_time: u64
+    review: u64
+    max_order: Option<Vec<f32>>
+    lookahead_steps: u64
+    forecasts: Forecasts
+    demand: Vec<f32>
+    levels: Vec<f64>
+    score: Score
+    method: Calibrator
+    seed: Option<Seed>
+    order_steps: Option<u64>
+}
+
+/// Two series, a lead time of 1, 12 periods and 10 origins. The target of both policies has 2 columns,
+/// and the last one ends 3 periods after its origin.
+priv fn closed(kind: PolicyKind) -> Loop {
+    Loop {
+        on_hand: [3.0, 0.0]
+        in_transit: [1.0, 2.0]
+        slots: 1
+        kind
+        lead_time: 1
+        review: 1
+        max_order: .None
+        lookahead_steps: 2
+        forecasts: level(3, [o for o in 4..14u64])
+        demand: [2.0, 6.0, 3.0, 9.0, 1.0, 4.0, 7.0, 2.0, 5.0, 3.0, 8.0, 4.0, 5.0, 1.0, 4.0, 8.0, 3.0, 6.0, 2.0, 9.0, 1.0, 5.0, 4.0, 7.0]
+        levels: [0.5, 0.6]
+        score: .Signed
+        method: .Tracker { lr: 1.0 }
+        seed: .None
+        order_steps: .None
+    }
+}
+
+/// The same point for both series, each step and each origin.
+priv fn level(horizon: u64, origins: [u64]) -> Forecasts {
+    Forecasts { points: Vec.filled<f32>(2 * horizon * origins.len(), 4.0), count: 2, horizon, origins: origins.to_vec() }
+}
+
+/// `level` for 3 steps, with two quantiles in each cell.
+priv fn banded() -> Forecasts {
+    let points: Vec<f32> = []
+    for _ in 0..2 * 3 * 10u64 { points.append_copy([3.0, 6.0]) }
+    Forecasts { points: move points, quantiles: [0.25, 0.75], ..level(3, [o for o in 4..14u64]) }
+}
+
+/// Errors of `level(3, _)` at these origins.
+priv fn errors_at(origins: [u64]) -> Seed { Seed { errors: Vec.filled<f32>(2 * 3 * origins.len(), 1.0), origins: origins.to_vec() } }
+
+priv fn Loop.run(l: Loop) -> ClosedLoopResult needs { std.tasks.Tasks } fails { Invalid } {
+    let state = InventoryState.new(l.on_hand.clone(), l.in_transit.clone(), l.slots)?
+    let policy = Policy.new(l.kind, l.lead_time, l.review, l.max_order.clone(), false, l.lookahead_steps)?
+    rollout_closed_loop(state, l.forecasts, l.demand, move policy, l.levels, l.score, l.method, 0.2, 1.0, l.seed, l.order_steps)?
+}
+
+/// Check that the closed loop takes each setup of `good`, and none of `bad`.
+priv fn check_loops(good: Vec<Loop>, bad: Vec<Loop>) needs { std.tasks.Tasks, std.test.Asserts } {
+    for i in 0..good.len() {
+        if (try good[i].run()).is_err() { std.test.fail_msg("the good loop ${i} is refused") }
+    }
+    for i in 0..bad.len() {
+        if (try bad[i].run()).is_ok() { std.test.fail_msg("the bad loop ${i} is accepted") }
+    }
+}
+
+/// Methods whose thresholds move with the scores. The last one also reads the censoring flags.
+priv fn learners() -> Vec<Calibrator> {
+    [.Tracker { lr: 1.0 }, .Split { window: 4 }, .Censored { law: Law { window: 4 }, method: .KmSplit { cap: true } }]
+}
+
+/// Bits of the rows `[_, width]` of `xs`, from the column `from` to the one before `to`.
+priv fn part(xs: [f32], width: u64, from: u64, to: u64) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for row in 0..xs.len() / width {
+        for i in from..to { out.push(xs[row * width + i].to_bits()) }
+    }
+    out
+}
+
+/// Bits of a field of the bounds of both series, from the origin `from` to the one before `to`.
+priv fn issued(r: ClosedLoopResult, field: Field, from: u64, to: u64) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for s in 0..2u64 { out.append_move(part(r.replay.of(s, field), r.replay.origins, from, to)) }
+    out
+}
+
+test "a closed loop never reads the demand that the stock hid" {
+    provide { std.tasks.PoolTasks } {
+        for kind in KINDS {
+            for method in learners() {
+                let base = Loop { method: method.clone(), ..closed(kind) }
+                let seen = base.run()?
+                let demand = base.demand.clone()
+                let early: u64 = 0
+                for i in 0..demand.len() {
+                    if seen.rollout.end_inventory[i] == 0.0 {
+                        demand[i] = demand[i] + 5.0
+                        // The targets of this period end before the last order.
+                        if i % 12 < 7 { early += 1 }
+                    }
+                }
+                assert early > 0
+                let hidden = Loop { demand: move demand, ..base.clone() }.run()?
+                assert part(hidden.rollout.orders, 12, 0, 12) == part(seen.rollout.orders, 12, 0, 12)
+                for field in [Field.Threshold, Field.Truth, Field.Score] { assert issued(hidden, field, 0, 10) == issued(seen, field, 0, 10) }
+                assert hidden.rollout.total_shortage_cost() > seen.rollout.total_shortage_cost()
+            }
+        }
+    }
+}
+
+test "an order and its bounds never read the sales of a later period" {
+    provide { std.tasks.PoolTasks } {
+        for kind in KINDS {
+            for method in learners() {
+                let base = Loop { method: method.clone(), ..closed(kind) }
+                let seen = base.run()?
+                // Cuts that change a later threshold. A tracker keeps its own while no hit becomes a miss.
+                let moved: u64 = 0
+                for cut in 1..7u64 {
+                    // Nobody buys from the period `cut` on.
+                    let demand: Vec<f32> = [if i % 12 < cut { base.demand[i] } else { 0.0 } for i in 0..24u64]
+                    let other = Loop { demand: move demand, ..base.clone() }.run()?
+                    assert part(other.rollout.orders, 12, 0, cut + 1) == part(seen.rollout.orders, 12, 0, cut + 1)
+                    assert issued(other, .Threshold, 0, cut + 1) == issued(seen, .Threshold, 0, cut + 1)
+                    assert part(other.rollout.orders, 12, cut + 1, 10) != part(seen.rollout.orders, 12, cut + 1, 10)
+                    if issued(other, .Threshold, cut + 1, 10) != issued(seen, .Threshold, cut + 1, 10) { moved += 1 }
+                }
+                assert moved > 0
+            }
+        }
+    }
+}
+
+test "a closed loop refuses forecasts, demand and stock of other shapes" {
+    provide { std.tasks.PoolTasks } {
+        for kind in KINDS {
+            let base = closed(kind)
+            let origins: Vec<u64> = [o for o in 4..14u64]
+            check_loops([
+                base.clone(),
+                // As many periods as origins.
+                Loop { demand: Vec.filled<f32>(20, 2.0), ..base.clone() },
+                Loop { max_order: .Some([2.0]), ..base.clone() },
+                Loop { max_order: .Some([2.0, 5.0]), ..base.clone() },
+                // Two slots, for a policy with a lead time of 2.
+                Loop { in_transit: [1.0, 2.0, 0.0, 1.0], slots: 2, lead_time: 2, lookahead_steps: 1, ..base.clone() },
+            ], [
+                // Forecasts for 1 and 3 series, and a state for 1 and 3.
+                Loop { forecasts: Forecasts { count: 1, points: Vec.filled<f32>(30, 4.0), ..level(3, origins) }, levels: [0.5], ..base.clone() },
+                Loop { forecasts: Forecasts { count: 3, points: Vec.filled<f32>(90, 4.0), ..level(3, origins) }, levels: [0.5, 0.6, 0.5], ..base.clone() },
+                Loop { on_hand: [3.0], in_transit: [1.0], ..base.clone() },
+                Loop { on_hand: [3.0, 0.0, 1.0], in_transit: [1.0, 2.0, 0.0], ..base.clone() },
+                Loop { forecasts: Forecasts { points: Vec.filled<f32>(59, 4.0), ..level(3, origins) }, ..base.clone() },
+                Loop { forecasts: Forecasts { points: Vec.filled<f32>(61, 4.0), ..level(3, origins) }, ..base.clone() },
+                // The points of 9 origins, and of 2 steps.
+                Loop { forecasts: Forecasts { points: Vec.filled<f32>(54, 4.0), ..level(3, origins) }, ..base.clone() },
+                Loop { forecasts: Forecasts { points: Vec.filled<f32>(40, 4.0), ..level(3, origins) }, ..base.clone() },
+                Loop { demand: Vec.filled<f32>(23, 2.0), ..base.clone() },
+                Loop { demand: Vec.filled<f32>(25, 2.0), ..base.clone() },
+                Loop { demand: [], ..base.clone() },
+                Loop { max_order: .Some([2.0, 5.0, 1.0]), ..base.clone() },
+                // The state has no slot, then 2, for a policy with a lead time of 1.
+                Loop { in_transit: [], slots: 0, ..base.clone() },
+                Loop { in_transit: [1.0, 2.0, 0.0, 1.0], slots: 2, ..base.clone() },
+            ])
+        }
+    }
+}
+
+test "a closed loop orders from 1 origin to all of them, in periods that it has" {
+    provide { std.tasks.PoolTasks } {
+        for kind in KINDS {
+            let base = closed(kind)
+            // 9 periods for 10 origins.
+            let brief = Loop { demand: Vec.filled<f32>(18, 2.0), ..base.clone() }
+            check_loops([
+                Loop { order_steps: .Some(1), ..base.clone() },
+                Loop { order_steps: .Some(10), ..base.clone() },
+                Loop { order_steps: .Some(9), ..brief.clone() },
+            ], [
+                Loop { order_steps: .Some(0), ..base.clone() },
+                Loop { order_steps: .Some(11), ..base.clone() },
+                Loop { order_steps: .Some(10), ..brief.clone() },
+                Loop { order_steps: .None, ..brief.clone() },
+            ])
+        }
+    }
+}
+
+test "a closed loop needs a horizon up to the last column of its target" {
+    provide { std.tasks.PoolTasks } {
+        for kind in KINDS {
+            let base = closed(kind)
+            let origins: Vec<u64> = [o for o in 4..14u64]
+            check_loops([
+                Loop { forecasts: level(2, origins), lookahead_steps: 1, ..base.clone() },
+                Loop { review: 2, lookahead_steps: 1, ..base.clone() },
+            ], [
+                Loop { forecasts: level(2, origins), ..base.clone() },
+                Loop { forecasts: level(1, origins), lookahead_steps: 1, ..base.clone() },
+                Loop { lookahead_steps: 3, ..base.clone() },
+                Loop { review: 2, ..base.clone() },
+            ])
+        }
+    }
+}
+
+test "a closed loop refuses forecasts of the other kind than its score" {
+    provide { std.tasks.PoolTasks } {
+        // Only the target of this policy has one step after a lead time.
+        let base = closed(.ProjectedOrderUpTo)
+        for score in [Score.Signed, Score.Absolute, Score.Asymmetric] {
+            check_loops([Loop { score, ..base.clone() }], [Loop { score, forecasts: banded(), ..base.clone() }])
+        }
+        for score in [Score.Cqr, Score.UpperQuantiles, Score.NestedQuantiles] {
+            let split = Loop { score, forecasts: banded(), method: .Split { window: 4 }, ..base.clone() }
+            check_loops([
+                split.clone(),
+                Loop { kind: .OrderUpTo, in_transit: [], slots: 0, lead_time: 0, ..split.clone() },
+            ], [
+                Loop { forecasts: base.forecasts.clone(), ..split.clone() },
+                // A total of 2 steps.
+                Loop { kind: .OrderUpTo, ..split.clone() },
+                Loop { review: 2, lookahead_steps: 1, ..split.clone() },
+            ])
+        }
+    }
+}
+
+test "a closed loop needs one level per series, between 0 and 1" {
+    provide { std.tasks.PoolTasks } {
+        for kind in KINDS {
+            let base = closed(kind)
+            let bad: Vec<Loop> = [
+                Loop { levels: [], ..base.clone() },
+                Loop { levels: [0.5], ..base.clone() },
+                Loop { levels: [0.5, 0.6, 0.7], ..base.clone() },
+            ]
+            for x in [0.0f64, 1.0, -0.5, 1.5, std.f64.NAN] { bad.push(Loop { levels: [0.5, x], ..base.clone() }) }
+            check_loops([Loop { levels: [0.001, 0.999], ..base.clone() }], bad)
+        }
+    }
+}
+
+test "a closed loop refuses a method without steps" {
+    provide { std.tasks.PoolTasks } {
+        for trial in batch_trials() {
+            // `replay` takes the method with this score.
+            assert taken(trial.score, trial.method)?
+            let forecasts = if on_quantiles(trial.score) { banded() } else { level(3, [o for o in 4..14u64]) }
+            let base = Loop { score: trial.score, forecasts: move forecasts, ..closed(.ProjectedOrderUpTo) }
+            check_loops([Loop { method: .Split { window: 6 }, ..base.clone() }], [Loop { method: trial.method.clone(), ..base.clone() }])
+        }
+    }
+}
+
+test "a closed loop refuses origins that do not increase strictly" {
+    provide { std.tasks.PoolTasks } {
+        for kind in KINDS {
+            let base = closed(kind)
+            check_loops([
+                // Origin `t` orders in period `t`, also after a gap.
+                Loop { forecasts: level(3, [4, 5, 6, 8, 9, 10, 11, 12, 13, 20]), ..base.clone() },
+            ], [
+                Loop { forecasts: level(3, [4, 5, 6, 6, 9, 10, 11, 12, 13, 20]), ..base.clone() },
+                Loop { forecasts: level(3, [4, 5, 8, 6, 9, 10, 11, 12, 13, 20]), ..base.clone() },
+            ])
+        }
+    }
+}
+
+test "a closed loop refuses a seed that does not fit its score or its origins" {
+    provide { std.tasks.PoolTasks } {
+        for kind in KINDS {
+            let base = closed(kind)
+            let good = errors_at([1, 2])
+            let gap = Loop { forecasts: level(3, [4, 6, 7, 8, 9, 10, 11, 12, 13, 15]), ..base.clone() }
+            check_loops([
+                Loop { seed: .Some(good.clone()), ..base.clone() },
+                Loop { seed: .Some(Seed { errors: Vec.filled<f32>(12, std.f32.NAN), ..good.clone() }), ..base.clone() },
+                // An origin of the forecasts, the first one and a later one.
+                Loop { seed: .Some(errors_at([2, 4])), ..base.clone() },
+                Loop { seed: .Some(errors_at([2, 7])), ..base.clone() },
+                Loop { seed: .Some(errors_at([2, 6])), ..gap.clone() },
+            ], [
+                Loop { seed: .Some(Seed { errors: Vec.filled<f32>(11, 1.0), ..good.clone() }), ..base.clone() },
+                Loop { seed: .Some(Seed { errors: Vec.filled<f32>(18, 1.0), ..good.clone() }), ..base.clone() },
+                Loop { seed: .Some(errors_at([])), ..base.clone() },
+                Loop { seed: .Some(errors_at([2, 2])), ..base.clone() },
+                Loop { seed: .Some(errors_at([2, 1])), ..base.clone() },
+                Loop { seed: .Some(errors_at([2, 5])), ..gap.clone() },
+                // Between two origins that do not order.
+                Loop { seed: .Some(errors_at([2, 14])), order_steps: .Some(3), ..gap.clone() },
+            ])
+            for x in [std.f32.INFINITY, std.f32.NEG_INFINITY] {
+                let errors = good.errors.clone()
+                errors[11] = x
+                check_loops([], [Loop { seed: .Some(Seed { errors: move errors, ..good.clone() }), ..base.clone() }])
+            }
+        }
+        for score in [Score.Cqr, Score.UpperQuantiles, Score.NestedQuantiles] {
+            let split = Loop { score, forecasts: banded(), method: .Split { window: 4 }, ..closed(.ProjectedOrderUpTo) }
+            check_loops([split.clone()], [Loop { seed: .Some(errors_at([1, 2])), ..split.clone() }])
+        }
+    }
+}
+
+/// One series without stock or lead time, and 3 orders from the origins 4 to 6. The errors of the seed are
+/// 1, 2 and 3 at the origins 1 to 3, and 50 at the origins `later`.
+priv fn seeded(kind: PolicyKind, later: [u64]) -> Loop {
+    let errors: Vec<f32> = [1.0, 2.0, 3.0]
+    let origins: Vec<u64> = [1, 2, 3]
+    for origin in later {
+        errors.push(50.0)
+        origins.push(origin)
+    }
+    Loop {
+        on_hand: [0.0], in_transit: [], slots: 0, lead_time: 0, lookahead_steps: 1
+        forecasts: Forecasts { points: [4.0, 4.0, 4.0], count: 1, horizon: 1, origins: [4, 5, 6] }
+        demand: [9.0, 2.0, 9.0], levels: [0.5], seed: .Some(Seed { errors: move errors, origins: move origins })
+        ..closed(kind)
+    }
+}
+
+test "the errors of a seed at the first forecast origin, or after the last one, change no threshold and no order" {
+    provide { std.tasks.PoolTasks } {
+        for kind in KINDS {
+            let later: Vec<Vec<u64>> = [[], [4], [7, 8, 9, 10], [4, 7, 8, 9, 10]]
+            for origins in later {
+                let r = seeded(kind, origins).run()?
+                // The tracker starts at 2, the median of 1, 2 and 3. No sale is above its bound, so each one lowers
+                // the threshold by 0.5. The Python calibre gives the same values.
+                assert r.replay.of(0, .Threshold).to_vec() == [2.0f32, 1.5, 1.0]
+                // Up to 4 plus the threshold. The second period leaves 3.5 units.
+                assert r.rollout.orders == [6.0f32, 5.5, 1.5]
+            }
+        }
+    }
+}
+
+test "a closed loop refuses a pending seed that reaches the first forecast origin" {
+    provide { std.tasks.PoolTasks } {
+        for kind in KINDS {
+            let pending: Calibrator = .Pid { pid: Pid { window: 6, rolling_scale: true, pending: true } }
+            let dropped: Calibrator = .Pid { pid: Pid { window: 6, rolling_scale: true } }
+            check_loops([
+                Loop { method: pending.clone(), ..seeded(kind, []) },
+                Loop { method: move dropped, ..seeded(kind, [4]) },
+            ], [
+                Loop { method: pending.clone(), ..seeded(kind, [4]) },
+                Loop { method: move pending, ..seeded(kind, [7]) },
+            ])
+        }
+    }
+}

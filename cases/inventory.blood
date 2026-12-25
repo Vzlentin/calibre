@@ -1,80 +1,55 @@
 namespace cases
 
-/// The forms of `STOCK`, `POLICY` and `SETTINGS` in `python/inventory_cases.py`: `1` is one word,
-/// `n` is an array after its length.
-priv const STOCK_FIELDS: str = "nn11111"
-priv const POLICY_FIELDS: str = "11n11"
-priv const SETTINGS_FIELDS: str = "1n1n11n111111111n11111111111111n1nn1111111111n"
-
-priv fn skip_fields(mut w: Words, fields: str) {
-    for i in 0..fields.len() {
-        if fields.byte(i) == '1' { let _ = w.next() } else { let _ = w.counts() }
-    }
-}
-
-priv fn none_if_empty(move xs: Vec<f32>) -> Option<Vec<f32>> { if xs.len() == 0 { .None } else { .Some(move xs) } }
-
-/// The fields of `STOCK`, then those of `POLICY`.
-priv struct Shop {
-    state: calibre.InventoryState
-    policy: calibre.Policy
+/// `STOCK` in `python/inventory_cases.py`.
+priv struct Stock {
+    on_hand: Vec<f32>
+    in_transit: Vec<f32>
     lead_time: u64
-    review: u64
     holding: f64
     shortage: f64
     start_step: u64
     order_steps: u64
 }
 
-priv fn read_shop(mut w: Words) -> Shop fails { calibre.Invalid } {
-    let on_hand = w.reals()
-    let in_transit = w.reals()
-    let lead_time = w.count()
-    let holding = w.milli()
-    let shortage = w.milli()
-    let start_step = w.count()
-    let order_steps = w.count()
-    let kind: calibre.PolicyKind = if w.count() == 0 { .OrderUpTo } else { .ProjectedOrderUpTo }
-    let review = w.count()
-    let max_order = none_if_empty(w.reals())
-    let round_orders = w.count() == 1
-    let lookahead_steps = w.count()
-    let state = calibre.InventoryState.new(move on_hand, move in_transit, lead_time)?
-    let policy = calibre.Policy.new(kind, lead_time, review, move max_order, round_orders, lookahead_steps)?
-    Shop { state: move state, policy: move policy, lead_time, review, holding, shortage, start_step, order_steps }
-}
-
-priv fn run_rollout(mut w: Words, mut out: std.bytes.Bytes) fails { calibre.Invalid } {
-    let shop = read_shop(mut w)?
-    let demand = w.reals()
-    let columns = w.count()
-    let points = w.reals()
-    let bounds = w.reals()
-    let step_points = none_if_empty(w.reals())
-
-    let all: Vec<f32> = [calibre.critical_ratio(shop.holding, shop.shortage)?.to_f32()]
-    if shop.policy.target() is .Span { first, last, columns: steps } {
-        for x in [first, last, steps] { all.push(x.to_f32()) }
+priv fn read_stock(mut w: Words) -> Stock {
+    Stock {
+        on_hand: w.reals(), in_transit: w.reals(), lead_time: w.count(), holding: w.milli(), shortage: w.milli()
+        start_step: w.count(), order_steps: w.count()
     }
-    push_outcome(mut all, move shop, demand, columns, move points, move bounds, move step_points)?
-    put(mut out, all)
 }
 
-/// Roll the policy of `shop` over `demand`, and append the outcome.
-priv fn push_outcome(
-    mut all: Vec<f32>,
-    move shop: Shop,
-    demand: [f32],
-    columns: u64,
-    move points: Vec<f32>,
-    move bounds: Vec<f32>,
-    move step_points: Option<Vec<f32>>,
-) fails { calibre.Invalid } {
-    let Shop { state, policy, holding, shortage, start_step, order_steps, .. } = move shop
-    let stepper = calibre.PolicyStepper.new(move policy, state.count(), columns, move points, move bounds, move step_points)?
-    let r = calibre.rollout(state, demand, holding, shortage, .Some(order_steps), mut stepper, { mut p, t, move now => p.step(t, now)? }, { mut _, _, move _, move _ => {} })?
+priv fn state_of(s: Stock) -> calibre.InventoryState fails { calibre.Invalid } {
+    calibre.InventoryState.new(s.on_hand.clone(), s.in_transit.clone(), s.lead_time)?
+}
+
+/// `POLICY` in `python/inventory_cases.py`.
+priv struct Rule {
+    kind: calibre.PolicyKind
+    review: u64
+    max_order: Option<Vec<f32>>
+    round_orders: bool
+    lookahead_steps: u64
+}
+
+priv fn read_rule(mut w: Words) -> Rule {
+    Rule {
+        kind: if w.count() == 0 { .OrderUpTo } else { .ProjectedOrderUpTo }, review: w.count(), max_order: none_if_empty(w.reals())
+        round_orders: w.count() == 1, lookahead_steps: w.count()
+    }
+}
+
+priv fn policy_of(r: Rule, lead_time: u64) -> calibre.Policy fails { calibre.Invalid } {
+    calibre.Policy.new(r.kind, lead_time, r.review, r.max_order.clone(), r.round_orders, r.lookahead_steps)?
+}
+
+priv fn none_if_empty(move xs: Vec<f32>) -> Option<Vec<f32>> { if xs.len() == 0 { .None } else { .Some(move xs) } }
+
+/// The outcome of a rollout, with the capped flags when `flags` is true.
+priv fn put_outcome(mut all: Vec<f32>, r: calibre.RolloutResult, flags: bool, start_step: u64) {
     all.append_copy(r.orders)
-    for x in r.capped { all.push(if x { 1.0 } else { 0.0 }) }
+    if flags {
+        for x in r.capped { all.push(if x { 1.0 } else { 0.0 }) }
+    }
     all.append_copy(r.arrivals)
     all.append_copy(r.sales)
     all.append_copy(r.missed)
@@ -84,6 +59,65 @@ priv fn push_outcome(
     all.append_move(r.final_state.on_hand().to_vec())
     all.append_move(r.final_state.in_transit().to_vec())
     for x in [r.capped_fraction(), r.total_holding_cost(), r.total_shortage_cost(), r.total_cost(), r.cost_from(start_step)] { all.push(x.to_f32()) }
+}
+
+/// The rollout of a policy on points and bounds that exist before it.
+priv fn rolled(
+    stock: Stock,
+    move policy: calibre.Policy,
+    demand: [f32],
+    columns: u64,
+    move points: Vec<f32>,
+    move bounds: Vec<f32>,
+    move step_points: Option<Vec<f32>>,
+) -> calibre.RolloutResult fails { calibre.Invalid } {
+    let state = state_of(stock)?
+    let stepper = calibre.PolicyStepper.new(move policy, state.count(), columns, move points, move bounds, move step_points)?
+    calibre.rollout(state, demand, stock.holding, stock.shortage, .Some(stock.order_steps), mut stepper, { mut p, t, move now => p.step(t, now)? }, { mut _, _, move _, move _ => {} })?
+}
+
+priv fn run_rollout(mut w: Words, mut out: std.bytes.Bytes) fails { calibre.Invalid } {
+    let stock = read_stock(mut w)
+    let rule = read_rule(mut w)
+    let demand = w.reals()
+    let columns = w.count()
+    let points = w.reals()
+    let bounds = w.reals()
+    let step_points = none_if_empty(w.reals())
+
+    let policy = policy_of(rule, stock.lead_time)?
+    let all: Vec<f32> = [calibre.critical_ratio(stock.holding, stock.shortage)?.to_f32()]
+    if policy.target() is .Span { first, last, columns: steps } {
+        for x in [first, last, steps] { all.push(x.to_f32()) }
+    }
+    let r = rolled(stock, move policy, demand, columns, move points, move bounds, move step_points)?
+    put_outcome(mut all, r, true, stock.start_step)
+    put(mut out, all)
+}
+
+priv fn run_closed(mut w: Words, mut out: std.bytes.Bytes) needs { std.tasks.Tasks } fails { calibre.Invalid } {
+    let stock = read_stock(mut w)
+    let rule = read_rule(mut w)
+    let demand = w.reals()
+    let horizon = w.count()
+    let points = w.reals()
+    let origin = w.count()
+    let errors = w.reals()
+    let error_origins = w.counts()
+    let s = read_settings(mut w)
+
+    let state = state_of(stock)?
+    let score = score_of(s)
+    let count = state.count()
+    let origins = points.len() / (count * horizon * std.num.max(s.quantiles.len(), 1))
+    let forecasts = calibre.Forecasts { points: move points, count, horizon, origins: [origin + o for o in 0..origins], quantiles: s.quantiles.clone() }
+    let seed: Option<calibre.Seed> = if errors.len() == 0 { .None } else { .Some(calibre.Seed { errors: move errors, origins: move error_origins }) }
+    let policy = policy_of(rule, stock.lead_time)?
+    let r = calibre.rollout_closed_loop(state, forecasts, demand, move policy, s.levels, score, method_of(s), stock.holding, stock.shortage, seed, .Some(stock.order_steps))?
+    let all: Vec<f32> = []
+    put_outcome(mut all, r.rollout, false, stock.start_step)
+    put_replay(mut all, r.replay, score)
+    put(mut out, all)
 }
 
 priv fn read_timeline(mut w: Words) -> calibre.Timeline fails { calibre.Invalid } {
@@ -165,10 +199,12 @@ priv fn run_vn2(mut w: Words, mut out: std.bytes.Bytes) needs { std.tasks.Tasks 
     let orders = w.count()
     let calibration_origins = w.count()
     let horizon = w.count()
-    let shop = read_shop(mut w)?
+    let stock = read_stock(mut w)
+    let rule = read_rule(mut w)
     let s = read_settings(mut w)
 
-    let line = calibre.Timeline.new(bottoms.periods, first_order, orders, shop.lead_time, calibration_origins, horizon, shop.review)?
+    let policy = policy_of(rule, stock.lead_time)?
+    let line = calibre.Timeline.new(bottoms.periods, first_order, orders, stock.lead_time, calibration_origins, horizon, rule.review)?
     let span = line.origins()
     let origins: Vec<u64> = [span.first + o for o in 0..span.count]
     let attributes: Vec<calibre.Attribute> = []
@@ -180,8 +216,8 @@ priv fn run_vn2(mut w: Words, mut out: std.bytes.Bytes) needs { std.tasks.Tasks 
     let mixed = choice.combine(models, truth, tree.level)?
     let history = calibre.residual_window(mixed, truth, choice.fit_origins(truth.periods, span.first, first_order)?)?
     let nodes = calibre.reconcile(mixed, tree, .MinTShrink { history: move history })?
-    let level = calibre.critical_ratio(shop.holding, shop.shortage)?
-    let bounds = calibre.replay(nodes, truth, shop.policy.target(), Vec.filled<f64>(nodes.count, level), score_of(s), method_of(s))?
+    let level = calibre.critical_ratio(stock.holding, stock.shortage)?
+    let bounds = calibre.replay(nodes, truth, policy.target(), Vec.filled<f64>(nodes.count, level), score_of(s), method_of(s))?
 
     let all: Vec<f32> = []
     for model in choice.select(models, truth, tree.level)? { all.push(if model is .Some(m) { m.to_f32() } else { -1.0 }) }
@@ -201,7 +237,8 @@ priv fn run_vn2(mut w: Words, mut out: std.bytes.Bytes) needs { std.tasks.Tasks 
             demand.push(if sold.is_nan() { 0.0 } else { sold })
         }
     }
-    push_outcome(mut all, move shop, demand, bounds.columns, move points, move upper, .Some(move coherent))?
+    let r = rolled(stock, move policy, demand, bounds.columns, move points, move upper, .Some(move coherent))?
+    put_outcome(mut all, r, true, stock.start_step)
     put(mut out, all)
 }
 
@@ -209,11 +246,7 @@ priv fn run_vn2(mut w: Words, mut out: std.bytes.Bytes) needs { std.tasks.Tasks 
 pub fn run_inventory(mut w: Words, mut out: std.bytes.Bytes) needs { std.tasks.Tasks } fails { calibre.Invalid } {
     match w.count() {
         0 => run_rollout(mut w, mut out)?
-        1 => {
-            // demand, horizon, points, origin, errors, error_origins
-            for fields in [STOCK_FIELDS, POLICY_FIELDS, "n1n1nn", SETTINGS_FIELDS] { skip_fields(mut w, fields) }
-            put(mut out, [])
-        }
+        1 => run_closed(mut w, mut out)?
         2 => run_timeline(mut w, mut out)
         3 => run_interval(mut w, mut out)?
         4 => run_vn2(mut w, mut out)?
@@ -224,8 +257,8 @@ pub fn run_inventory(mut w: Words, mut out: std.bytes.Bytes) needs { std.tasks.T
 // `blood build cases.inventory` needs `main` to be the only function here.
 namespace cases.inventory
 
-/// `cases.inventory INPUT OUTPUT`: the ordering policies, the timeline, the intervals and VN2 on the
-/// cases of `python/fuzz_inventory.py`. The closed loop answers with an empty array.
+/// `cases.inventory INPUT OUTPUT`: the ordering policies, the closed loop, the timeline, the
+/// intervals and VN2 on the cases of `python/fuzz_inventory.py`.
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     provide { std.tasks.PoolTasks } {
         cases.over_cases() { mut w, mut out => try cases.run_inventory(mut w, mut out) }

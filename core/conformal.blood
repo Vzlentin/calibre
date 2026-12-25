@@ -297,13 +297,18 @@ priv fn check_step(gamma: f64) fails { Invalid } {
     if !positive(gamma) { fail Invalid { reason: "gamma must be finite and above 0" } }
 }
 
-/// Refuse a seed that does not fit the forecasts, the score or the calendar.
-priv fn check_seed(seed: Seed, f: Forecasts, score: Score, periods: u64) fails { Invalid } {
+/// Refuse forecasts that do not fit the score, or without a value per node, step, origin and quantile.
+priv fn check_forecasts(f: Forecasts, score: Score) fails { Invalid } {
+    check_quantiles(f.quantiles, score)?
+    let depth = std.num.max(f.quantiles.len(), 1)
+    if f.points.len() != f.count * f.horizon * f.origins.len() * depth { fail Invalid { reason: "forecasts need a value per node, step, origin and quantile" } }
+}
+
+/// Refuse a seed that does not fit the forecasts or the score.
+priv fn check_seed(seed: Seed, f: Forecasts, score: Score) fails { Invalid } {
     if reads_quantiles(score) { fail Invalid { reason: "the errors of a seed need a score on point forecasts" } }
     let k = seed.origins.len()
-    if k == 0 || !increasing(seed.origins) || seed.origins[k - 1] >= periods {
-        fail Invalid { reason: "the origins of a seed must be strictly increasing periods of the panel" }
-    }
+    if k == 0 || !increasing(seed.origins) { fail Invalid { reason: "a seed needs an origin, and strictly increasing origins" } }
     if seed.errors.len() != f.count * f.horizon * k { fail Invalid { reason: "a seed needs an error per node, step and origin" } }
     for x in seed.errors {
         if x.is_infinite() { fail Invalid { reason: "the errors of a seed must be finite or NaN" } }
@@ -358,11 +363,11 @@ priv fn target_points(f: Forecasts, target: Target, columns: u64) -> Vec<f32> ne
     points
 }
 
-/// Write the lower and the upper thresholds `[2, O]` of a column.
-priv fn write_pair(thresholds: [f32], c: u64, size: u64, mut block: [f32]) {
-    let n = thresholds.len() / 2
-    let _ = std.slice.copy_from(mut block[5 * size + c * n..5 * size + (c + 1) * n], thresholds[0..n])
-    let _ = std.slice.copy_from(mut block[2 * size + c * n..2 * size + (c + 1) * n], thresholds[n..2 * n])
+/// Write the thresholds `[O]` of a column, or the lower and the upper ones `[2, O]` of a `pair`.
+priv fn write_thresholds(thresholds: [f32], pair: bool, c: u64, size: u64, mut block: [f32]) {
+    let n = if pair { thresholds.len() / 2 } else { thresholds.len() }
+    if pair { let _ = std.slice.copy_from(mut block[5 * size + c * n..5 * size + (c + 1) * n], thresholds[0..n]) }
+    let _ = std.slice.copy_from(mut block[2 * size + c * n..2 * size + (c + 1) * n], thresholds[thresholds.len() - n..])
 }
 
 /// Write the bounds of a column from its forecasts and thresholds.
@@ -404,6 +409,19 @@ priv fn write_bounds(score: Score, quantiles: [f64], cells: [f32], c: u64, size:
     }
 }
 
+/// Upper bound of one target from its forecast and its thresholds. On a curve, it is not rounded to
+/// the `f32` that `write_bounds` writes.
+priv fn upper_bound(score: Score, quantiles: [f64], cell: [f32], thresholds: [f32]) -> f64 {
+    if on_curve(score) {
+        let knots: Vec<f64> = []
+        return if load_knots(cell, mut knots) { curve_bounds(score, knots, quantiles, thresholds[0].to_f64()).1 } else { std.f64.NAN }
+    }
+    let block: Vec<f32> = Vec.filled<f32>(FIELDS + 1, 0.0)
+    write_thresholds(thresholds, score is .Asymmetric, 0, 1, mut block)
+    write_bounds(score, quantiles, cell, 0, 1, mut block)
+    block[Field.Upper.index()].to_f64()
+}
+
 /// Replay the calibration in real time: the bound of an origin reads only the targets that
 /// were complete at that origin. `levels` has one level per node.
 ///
@@ -414,17 +432,17 @@ pub fn replay(f: Forecasts, truth: Panel, target: Target, levels: [f64], score: 
     check_origins(truth, f.origins)?
     if truth.count() != f.count { fail Invalid { reason: "forecasts and truth must have the same nodes" } }
     check_levels(levels, f.count)?
-    check_quantiles(f.quantiles, score)?
+    check_forecasts(f, score)?
     let n = f.origins.len()
     let depth = std.num.max(f.quantiles.len(), 1)
-    if f.points.len() != f.count * f.horizon * n * depth { fail Invalid { reason: "forecasts need a value per node, step, origin and quantile" } }
     check_method(method, levels, score)?
     let columns = check_target(target, f)?
     if method is .Censored { method: .Bellman { .. }, .. } && target is .Spans { last, .. } && !same_values(last) { fail Invalid { reason: "one plan needs the same delay for every node of a column" } }
     let seed_origins: [u64] = []
     let seeds: Vec<f32> = []
     if seed is .Some(past) {
-        check_seed(past, f, score, truth.periods)?
+        check_seed(past, f, score)?
+        if past.origins[past.origins.len() - 1] >= truth.periods { fail Invalid { reason: "the origins of a seed must be periods of the panel" } }
         check_pending(method, past.origins, f.origins)?
         seed_origins = past.origins
         seeds = seed_scores(past, f, target, columns, score)
@@ -478,7 +496,7 @@ pub fn replay(f: Forecasts, truth: Panel, target: Target, levels: [f64], score: 
             start_solo(mut solo, method, calendar[slot], levels[node], pair)
             if pair {
                 step_solo(mut solo, method, calendar[slot], 0, n, mut both.items.slice_mut(0, 2 * n))
-                write_pair(both, c, size, mut block)
+                write_thresholds(both, true, c, size, mut block)
             } else {
                 step_solo(mut solo, method, calendar[slot], 0, n, mut block[limits..limits + n])
             }
@@ -513,7 +531,7 @@ pub fn replay(f: Forecasts, truth: Panel, target: Target, levels: [f64], score: 
             for c in 0..columns {
                 let (part, at) = run.places[node * columns + c]
                 let thresholds = run.parts[part].thresholds.view_of()[at..at + tails * n]
-                if pair { write_pair(thresholds, c, size, mut block) } else { let _ = std.slice.copy_from(mut block[2 * size + c * n..2 * size + (c + 1) * n], thresholds) }
+                write_thresholds(thresholds, pair, c, size, mut block)
                 write_bounds(score, f.quantiles, centers[(node * size + c * n) * depth..(node * size + (c + 1) * n) * depth], c, size, mut block)
             }
         }

@@ -172,6 +172,34 @@ pub fn Stepper.step(mut s: Stepper, o: u64) -> Vec<f32> fails { Invalid } {
     [s.thresholds[k * n + o] for k in 0..s.thresholds.len() / n]
 }
 
+/// The steps as the bounds of a `replay`, with the truths `[N, C, O]` that gave the recorded scores.
+priv fn into_bounds(move s: Stepper, truths: [f32]) -> Bounds {
+    let count = s.book.levels.len()
+    let n = s.book.columns.origins.len()
+    let size = s.book.width * n
+    let score = s.book.score
+    let pair = score is .Asymmetric
+    let limits = tails_of(score) * n
+    let row = (if pair { FIELDS + 1 } else { FIELDS }) * size
+    let cells: Vec<f32> = Vec.filled<f32>(count * row, 0.0)
+    let depth = std.num.max(s.book.columns.quantiles.len(), 1)
+    for node in 0..count {
+        let block = cells.items.slice_mut(node * row, (node + 1) * row)
+        let _ = std.slice.copy_from(mut block[0..size], truths[node * size..(node + 1) * size])
+        let _ = std.slice.copy_from(mut block[size..2 * size], s.book.scores.view_of()[node * size..(node + 1) * size])
+        for c in 0..s.book.width {
+            let at = node * s.book.width + c
+            write_thresholds(s.thresholds.view_of()[at * limits..(at + 1) * limits], pair, c, size, mut block)
+            write_bounds(score, s.book.columns.quantiles, s.book.columns.points.view_of()[at * n * depth..(at + 1) * n * depth], c, size, mut block)
+        }
+    }
+    let points = s.book.columns.points.clone()
+    let censored = s.book.censored.clone()
+    let columns = s.book.width
+    let (_, claim) = s.finish()
+    Bounds { cells: move cells, points: move points, censored: move censored, count, columns, origins: n, claim }
+}
+
 /// All thresholds `[N, C, O]`, or `[N, C, O, 2]` with a pair of them, and their claim. A threshold is
 /// NaN at an origin without a step.
 pub fn Stepper.finish(move s: Stepper) -> (Vec<f32>, Claim) {

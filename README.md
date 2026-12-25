@@ -18,7 +18,7 @@ This branch is a rewrite of the Python library on `main`. It's early, and Blood 
 | Conformal | rolling split, also on pools of nodes, NexCP, EnbPI, SPCI, delayed ACI, DtACI, conformal PID, quantile tracking and risk control, per step or on spans of steps, with a level per node, a seed from the errors of a fit, and the guarantee of each method |
 | Scores | one-sided, symmetric or asymmetric on point forecasts, CQR and quantile curves on quantile forecasts, and the pinball loss |
 | Censored sales | Kaplan-Meier split and ACI, online risk control and Bellman conformal inference, with score scales and pools of nodes |
-| Inventory | order-up-to and projected order-up-to policies, rollouts with lost sales, backtest timelines, bootstrap intervals |
+| Inventory | order-up-to and projected order-up-to policies, rollouts with lost sales, also in a closed loop where the bounds learn from the sales that the orders allow, backtest timelines, bootstrap intervals |
 
 ```rust
 let panel = calibre.Panel.new(move series, periods, move data, move indptr, move starts, .None)?
