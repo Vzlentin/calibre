@@ -1,0 +1,56 @@
+namespace vn2
+
+const HEADER: str = "Store,Product,2021-04-12,2021-04-19"
+const SOLD: [str; 2] = ["0,126,3.0,4.0", "1,124,5.0,6.0"]
+const STOCKED: [str; 2] = ["1,124,7,8,9", "0,126,1,2,3"]
+const GROUPED: [str; 2] = ["1,124,b,c,d,e", "0,126,g,h,i,j"]
+
+/// `read_data` on files with these lines.
+priv fn data_of(header: str, sold: [str], stocked: [str], grouped: [str]) -> Data needs { std.sys.Fs } fails { std.sys.IoError, BadFile } {
+    std.sys.Fs.make_dir_all("vn2")?
+    std.sys.write_text("vn2/week_8_sales.csv", "${header}\r\n${std.text.join(sold.to_vec(), "\r\n")}\r\n")?
+    std.sys.write_text("vn2/week_0_initial_state.csv", "Store,Product,End Inventory,In Transit W+1,In Transit W+2\r\n${std.text.join(stocked.to_vec(), "\r\n")}\r\n")?
+    std.sys.write_text("vn2/week_0_master.csv", "Store,Product,ProductGroup,Division,Department,DepartmentGroup\r\n${std.text.join(grouped.to_vec(), "\r\n")}\r\n")?
+    read_data("vn2")?
+}
+
+/// True when `read_data` refuses these files.
+priv fn is_bad(header: str, sold: [str], stocked: [str], grouped: [str]) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    try {
+        let _ = data_of(header, sold, stocked, grouped)?
+        false
+    } catch {
+        BadFile { .. } => true
+        _ => ?
+    }
+}
+
+test "the rows of the three files meet by Store and Product" {
+    provide { std.sys.MemFs } {
+        let data = data_of(HEADER, SOLD, STOCKED, GROUPED)?
+        assert data.series == ["0,126", "1,124"]
+        assert data.sales == [3.0, 4.0, 5.0, 6.0]
+        assert data.on_hand == [1.0, 7.0]
+        assert data.in_transit == [2.0, 3.0, 8.0, 9.0]
+        assert data.attributes[0].values == ["0", "1"]
+        assert data.attributes[1].values == ["g", "b"]
+    }
+}
+
+test "a series that a file misses or repeats is an error" {
+    provide { std.sys.MemFs } {
+        assert is_bad(HEADER, SOLD, [STOCKED[0]], GROUPED)?
+        assert is_bad(HEADER, SOLD, STOCKED, [GROUPED[0]])?
+        assert is_bad(HEADER, SOLD, [STOCKED[0], STOCKED[1], STOCKED[0]], GROUPED)?
+        assert is_bad(HEADER, [SOLD[0], SOLD[0]], STOCKED, GROUPED)?
+    }
+}
+
+test "a short row, a column that is not a date and a skipped week are errors" {
+    provide { std.sys.MemFs } {
+        assert is_bad(HEADER, [SOLD[0], "1,124,5.0"], STOCKED, GROUPED)?
+        for header in ["Store,Product,2021-04-12,week 2", "Store,Product,2021-04-12,2021-04-26", "Product,Store,2021-04-12,2021-04-19"] {
+            assert is_bad(header, SOLD, STOCKED, GROUPED)?
+        }
+    }
+}

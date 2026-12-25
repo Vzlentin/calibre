@@ -1,0 +1,70 @@
+namespace vn2
+
+const USAGE: str = "usage: vn2.main FOLDER [ORDERS] [--setup averages|trees]"
+
+priv struct Arguments {
+    folder: str
+    /// The CSV file to write.
+    orders: Option<str>
+    setup: Setup
+}
+
+/// `.None` when they do not follow `USAGE`.
+priv fn parse_arguments(args: [str]) -> Option<Arguments> {
+    let paths: Vec<str> = []
+    let setup: Setup = .Averages
+    let i: u64 = 0
+    while i < args.len() {
+        if args[i] == "--setup" {
+            i += 1
+            if i == args.len() { return .None }
+            setup = match args[i] {
+                "averages" => .Averages
+                "trees" => .Trees
+                _ => { return .None }
+            }
+        } else if args[i].starts_with("--") {
+            return .None
+        } else {
+            paths.push(args[i].clone())
+        }
+        i += 1
+    }
+    if paths.is_empty() || paths.len() > 2 { return .None }
+    .Some(Arguments { folder: paths[0].clone(), orders: paths.get_cloned(1), setup })
+}
+
+/// The orders drive the last cost only: the weeks before it sell what was already in transit.
+priv fn report(r: calibre.RolloutResult) -> str {
+    let lines: Vec<str> = [
+        "holding          ${std.text.fmt_f64_fixed(r.total_holding_cost(), 2)}",
+        "shortage         ${std.text.fmt_f64_fixed(r.total_shortage_cost(), 2)}",
+        "total            ${std.text.fmt_f64_fixed(r.total_cost(), 2)}",
+        "from week ${LEAD_TIME + 1} on   ${std.text.fmt_f64_fixed(r.cost_from(LEAD_TIME), 2)}",
+    ]
+    "${std.text.join(lines, "\n")}\n"
+}
+
+/// `vn2.main FOLDER [ORDERS] [--setup averages|trees]`: print the cost of the orders on the CSV files
+/// of FOLDER, and write the orders to the file ORDERS.
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    provide { std.tasks.PoolTasks } { run_command(std.os.args()) }
+}
+
+/// The program on its arguments. It returns the exit status.
+pub fn run_command(words: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let .Some(args) = parse_arguments(words) else {
+        std.sys.Stdio.eprintln(USAGE)
+        return 2
+    }
+    try {
+        let done = run(args.folder, args.setup)?
+        if args.orders is .Some(path) { std.sys.write_text(path, done.to_csv())? }
+        std.sys.Stdio.write_out(report(done.rollout))?
+        0
+    } catch {
+        BadFile { path, reason } => { std.sys.Stdio.eprintln("vn2: ${path}: ${reason}"); 1 }
+        calibre.Invalid { reason } => { std.sys.Stdio.eprintln("vn2: ${reason}"); 1 }
+        std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("vn2: ${path}: ${kind}"); 1 }
+    }
+}

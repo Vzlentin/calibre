@@ -80,6 +80,34 @@ One fit and forecast of M5 takes about a minute on an M5 Pro: 23.5 million rows,
 For 98% of them, every forecast is within 2% of the mean level of the series. The average error is within 0.2% of
 that of statsforecast, above or below it with the draw of the series.
 
+## VN2, from the sales to the orders
+
+`vn2.main` runs the whole pipeline on the VN2 inventory competition, 599 series and 165 weeks. It reads the CSV files,
+forecasts every node, reconciles, bounds the demand, and places six weekly orders.
+[`vn2/pipeline.blood`](vn2/pipeline.blood) shows how to put the library together.
+
+```sh
+blood build vn2.main -o ./vn2bin
+./vn2bin ~/data/vn2                              # print the cost
+./vn2bin ~/data/vn2 orders.csv --setup trees     # also write the orders
+```
+
+Each level of the hierarchy takes one model. With `averages`, the default, it picks from window averages of 4 and 13 weeks.
+With `trees`, it can also pick a `Booster` with a Tweedie loss.
+
+| | Holding | Shortage | Total | From the third week on | Run time |
+|---|---:|---:|---:|---:|---:|
+| `averages` | 2977.20 | 2313.00 | 5290.20 | 4376.40 | 0.01 s |
+| `averages`, Python calibre | 2977.20 | 2313.00 | 5290.20 | 4376.40 | |
+| `trees` | 3343.00 | 1728.00 | 5071.00 | 4157.20 | 2.1 s |
+
+The cost covers the 8 weeks from 2024-04-15. The first two sell what was already in transit, so the orders only drive the
+cost from the third week on. The VN2 rows of `Accuracy` are that last cost too, but for other models, other
+reconcilers and a mean over 120 seeds, so they don't compare with this table.
+
+`trees` is one seed. Seeds 0 to 6 give a total between 5071 and 5093. The run time is the median of 15 runs of the whole
+program on an M5 Pro.
+
 ## Speed
 
 All of M5: 42,840 nodes, 64 origins, 28 steps, on an M5 Pro. Median of 5 runs.

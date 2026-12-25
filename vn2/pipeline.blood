@@ -1,0 +1,135 @@
+namespace vn2
+
+// The backtest: each week orders for the third week after it.
+const ORDERS: u64 = 6
+const LEAD_TIME: u64 = 2
+const REVIEW: u64 = 1
+const HORIZON: u64 = 3
+const CALIBRATION_ORIGINS: u64 = 104
+
+/// Cost of a unit in stock at the end of a week, and of a unit of lost sales.
+const HOLDING: f64 = 0.2
+const SHORTAGE: f64 = 1.0
+
+/// The attributes of the series. Each one gives a level of the hierarchy.
+const ATTRIBUTES: [str; 5] = ["Store", "ProductGroup", "Division", "Department", "DepartmentGroup"]
+
+/// Weeks of each window average.
+const WINDOWS: [u64; 2] = [4, 13]
+
+// Each level takes the model with the least error on these weeks.
+const VALIDATION_END: std.time.Date = std.time.Date { year: 2023, month: 4, day: 3 }
+const VALIDATION_WEEKS: u64 = 51
+
+/// Weeks between two fits of the trees.
+const REFIT_EVERY: u64 = 13
+
+/// The models that each level can take.
+@derive(Copy, Eq, Show)
+pub enum Setup {
+    /// The window averages.
+    Averages,
+    /// The window averages, and boosted trees that learn from every node.
+    Trees,
+}
+
+/// The orders of the six decisions and what they cost.
+pub struct Backtest {
+    /// `Store,Product` of each series.
+    pub series: Vec<str>
+    pub rollout: calibre.RolloutResult
+}
+
+/// Read the files of `folder`, forecast every node, bound the demand, and order week by week.
+///
+/// An order reads the sales up to its week. The sales after it only settle the stock.
+pub fn run(folder: str, setup: Setup) -> Backtest needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, BadFile, calibre.Invalid } {
+    let Data { series, days, sales, on_hand, in_transit, attributes } = read_data(folder)?
+    let count = series.len()
+    let weeks = days.len()
+
+    // The series and the sums of each level.
+    let bottoms = calibre.Panel.new(move series, weeks, move sales, [s * weeks for s in 0..count + 1], Vec.filled<u64>(count, 0), .None)?
+    let tree = calibre.Hierarchy.from_attributes(bottoms.series, attributes, [[a] for a in 0..ATTRIBUTES.len()], true)?
+    let truth = tree.aggregate(bottoms)?
+
+    // The last decision drives the last week of the file.
+    let line = calibre.Timeline.ending_at(weeks, std.u64.saturating_sub(weeks, 1), ORDERS, LEAD_TIME, CALIBRATION_ORIGINS, HORIZON, REVIEW)?
+    let origins = periods_of(line.origins())
+
+    // Every model forecasts every node, then each level keeps one of them.
+    let models: Vec<calibre.Forecasts> = []
+    for window in WINDOWS { models.push(calibre.Model.WindowAverage { window }.forecast(truth, origins, HORIZON)?) }
+    if setup is .Trees { models.append_move(forecast_trees(truth, days, origins)?) }
+    let choice = calibre.FrozenBestPerStratum { validation_end: validation_week(days)?, window: VALIDATION_WEEKS, eligible: .None }
+    let mixed = choice.combine(models, truth, tree.level)?
+
+    // The forecast of each group is then the sum of the forecasts of its series.
+    let fit_origins = choice.fit_origins(weeks, line.calibration().first, line.decisions().first)?
+    let history = calibre.residual_window(mixed, truth, fit_origins)?
+    let nodes = calibre.reconcile(mixed, tree, .MinTShrink { history: move history })?
+
+    // An upper bound on the demand of the week that each order covers.
+    let policy = calibre.Policy.new(.ProjectedOrderUpTo, LEAD_TIME, REVIEW, .None, true, 1)?
+    let level = calibre.critical_ratio(HOLDING, SHORTAGE)?
+    let bounds = calibre.replay(nodes, truth, policy.target(), Vec.filled<f64>(nodes.count, level), .Signed, .Pid { pid: calibre.Pid {} })?
+
+    // The policy needs the series at the decisions only: no aggregate, and no calibration origin.
+    let columns = bounds.columns
+    let steps = decided(nodes.points.view_of()[0..count * HORIZON * origins.len()], origins.len())
+    let points = decided(bounds.points.view_of()[0..count * columns * origins.len()], origins.len())
+    let uppers: Vec<f32> = []
+    for s in 0..count { uppers.append_move(decided(bounds.of(s, .Upper), origins.len())) }
+    let stepper = calibre.PolicyStepper.new(move policy, count, columns, move points, move uppers, .Some(move steps))?
+
+    let state = calibre.InventoryState.new(move on_hand, move in_transit, LEAD_TIME)?
+    let settled = periods_of(line.settled())
+    let demand = [bottoms.at(i / settled.len(), settled[i % settled.len()]) for i in 0..count * settled.len()]
+    let rollout = calibre.rollout(state, demand, HOLDING, SHORTAGE, .Some(ORDERS), mut stepper, { mut p, week, move now => p.step(week, now)? }, { mut _, _, move _, move _ => {} })?
+    Backtest { series: bottoms.series.clone(), rollout: move rollout }
+}
+
+/// One model: boosted trees with a Tweedie loss, on every node.
+priv fn forecast_trees(truth: calibre.Panel, days: [i64], origins: [u64]) -> Vec<calibre.Forecasts> needs { std.tasks.Tasks } fails { calibre.Invalid } {
+    let booster = calibre.Booster {
+        loss: .Tweedie { power: 1.3 }, trees: 100, rate: 0.05, leaves: 31, depth: 0, min_leaf: 20
+        rows: 0.8, columns: 0.8, l2: 0.0, seed: 0
+    }
+    let features = calibre.Features {
+        lags: [1, 2, 3, 4, 8, 13, 52]
+        means: [.Rolling { lag: 1, window: 4 }, .Rolling { lag: 1, window: 13 }, .Expanding { lag: 1 }]
+        dates: [.Week, .Month]
+    }
+    let forecaster = calibre.GlobalForecaster.new(calibre.GlobalSettings { features: move features, refit_every: REFIT_EVERY, dropna: false, count_targets: true })?
+    let known = calibre.Known.new(days.to_vec(), truth.count(), [])?
+    forecaster.forecast<calibre.Boosted>(truth, known, origins, HORIZON, 1, { x, y => try { [booster.fit(x, y)?] } }, { trees, x => trees.predict(x) })?
+}
+
+/// Position of the last week of the validation.
+priv fn validation_week(days: [i64]) -> u64 fails { calibre.Invalid } {
+    let end = std.time.days_from_civil(VALIDATION_END)
+    let .Some(week) = days.find_index({ day => day == end }) else { fail calibre.Invalid { reason: "the sales miss the last week of the validation" } }
+    week
+}
+
+priv fn periods_of(p: calibre.Positions) -> Vec<u64> { [p.first + i for i in 0..p.count] }
+
+/// The decisions of each row of `values [.., O]`: they are its last origins.
+priv fn decided(values: [f32], origins: u64) -> Vec<f32> {
+    [values[i / ORDERS * origins + origins - ORDERS + i % ORDERS] for i in 0..values.len() / origins * ORDERS]
+}
+
+/// The orders in the layout of `week_0_submission_template.csv`, with a column per decision.
+pub fn Backtest.to_csv(b: Backtest) -> str {
+    let r = b.rollout
+    let text = "Store,Product"
+    for d in 0..r.decisions { text.push(",${d}") }
+    text.push("\r\n")
+    for s in 0..r.count {
+        text.push(b.series[s])
+        // The policy rounds them. The periods after the decisions do not order.
+        for d in 0..r.decisions { text.push(",${r.orders[s * r.periods + d].to_u64()}") }
+        text.push("\r\n")
+    }
+    text
+}

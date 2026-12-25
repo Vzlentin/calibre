@@ -1,0 +1,7 @@
+/// The VN2 inventory competition, from the CSV files to the orders and their cost, on the Blood core.
+Package {
+    name: "vn2"
+    entry: "vn2.main"
+    caps: [.Fs, .Env, .Stdio, .Scheduler]
+    deps: [Dep { name: "calibre", caps: [] }]
+}

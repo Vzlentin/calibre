@@ -1,0 +1,111 @@
+namespace vn2
+
+const DAYS_PER_WEEK: i64 = 7
+
+/// A file that does not have the layout of the competition.
+pub struct BadFile { pub path: str, pub reason: str }
+
+/// What the files say of each series, in the order of the sales file.
+priv struct Data {
+    /// `Store,Product`
+    series: Vec<str>
+    /// First day of each week, in days since 1970-01-01.
+    days: Vec<i64>
+    /// `[S, weeks]`
+    sales: Vec<f32>
+    /// Stock before the first order, `[S]`.
+    on_hand: Vec<f32>
+    /// Units that arrive one and two weeks later, `[S, 2]`.
+    in_transit: Vec<f32>
+    /// The `ATTRIBUTES`.
+    attributes: Vec<calibre.Attribute>
+}
+
+/// A CSV file without quotes, whose first two columns are `Store` and `Product`.
+priv struct Table {
+    path: str
+    columns: Vec<str>
+    /// Cells of each row by `Store,Product`, in the order of the file.
+    rows: Map<str, Vec<str>>
+}
+
+priv fn read_table(folder: str, name: str) -> Table needs { std.sys.Fs } fails { std.sys.IoError, BadFile } {
+    let path = std.path.join(folder, name)
+    let text = std.sys.Fs.read_text(path) catch {
+        std.Malformed { .. } => fail BadFile { path: path.clone(), reason: "the file is not UTF-8" }
+        _ => ?
+    }
+    let lines = text.lines()
+    if lines.is_empty() || !lines[0].starts_with("Store,Product,") { fail BadFile { path: move path, reason: "the first columns must be Store and Product" } }
+    let columns = lines[0].split(",")
+    let rows: Map<str, Vec<str>> = Map.new()
+    for i in 1..lines.len() {
+        let cells = lines[i].split(",")
+        if cells.len() != columns.len() { fail BadFile { path: move path, reason: "line ${i + 1} has ${cells.len()} cells for ${columns.len()} columns" } }
+        let key = "${cells[0]},${cells[1]}"
+        if rows.contains(key) { fail BadFile { path: move path, reason: "line ${i + 1} repeats the series ${key}" } }
+        rows.insert(move key, move cells)
+    }
+    Table { path: move path, columns: move columns, rows: move rows }
+}
+
+/// Position of a column.
+priv fn Table.column(t: Table, name: str) -> u64 fails { BadFile } {
+    let .Some(at) = t.columns.find_index({ c => c == name }) else { fail BadFile { path: t.path.clone(), reason: "there is no column ${name}" } }
+    at
+}
+
+priv fn Table.cell(t: Table, series: str, column: u64) -> str fails { BadFile } {
+    let .Some(row) = t.rows.get_view(series) else { fail BadFile { path: t.path.clone(), reason: "there is no row for the series ${series}" } }
+    row[column].clone()
+}
+
+priv fn Table.number(t: Table, series: str, column: u64) -> f32 fails { BadFile } {
+    let text = t.cell(series, column)?
+    let x = std.num.parse_f32(text) ?? std.f32.NAN
+    if !x.is_finite() { fail BadFile { path: t.path.clone(), reason: "${t.columns[column]} of the series ${series} is not a number: ${text}" } }
+    x
+}
+
+/// First day of each week, from the columns after `Store` and `Product`.
+priv fn Table.weeks(t: Table) -> Vec<i64> fails { BadFile } {
+    let days: Vec<i64> = []
+    for c in 2..t.columns.len() {
+        let date = std.time.parse_date(t.columns[c]) catch {
+            std.Malformed { .. } => fail BadFile { path: t.path.clone(), reason: "the column ${t.columns[c]} is not a date" }
+        }
+        let day = std.time.days_from_civil(date)
+        if c > 2 && day != days[c - 3] + DAYS_PER_WEEK { fail BadFile { path: t.path.clone(), reason: "the column ${t.columns[c]} is not one week after the one before" } }
+        days.push(day)
+    }
+    days
+}
+
+/// Read the sales, then the state and the attributes of the same series.
+priv fn read_data(folder: str) -> Data needs { std.sys.Fs } fails { std.sys.IoError, BadFile } {
+    // It holds the weeks of the earlier files too.
+    let sold = read_table(folder, "week_8_sales.csv")?
+    let state = read_table(folder, "week_0_initial_state.csv")?
+    let master = read_table(folder, "week_0_master.csv")?
+
+    let series = sold.rows.keys_view().to_vec()
+    let days = sold.weeks()?
+    let stock = state.column("End Inventory")?
+    let transit = [state.column("In Transit W+1")?, state.column("In Transit W+2")?]
+    let sales: Vec<f32> = Vec.with_capacity<f32>(series.len() * days.len())
+    let on_hand: Vec<f32> = []
+    let in_transit: Vec<f32> = []
+    for s in series {
+        for c in 2..sold.columns.len() { sales.push(sold.number(s, c)?) }
+        on_hand.push(state.number(s, stock)?)
+        for c in transit { in_transit.push(state.number(s, c)?) }
+    }
+    let attributes: Vec<calibre.Attribute> = []
+    for name in ATTRIBUTES {
+        let c = master.column(name)?
+        let values: Vec<str> = []
+        for s in series { values.push(master.cell(s, c)?) }
+        attributes.push(calibre.Attribute { name: name.clone(), values: move values })
+    }
+    Data { series: move series, days: move days, sales: move sales, on_hand: move on_hand, in_transit: move in_transit, attributes: move attributes }
+}
