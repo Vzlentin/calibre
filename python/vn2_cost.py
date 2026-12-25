@@ -3,8 +3,8 @@
     python vn2_cost.py PROGRAM DATA CALIBRE            compare with results/models.json
     python vn2_cost.py PROGRAM DATA CALIBRE --write    store the numbers of PROGRAM there
 
-Calibre does the rest in both: model choice, reconciliation, bounds, orders and costs. The cost moves by 2 to 5%
-with the seed alone, so it is a mean over 30 seeds.
+Calibre does the rest in both: model choice, reconciliation, bounds, orders and costs. The cost moves by 1 to 3%
+with the seed alone, so it is a mean over 120 seeds: chance then moves the comparison by less than half of the margin.
 """
 
 import contextlib
@@ -13,6 +13,7 @@ import json
 import subprocess
 import sys
 import tempfile
+from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -25,7 +26,7 @@ from demand.config import MLForecastSpec
 from model_cases import DATES, FREQS, LOSSES, read_answers, write
 
 STORE = Path(__file__).resolve().parent.parent / "results" / "models.json"
-CONFIGS, SEEDS, MARGIN = ("ml", "ml-count"), range(30), 1.01
+CONFIGS, SEEDS, MARGIN = ("ml", "ml-count"), range(1000, 1120), 1.01
 LEAFWISE = dict(leaves=31, depth=0, min_leaf=20, l2=0.0)
 BOOSTERS = {
     "lightgbm": dict(loss="squared", power=0.0, **LEAFWISE),
@@ -119,15 +120,21 @@ def cost(config: str, seed: int, folder: str, calibre: Path) -> float:
     return float(json.loads(printed.getvalue())["report"]["loop2"]["controllable_cost"])
 
 
-def main(program: str, folder: str, calibre: str, *options: str) -> int:
-    root = Path(calibre).expanduser()
+def prepare(program: str, root: Path) -> None:
+    """Set up a process that computes costs."""
     sys.path.insert(0, str(root))
     if program != "calibre":  # the real engines, to check this file
         MLForecastSpec.build = lambda spec, *, hierarchy=None: ProgramForecaster(program, spec)
+
+
+def main(program: str, folder: str, calibre: str, *options: str) -> int:
+    root, data = Path(calibre).expanduser(), str(Path(folder).expanduser())
     found, failed = {}, False
-    for config in CONFIGS:
-        found[config] = [round(cost(config, seed, str(Path(folder).expanduser()), root), 2) for seed in SEEDS]
-        print(f"{config:9s} " + " ".join(f"{c:.0f}" for c in found[config]), flush=True)
+    with ProcessPoolExecutor(initializer=prepare, initargs=(program, root)) as pool:
+        for config in CONFIGS:
+            jobs = [pool.submit(cost, config, seed, data, root) for seed in SEEDS]
+            found[config] = [round(job.result(), 2) for job in jobs]
+            print(f"{config:9s} " + " ".join(f"{c:.0f}" for c in found[config]), flush=True)
     store = json.loads(STORE.read_text()) if STORE.exists() else {}
     if "--write" in options:
         STORE.write_text(json.dumps(store | {"vn2": found}, indent=2) + "\n")
