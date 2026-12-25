@@ -99,27 +99,45 @@ priv fn with_cell(row: str, column: u64, text: str) -> str {
     std.text.join(cells, ",")
 }
 
-test "no order reads a later sale" {
-    provide { std.sys.MemFs, std.tasks.PoolTasks } {
-        let wholes: Vec<Vec<f32>> = []
-        for setup in [Setup.Averages, Setup.Trees] {
-            tables(WEEKS).save()?
-            let whole = orders_of(vn2.run(FOLDER, setup)?.rollout)
-            let moved = false
-            for d in 0..DECISIONS {
-                tables(FIRST_ORDER + d).save()?
-                let other = orders_of(vn2.run(FOLDER, setup)?.rollout)
-                for i in 0..whole.len() {
-                    if whole[i] == other[i] { continue }
-                    if i % DECISIONS <= d { std.test.fail_msg("series ${i / DECISIONS}: decision ${i % DECISIONS} reads a sale after week ${FIRST_ORDER + d}") }
-                    moved = true
-                }
-            }
-            assert moved
-            wholes.push(move whole)
+/// Change the sales after each of the `decisions`, one at a time. Only the orders after it may move.
+priv fn check_later_sales(setup: Setup, decisions: [u64]) needs { std.sys.Fs, std.tasks.Tasks, std.test.Asserts } fails { std.sys.IoError, BadFile, calibre.Invalid } {
+    tables(WEEKS).save()?
+    let whole = orders_of(vn2.run(FOLDER, setup)?.rollout)
+    let moved = false
+    for d in decisions {
+        tables(FIRST_ORDER + d).save()?
+        let other = orders_of(vn2.run(FOLDER, setup)?.rollout)
+        for i in 0..whole.len() {
+            if whole[i] == other[i] { continue }
+            if i % DECISIONS <= d { std.test.fail_msg("series ${i / DECISIONS}: decision ${i % DECISIONS} reads a sale after week ${FIRST_ORDER + d}") }
+            moved = true
         }
-        // If the model choice never takes the trees, the check above says nothing about them.
-        assert wholes[0] != wholes[1]
+    }
+    assert moved
+}
+
+test "no order of the averages reads a later sale" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } { check_later_sales(.Averages, [0, 1, 2, 3, 4, 5])? }
+}
+
+// Each fit of the trees takes seconds, and a test has 30 of them.
+test "no order of the trees reads a later sale, decisions 0 and 1" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } { check_later_sales(.Trees, [0, 1])? }
+}
+
+test "no order of the trees reads a later sale, decisions 2 and 3" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } { check_later_sales(.Trees, [2, 3])? }
+}
+
+test "no order of the trees reads a later sale, decisions 4 and 5" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } { check_later_sales(.Trees, [4, 5])? }
+}
+
+test "the trees move the orders" {
+    // If the model choice never takes the trees, the tests above say nothing about them.
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        tables(WEEKS).save()?
+        assert orders_of(vn2.run(FOLDER, .Averages)?.rollout) != orders_of(vn2.run(FOLDER, .Trees)?.rollout)
     }
 }
 
