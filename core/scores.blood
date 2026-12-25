@@ -1,0 +1,104 @@
+// The scores and their bounds. A threshold on a curve is a probability, and the other ones have the
+// unit of the truth.
+namespace calibre
+
+/// Smallest slope of the two ends of a quantile curve, so that the curve increases.
+const LEAST_SLOPE: f64 = 1e-6
+
+/// True for a score on quantile forecasts.
+priv fn reads_quantiles(score: Score) -> bool { score is .Cqr | .UpperQuantiles | .NestedQuantiles }
+
+/// True for a score whose threshold is a probability on the quantile curve.
+priv fn on_curve(score: Score) -> bool { score is .UpperQuantiles | .NestedQuantiles }
+
+/// True for a score that never decreases when the truth increases. A censored truth is then a lower
+/// limit of the score too.
+priv fn is_monotone(score: Score) -> bool { score is .Signed | .UpperQuantiles }
+
+/// Refuse quantile levels that do not fit the score. Only a score on quantiles has some.
+priv fn check_quantiles(quantiles: [f64], score: Score) fails { Invalid } {
+    if !reads_quantiles(score) {
+        if quantiles.len() > 0 { fail Invalid { reason: "this score needs point forecasts" } }
+        return
+    }
+    if quantiles.len() < 2 { fail Invalid { reason: "this score needs forecasts of at least 2 quantiles" } }
+    if score is .Cqr && quantiles.len() != 2 { fail Invalid { reason: "this score needs a lower and an upper quantile" } }
+    for q in 0..quantiles.len() {
+        let level = quantiles[q]
+        if !(level > 0.0 && level < 1.0) || (q > 0 && level <= quantiles[q - 1]) {
+            fail Invalid { reason: "quantile levels must increase strictly between 0 and 1" }
+        }
+    }
+}
+
+/// Sort the quantiles of a forecast into `knots`. False when one is missing.
+priv fn load_knots(cell: [f32], mut knots: Vec<f64>) -> bool {
+    knots.clear()
+    for x in cell {
+        if x.is_nan() { return false }
+        knots.push(x.to_f64())
+    }
+    knots.sort()
+    true
+}
+
+/// Quantile `tau` on the curve through the knots, with straight lines between them and past both ends.
+priv fn curve_at(knots: [f64], quantiles: [f64], tau: f64) -> f64 {
+    if tau <= 0.0 { return std.f64.NEG_INFINITY }
+    if tau >= 1.0 { return std.f64.INFINITY }
+    let last = quantiles.len() - 1
+    // The segment that holds `tau`. The first one and the last one also reach past the ends.
+    let at: u64 = 0
+    while at + 1 < last && quantiles[at + 1] <= tau { at += 1 }
+    let slope = (knots[at + 1] - knots[at]) / (quantiles[at + 1] - quantiles[at])
+    if tau < quantiles[0] { return knots[0] + std.f64.max(slope, LEAST_SLOPE) * (tau - quantiles[0]) }
+    if tau > quantiles[last] { return knots[last] + std.f64.max(slope, LEAST_SLOPE) * (tau - quantiles[last]) }
+    std.f64.min(std.f64.max(knots[at] + slope * (tau - quantiles[at]), knots[at]), knots[at + 1])
+}
+
+/// Lower and upper bound on the curve at a threshold.
+priv fn curve_bounds(score: Score, knots: [f64], quantiles: [f64], threshold: f64) -> (f64, f64) {
+    if score is .UpperQuantiles { return (std.f64.NEG_INFINITY, curve_at(knots, quantiles, threshold)) }
+    if threshold <= 0.0 { return (std.f64.INFINITY, std.f64.NEG_INFINITY) }
+    (curve_at(knots, quantiles, (1.0 - threshold) / 2.0), curve_at(knots, quantiles, (1.0 + threshold) / 2.0))
+}
+
+/// Smallest threshold in `(0, 1]` whose bounds hold the truth.
+///
+/// The search runs on the bits of the threshold, which have the order of the values. So a score is at
+/// most a threshold exactly when the bounds of the threshold hold the truth.
+priv fn curve_score(score: Score, knots: [f64], quantiles: [f64], truth: f64) -> f64 {
+    let low: u64 = 0
+    let high = std.f64.to_bits(1.0)
+    while high - low > 1 {
+        let middle = low + (high - low) / 2
+        let (lower, upper) = curve_bounds(score, knots, quantiles, std.f64.from_bits(middle))
+        if lower <= truth && truth <= upper { high = middle } else { low = middle }
+    }
+    std.f64.from_bits(high)
+}
+
+/// Scores of a row of truths from the forecasts of the row. NaN without one of the two.
+priv fn score_row(score: Score, quantiles: [f64], cells: [f32], truths: [f32], mut out: [f32]) {
+    let n = out.len()
+    match score {
+        .Signed | .Asymmetric => { for o in 0..n { out[o] = truths[o] - cells[o] } }
+        .Absolute => { for o in 0..n { out[o] = std.f32.abs(truths[o] - cells[o]) } }
+        .Cqr => {
+            for o in 0..n {
+                let below = cells[2 * o] - truths[o]
+                let above = truths[o] - cells[2 * o + 1]
+                // The larger one, and NaN when one is NaN.
+                out[o] = if below.is_nan() || below > above { below } else { above }
+            }
+        }
+        .UpperQuantiles | .NestedQuantiles => {
+            let depth = quantiles.len()
+            let knots: Vec<f64> = []
+            for o in 0..n {
+                let known = !truths[o].is_nan() && load_knots(cells[o * depth..(o + 1) * depth], mut knots)
+                out[o] = if known { curve_score(score, knots, quantiles, truths[o].to_f64()).to_f32() } else { std.f32.NAN }
+            }
+        }
+    }
+}

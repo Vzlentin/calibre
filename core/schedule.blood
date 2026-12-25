@@ -1,0 +1,60 @@
+namespace calibre
+
+/// When the scores of a slice are known: the nodes of one target column that share a delay.
+///
+/// The history of a slice is its seed, then one score per origin. The seed holds the scores whose
+/// target is complete at the first origin, or all of them when it is `pending`.
+priv struct Schedule {
+    /// Periods from an origin to the end of its target.
+    delay: u64
+    seeds: u64
+    /// At origin `o`, the first `known[o]` scores of the history are known.
+    known: Vec<u64>
+    /// The same at the origin of each score of the seed.
+    seed_known: Vec<u64>
+}
+
+priv fn is_complete(origin: u64, delay: u64, now: u64) -> bool { origin < now && now - origin >= delay }
+
+/// True for origins that increase strictly.
+priv fn increasing(origins: [u64]) -> bool {
+    for i in 1..origins.len() {
+        if origins[i] <= origins[i - 1] { return false }
+    }
+    true
+}
+
+/// One schedule per distinct delay, in increasing order. A delay is at least 1. The origins of a
+/// `pending` seed are all before the first origin.
+priv fn schedules(move delays: Vec<u64>, origins: [u64], seed_origins: [u64], pending: bool) -> Vec<Schedule> {
+    delays.sort()
+    let out: Vec<Schedule> = []
+    for i in 0..delays.len() {
+        let delay = delays[i]
+        if i > 0 && delay == delays[i - 1] { continue }
+        let seeds: u64 = 0
+        while seeds < seed_origins.len() && (pending || is_complete(seed_origins[seeds], delay, origins[0])) { seeds += 1 }
+        let settled: u64 = 0
+        let seed_known: Vec<u64> = Vec.with_capacity<u64>(seeds)
+        for now in seed_origins[0..seeds] {
+            while is_complete(seed_origins[settled], delay, now) { settled += 1 }
+            seed_known.push(settled)
+        }
+        let known: Vec<u64> = Vec.with_capacity<u64>(origins.len())
+        let complete: u64 = 0
+        for now in origins {
+            while settled < seeds && is_complete(seed_origins[settled], delay, now) { settled += 1 }
+            while is_complete(origins[complete], delay, now) { complete += 1 }
+            known.push(settled + complete)
+        }
+        out.push(Schedule { delay, seeds, known: move known, seed_known: move seed_known })
+    }
+    out
+}
+
+/// Position of a delay in its schedules.
+priv fn schedule_at(all: [Schedule], delay: u64) -> u64 {
+    let at: u64 = 0
+    while all[at].delay != delay { at += 1 }
+    at
+}

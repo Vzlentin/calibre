@@ -108,7 +108,7 @@ priv fn run(move sales: Sales, out: Option<str>) -> str needs { std.tasks.Tasks,
 }
 
 @derive(Copy)
-pub enum Workload { Pipeline, Censored }
+pub enum Workload { Pipeline, Censored, Conformal }
 
 /// `PROGRAM SOURCE [KEEP] [DUMP]`: the M5 CSV folder, keep every KEEP-th series (1 is all of
 /// them), and a folder for the raw float32 outputs.
@@ -120,7 +120,7 @@ pub fn program(workload: Workload) -> u8 needs { std.sys.Fs, std.sys.Env, std.sy
     }
     let default: u64 = match workload {
         .Pipeline => 1
-        .Censored => 32
+        .Censored | .Conformal => 32
     }
     let keep = if args.len() > 1 { std.num.parse_u64(args[1]) ?? default } else { default }
     let out: Option<str> = if args.len() > 2 { .Some(args[2].clone()) } else { .None }
@@ -131,6 +131,7 @@ pub fn program(workload: Workload) -> u8 needs { std.sys.Fs, std.sys.Env, std.sy
         let report = match workload {
             .Pipeline => run(move sales, out)?
             .Censored => run_censored(move sales, out)?
+            .Conformal => run_conformal(move sales, out)?
         }
         std.sys.Stdio.write_out(report)?
         0

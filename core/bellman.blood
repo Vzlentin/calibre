@@ -14,10 +14,12 @@ priv struct Stage {
     width: Vec<f64>
     /// Cost to go after each number of misses.
     value: Vec<f64>
+    /// Quantiles of a forecast in increasing order.
+    knots: Vec<f64>
 }
 
-priv fn new_stage(method: CensoredMethod, columns: u64) -> Stage {
-    let grid = if method is .Bellman { grid, .. } { grid } else { 0 }
+priv fn new_stage(method: Calibrator, columns: u64) -> Stage {
+    let grid = if method is .Censored { method: .Bellman { grid, .. }, .. } { grid } else { 0 }
     let first = 1.0 / (grid + 1).to_f64()
     let last = grid.to_f64() / (grid + 1).to_f64()
     let step = (last - first) / (std.num.max(grid, 2) - 1).to_f64()
@@ -27,6 +29,7 @@ priv fn new_stage(method: CensoredMethod, columns: u64) -> Stage {
         tail: Vec.filled<f64>(columns * grid, 0.0)
         width: Vec.filled<f64>(columns * grid, 0.0)
         value: Vec.filled<f64>(columns + 1, 0.0)
+        knots: []
     }
 }
 
@@ -36,6 +39,25 @@ priv fn bound_width(point: f64, threshold: f64, score: Score) -> f64 {
     let upper = point + threshold
     let width = if score is .Absolute { upper - (point - threshold) } else { std.f64.max(upper - point, 0.0) }
     if point.is_finite() && width.is_finite() { width } else { 0.0 }
+}
+
+/// Widths of the bounds of a forecast at the thresholds `kappa * theta`.
+priv fn bound_widths(score: Score, quantiles: [f64], cell: [f32], kappa: f64, theta: [f64], mut knots: Vec<f64>, mut width: [f64]) {
+    let first = cell[0].to_f64()
+    let last = cell[cell.len() - 1].to_f64()
+    let known = !on_curve(score) || load_knots(cell, mut knots)
+    for g in 0..theta.len() {
+        width[g] = match score {
+            .Signed | .Absolute | .Asymmetric => bound_width(first, kappa * theta[g], score)
+            .Cqr => last + kappa * theta[g] - (first - kappa * theta[g])
+            .UpperQuantiles => if known { std.f64.max(curve_at(knots, quantiles, theta[g]) - 0.5 * (first + last), 0.0) } else { 0.0 }
+            .NestedQuantiles => {
+                let (lower, upper): (f64, f64) = if known { curve_bounds(score, knots, quantiles, theta[g]) } else { (0.0, 0.0) }
+                upper - lower
+            }
+        }
+        if !width[g].is_finite() { width[g] = 0.0 }
+    }
 }
 
 /// The candidate that starts the cheapest path over `stages` columns, from column `c`.
@@ -73,39 +95,50 @@ priv fn cheapest(mut s: Stage, c: u64, stages: u64, weight: f64, lambda: f64, al
     best
 }
 
-/// Bellman conformal inference: thresholds `[M, C, O]` of the members. The steering holds the
-/// price of a miss, lambda, and learns from column 0 only.
-priv fn plan(r: Replayed, who: Members, window: u64, score: Score, lookahead: u64, lambda_max: f64, cost_weights: [f64], mut tracks: Vec<Track>, mut s: Steering, mut stage: Stage, mut out: [f32]) {
-    let n = r.origins.len()
+/// Bellman conformal inference: thresholds `[M, C]` of the members at origin `o`. The steering holds
+/// the price of a miss, lambda, and learns from column 0 only.
+priv fn plan(r: Trajectory, who: Members, lookahead: u64, lambda_max: f64, cost_weights: [f64], o: u64, tracks: [Track], mut s: Steering, mut tally: Tally, mut stage: Stage, mut out: [f32]) {
+    let n = r.origins
     let grid = stage.probs.len()
-    for o in 0..n {
-        for c in 0..r.columns {
-            mature(mut tracks[c], mut s, r, who, window, o, c == 0)
-            if tracks[c].law.count() == 0 { continue }
-            tracks[c].law.candidates(stage.probs, mut stage.theta.items.slice_mut(c * grid, (c + 1) * grid), mut stage.tail.items.slice_mut(c * grid, (c + 1) * grid))
-        }
-        for i in 0..who.nodes.len() {
-            let node = who.nodes[i]
-            let lambda = s.state[state_of(who, i)]
-            for c in 0..r.columns {
-                let point = point_row(r, node, c)[o].to_f64()
-                let kappa = tracks[c].kappa[i * n + o]
-                for g in c * grid..(c + 1) * grid { stage.width[g] = bound_width(point, kappa * stage.theta[g], score) }
-            }
-            for c in 0..r.columns {
-                // A column counts while it and every column before it has a score.
-                let stages: u64 = 0
-                while stages < lookahead && c + stages < r.columns && tracks[c + stages].law.count() > 0 { stages += 1 }
-                let at = (i * r.columns + c) * n + o
-                if stages == 0 {
-                    out[at] = std.f32.INFINITY
-                    continue
-                }
-                let best = if lambda >= lambda_max { grid - 1 } else { cheapest(mut stage, c, stages, cost_weights[node], lambda, 1.0 - r.levels[node]) }
-                let theta = stage.theta[c * grid + best]
-                if c == 0 { s.issued[i * n + o] = theta }
-                out[at] = (tracks[c].kappa[i * n + o] * theta).to_f32()
-            }
+    for c in 0..r.columns {
+        if tracks[c].law.count() == 0 { continue }
+        let from = c * grid
+        if on_curve(r.score) {
+            let _ = std.slice.copy_from(mut stage.theta.items.slice_mut(from, from + grid), stage.probs)
+            tracks[c].law.tails(stage.probs, mut stage.tail.items.slice_mut(from, from + grid))
+        } else {
+            tracks[c].law.candidates(stage.probs, mut stage.theta.items.slice_mut(from, from + grid), mut stage.tail.items.slice_mut(from, from + grid))
         }
     }
+    for i in 0..who.nodes.len() {
+        let node = who.nodes[i]
+        let lambda = s.state[state_of(who, i)]
+        for c in 0..r.columns {
+            let from = c * grid
+            bound_widths(r.score, r.quantiles, cell_of(r, node, c, o), scale_at(tracks[c], who, n, i, o), stage.theta.view_of()[from..from + grid], mut stage.knots, mut stage.width.items.slice_mut(from, from + grid))
+        }
+        for c in 0..r.columns {
+            // A column counts while it and every column before it has a score.
+            let stages: u64 = 0
+            while stages < lookahead && c + stages < r.columns && tracks[c + stages].law.count() > 0 { stages += 1 }
+            let at = i * r.columns + c
+            if stages == 0 {
+                out[at] = std.f32.INFINITY
+                continue
+            }
+            let saturated = lambda >= lambda_max
+            tally.issued += 1
+            if saturated { tally.capped += 1 }
+            let best = if saturated { grid - 1 } else { cheapest(mut stage, c, stages, cost_weights[node], lambda, 1.0 - r.levels[node]) }
+            let theta = stage.theta[c * grid + best]
+            if c == 0 { s.issued[i * n + o] = theta }
+            out[at] = (scale_at(tracks[c], who, n, i, o) * theta).to_f32()
+        }
+    }
+}
+
+/// Scale of a member at origin `o` of `n`, after its seed.
+priv fn scale_at(t: Track, who: Members, n: u64, i: u64, o: u64) -> f64 {
+    let width = t.kappa.len() / who.nodes.len()
+    t.kappa[(i + 1) * width - n + o]
 }

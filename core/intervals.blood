@@ -44,16 +44,16 @@ pub struct Interval {
 
 /// Valid cells of a unit, and their sums in the values and in the baseline.
 @derive(Copy)
-priv struct Tally { count: u64 = 0, value: f64 = 0.0, base: f64 = 0.0 }
+priv struct UnitSum { count: u64 = 0, value: f64 = 0.0, base: f64 = 0.0 }
 
-priv fn Tally.add(mut a: Tally, b: Tally) {
+priv fn UnitSum.add(mut a: UnitSum, b: UnitSum) {
     a.count += b.count
     a.value += b.value
     a.base += b.base
 }
 
-/// The statistic of a tally with a valid cell. It is NaN for a percentage of 0.
-priv fn Tally.evaluate(t: Tally, statistic: Statistic, baseline: Option<Baseline>) -> f64 {
+/// The statistic of a sum with a valid cell. It is NaN for a percentage of 0.
+priv fn UnitSum.evaluate(t: UnitSum, statistic: Statistic, baseline: Option<Baseline>) -> f64 {
     let value = reduce_sum(t.value, t.count, statistic)
     let .Some(b) = baseline else { return value }
     let base = reduce_sum(t.base, t.count, statistic)
@@ -118,17 +118,17 @@ pub fn bootstrap_ci(
     if !(level > 0.0 && level < 1.0) { fail Invalid { reason: "a level must be strictly between 0 and 1" } }
     let timed = resample is .Time { .. }
     let (places, count) = unit_places(resample, values.len() / periods, periods)?
-    let units: Vec<Tally> = Vec.filled<Tally>(count, Tally {})
+    let units: Vec<UnitSum> = Vec.filled<UnitSum>(count, UnitSum {})
     for i in 0..values.len() {
         let value = values[i].to_f64()
         let base = if baseline is .Some(b) { b.values[i].to_f64() } else { 0.0 }
         if !value.is_finite() || !base.is_finite() { continue }
         let place = places[if timed { i % periods } else { i / periods }]
-        units[place].add(if statistic is .Rmse { Tally { count: 1, value: value * value, base: base * base } } else { Tally { count: 1, value, base } })
+        units[place].add(if statistic is .Rmse { UnitSum { count: 1, value: value * value, base: base * base } } else { UnitSum { count: 1, value, base } })
     }
     if !timed { units.retain { u => u.count > 0 } }
 
-    let total = Tally {}
+    let total = UnitSum {}
     let n_units: u64 = 0
     for u in units {
         total.add(u)
@@ -142,7 +142,7 @@ pub fn bootstrap_ci(
     let block = if resample is .Time { block_size } { block_size } else { 1 }
     let found: Vec<f64> = []
     for _ in 0..n_boot {
-        let sample = Tally {}
+        let sample = UnitSum {}
         let taken: u64 = 0
         while taken < size {
             let first = draw(size)

@@ -12,7 +12,8 @@ This branch is a rewrite of the Python library on `main`. It's early, and Blood 
 | Data | `Panel` with series of different lengths, `Hierarchy` from attributes |
 | Forecasts | `SeasonalNaive`, `WindowAverage`, combined with `ExpWeights` |
 | Reconciliation | bottom-up |
-| Conformal | rolling split and delayed ACI, one-sided or symmetric, per step or on spans of steps, with a level per node |
+| Conformal | rolling split, also on pools of nodes, NexCP, EnbPI, SPCI, delayed ACI, DtACI, conformal PID, quantile tracking and risk control, per step or on spans of steps, with a level per node, a seed from the errors of a fit, and the guarantee of each method |
+| Scores | one-sided, symmetric or asymmetric on point forecasts, CQR and quantile curves on quantile forecasts, and the pinball loss |
 | Censored sales | Kaplan-Meier split and ACI, online risk control and Bellman conformal inference, with score scales and pools of nodes |
 | Inventory | order-up-to and projected order-up-to policies, rollouts with lost sales, backtest timelines, bootstrap intervals |
 
@@ -42,6 +43,16 @@ let demand = calibre.replay(nodes, truth, week, levels, .Signed, method)?
 
 A bound only reads the targets that were complete at its origin.
 
+In production, a `Stepper` gives the same thresholds one origin at a time. A score can come late, come
+early, change, or never come. NexCP, EnbPI, SPCI and risk control only run in `replay`:
+
+```rust
+let columns = calibre.Columns { points: move points, delays: move delays, origins: move origins }
+let stepper = calibre.Stepper.new(columns, levels, .Signed, .Split { window: 28 })?
+stepper.record(j, 0, scores, censored)?   // the scores of the target of origin j, column 0
+let thresholds = stepper.step(o)?
+```
+
 ## Speed
 
 All of M5: 42,840 nodes, 64 origins, 28 steps, on an M5 Pro. Median of 5 runs.
@@ -69,8 +80,8 @@ isn't public yet.
 
 ## Next
 
-Our own models to replace the Nixtla ones: lag features, gradient boosting and ARIMA. MinT and
-conformal PID come after.
+Our own models to replace the Nixtla ones: lag features, gradient boosting and ARIMA. MinT comes
+after.
 
 ## License
 

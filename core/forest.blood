@@ -1,0 +1,238 @@
+// Sequential predictive conformal inference (Xu and Xie, 2023): a quantile forest on the last errors
+// weights the errors, and the interval is the shortest one of that law.
+//
+// The trees are those of scikit-learn. Only the leaf of the current errors counts, so each tree grows
+// only the branch to that leaf.
+namespace calibre
+
+/// Two values of a feature closer than this are equal.
+const FEATURE_GAP: f32 = 1e-7
+
+/// Training rows of each tree.
+pub enum TreeRows {
+    /// Every row once. All the trees are then the same.
+    Every,
+    /// As many rows as there are, drawn with replacement.
+    Drawn { seed: u64 },
+    /// Given rows `[trees, P]`, for each number of rows `P` from `min_train` to `window - lags`, one
+    /// after the other.
+    Given { rows: Vec<u32> },
+}
+
+/// Settings of the forest. The defaults are those of the Python calibre.
+pub struct Forest {
+    /// Last finite errors that count.
+    pub window: u64
+    /// Errors that forecast the next one.
+    pub lags: u64
+    /// Fewest training rows for a finite interval.
+    pub min_train: u64 = 20
+    /// Splits of the miss rate between the two tails.
+    pub grid: u64 = 21
+    pub trees: u64 = 100
+    /// `.None` has no limit.
+    pub depth: Option<u64> = .Some(5)
+    /// Fewest distinct training rows in a leaf.
+    pub min_leaf: u64 = 5
+    pub rows: TreeRows = .Drawn { seed: 0 }
+}
+
+priv fn check_forest(f: Forest, score: Score) fails { Invalid } {
+    check_interval(f.grid, score)?
+    if f.lags == 0 || f.min_train == 0 || f.lags >= f.window || f.min_train > f.window - f.lags {
+        fail Invalid { reason: "a forest needs a lag, a training row, and a window that holds both" }
+    }
+    if f.trees == 0 || f.min_leaf == 0 || f.depth == .Some(0) { fail Invalid { reason: "a forest needs a tree, a depth and a leaf of at least 1" } }
+    let .Given { rows } = f.rows else { return }
+    let at: u64 = 0
+    for size in f.min_train..=f.window - f.lags {
+        if size > (rows.len() - at) / f.trees { fail Invalid { reason: "the trees need more rows" } }
+        for row in rows.view_of()[at..at + f.trees * size] {
+            if row.to_u64() >= size { fail Invalid { reason: "a tree has a row outside its training set" } }
+        }
+        at += f.trees * size
+    }
+    if at != rows.len() { fail Invalid { reason: "the trees have too many rows" } }
+}
+
+/// Training rows of a node. The features of a row are the `lags` errors before the position `ends[row]`,
+/// in the order of the origins, and its target is a later error.
+priv struct Training {
+    errors: Vec<f32>
+    ends: Vec<u64>
+    targets: Vec<f64>
+    lags: u64
+}
+
+@inline
+priv fn feature_at(t: Training, end: u64, lag: u64) -> f32 { t.errors[end - t.lags + lag] }
+
+/// The rows of a history whose first `known` scores are known: the errors that were known at the origin
+/// of an error forecast it.
+priv fn training_of(scores: [f32], known: u64, window: u64, lags: u64, when: Schedule) -> Training {
+    let kept: Vec<u64> = []
+    let j = known
+    while j > 0 && kept.len() < window {
+        j -= 1
+        if scores[j].is_finite() { kept.push(j) }
+    }
+    kept.reverse()
+    let out = Training { errors: [scores[j] for j in kept], ends: [], targets: [], lags }
+    let end: u64 = 0
+    for j in kept {
+        let ready = if j < when.seeds { when.seed_known[j] } else { when.known[j - when.seeds] }
+        while end < kept.len() && kept[end] < ready { end += 1 }
+        if end >= lags {
+            out.ends.push(end)
+            out.targets.push(scores[j].to_f64())
+        }
+    }
+    out
+}
+
+/// Sums over the drawn rows of a branch: the draws, the targets and their squares.
+@derive(Copy)
+priv struct Moments { weight: f64 = 0.0, sum: f64 = 0.0, squares: f64 = 0.0 }
+
+@inline
+priv fn Moments.add(mut m: Moments, weight: f64, y: f64) {
+    m.weight += weight
+    m.sum += weight * y
+    m.squares += weight * y * y
+}
+
+priv fn Moments.minus(m: Moments, part: Moments) -> Moments { Moments { weight: m.weight - part.weight, sum: m.sum - part.sum, squares: m.squares - part.squares } }
+
+priv fn Moments.impurity(m: Moments) -> f64 { m.squares / m.weight - (m.sum / m.weight) * (m.sum / m.weight) }
+
+/// A split sends a row to the left when its feature is at most the threshold.
+@derive(Copy)
+priv struct Split { lag: u64, threshold: f64, left: Moments }
+
+/// The split with the largest drop of the variance, and the first one of a tie: the lowest lag, then
+/// the lowest threshold.
+priv fn best_split(t: Training, draws: [f64], drawn: Vec<u64>, whole: Moments, min_leaf: u64) -> Option<Split> {
+    let best: Option<Split> = .None
+    let most = std.f64.NEG_INFINITY
+    let n = drawn.len()
+    let order = drawn.clone()
+    for lag in 0..t.lags {
+        order.sort_by { a, b => feature_at(t, t.ends[a], lag).cmp(feature_at(t, t.ends[b], lag)) }
+        let left = Moments {}
+        for p in 1..n {
+            let row = order[p - 1]
+            left.add(draws[row], t.targets[row])
+            let below = feature_at(t, t.ends[row], lag)
+            let above = feature_at(t, t.ends[order[p]], lag)
+            if above <= below + FEATURE_GAP || p < min_leaf || n - p < min_leaf { continue }
+            let right = whole.minus(left)
+            let gain = left.sum * left.sum / left.weight + right.sum * right.sum / right.weight
+            if gain > most {
+                most = gain
+                best = .Some(Split { lag, threshold: below.to_f64() / 2.0 + above.to_f64() / 2.0, left })
+            }
+        }
+    }
+    best
+}
+
+/// Keep in `held` the training rows that share the leaf of the last errors. `draws` counts each row in
+/// the training set of the tree.
+priv fn keep_leaf(t: Training, f: Forest, draws: [f64], mut held: Vec<u64>) {
+    let last = t.errors.len()
+    let total: f64 = 0.0
+    let impurity: f64 = 0.0
+    let depth: u64 = 0
+    while f.depth is .None || f.depth != .Some(depth) {
+        let drawn = [row for row in held if draws[row] > 0.0]
+        let whole = Moments {}
+        for row in drawn { whole.add(draws[row], t.targets[row]) }
+        if depth == 0 {
+            total = whole.weight
+            impurity = whole.impurity()
+        }
+        if drawn.len() < 2 || drawn.len() / 2 < f.min_leaf || impurity <= std.f64.EPSILON { return }
+        let .Some(split) = best_split(t, draws, drawn, whole, f.min_leaf) else { return }
+        let right = whole.minus(split.left)
+        let gain = whole.weight / total * (impurity - right.weight / whole.weight * right.impurity() - split.left.weight / whole.weight * split.left.impurity())
+        if gain + std.f64.EPSILON < 0.0 { return }
+        let to_left = feature_at(t, last, split.lag).to_f64() <= split.threshold
+        held.retain { row => (feature_at(t, t.ends[row], split.lag).to_f64() <= split.threshold) == to_left }
+        impurity = if to_left { split.left.impurity() } else { right.impurity() }
+        depth += 1
+    }
+}
+
+/// Count the draws of each of the `size` training rows of a tree.
+priv fn draw_rows(f: Forest, tree: u64, size: u64, mut draws: Vec<f64>) {
+    draws.clear()
+    for _ in 0..size { draws.push(if f.rows is .Every { 1.0 } else { 0.0 }) }
+    match f.rows {
+        .Every => {}
+        .Drawn { seed } => {
+            let random = std.rand.seeded(std.rand.splitmix_word(seed, tree))
+            for _ in 0..size { draws[random.below(size)] += 1.0 }
+        }
+        .Given { rows } => {
+            // The smaller training sets come first.
+            let before = (size - f.min_train) * (size + f.min_train - 1) / 2
+            let from = f.trees * before + tree * size
+            for row in rows.view_of()[from..from + size] { draws[row.to_u64()] += 1.0 }
+        }
+    }
+}
+
+/// A target and its share of the law.
+@derive(Copy)
+priv struct Mass { score: f64, weight: f64 }
+
+/// Shortest interval of the targets, weighted by how often they share the leaf of the last errors.
+priv fn forest_interval(t: Training, f: Forest, level: f64) -> (f32, f32) {
+    let size = t.targets.len()
+    let shares: Vec<f64> = Vec.filled<f64>(size, 0.0)
+    let trees = if f.rows is .Every { 1 } else { f.trees }
+    let draws: Vec<f64> = []
+    let held: Vec<u64> = []
+    for tree in 0..trees {
+        draw_rows(f, tree, size, mut draws)
+        held.clear()
+        for row in 0..size { held.push(row) }
+        keep_leaf(t, f, draws, mut held)
+        // All the training rows of the leaf count, also those that the tree did not draw.
+        for row in held { shares[row] += 1.0 / held.len().to_f64() }
+    }
+    let law: Vec<Mass> = [Mass { score: t.targets[row], weight: shares[row] / trees.to_f64() } for row in 0..size if shares[row] > 0.0]
+    law.sort_by { a, b => a.score.cmp(b.score) }
+    let count = law.len()
+    let largest: f64 = 0.0
+    let equal = true
+    for x in law {
+        largest = std.f64.max(largest, x.weight)
+        if x.weight != law[0].weight { equal = false }
+    }
+    // Equal weights are a count, which has no rounding.
+    if equal { return shortest(level, f.grid) { q => law[empirical_rank(count, q) - 1].score } }
+    let sum: f64 = 0.0
+    let below: Vec<f64> = []
+    for x in law {
+        sum += x.weight / largest
+        below.push(sum)
+    }
+    shortest(level, f.grid) { q => law[std.num.min(std.slice.partition_point(below) { mass => mass / sum < q }, count - 1)].score }
+}
+
+/// Interval of the forest at every origin. It grows again only when a new score is known.
+priv fn replay_forest(s: Solo, f: Forest, when: Schedule, mut out: [f32]) {
+    let n = when.known.len()
+    for o in 0..n {
+        if o > 0 && when.known[o] == when.known[o - 1] {
+            out[o] = out[o - 1]
+            out[n + o] = out[n + o - 1]
+            continue
+        }
+        let training = training_of(s.scores, when.known[o], f.window, f.lags, when)
+        let (lower, upper) = if training.targets.len() < f.min_train { (std.f32.NEG_INFINITY, std.f32.INFINITY) } else { forest_interval(training, f, s.level) }
+        out[o] = lower
+        out[n + o] = upper
+    }
+}

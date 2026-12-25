@@ -14,7 +14,8 @@ pub enum Censoring {
 @derive(Copy)
 pub enum Scale {
     Unit,
-    /// `max(|forecast|, floor) ^ power`.
+    /// `max(|forecast|, floor) ^ power`. Quantile forecasts count with the middle of the outer two,
+    /// and a seed with `floor ^ power`.
     Forecast { power: f64, floor: f64 },
     /// Root mean square of the uncensored scores among the last `window` known origins, at least
     /// `floor`.
@@ -42,7 +43,7 @@ pub struct Law {
     pub censoring: Censoring = .KaplanMeier
 }
 
-/// Cost, from 0 to 1, of a truth above its upper bound.
+/// Cost, from 0 to 1, of a truth outside its bounds.
 @derive(Copy)
 pub enum Loss {
     /// 1 for each miss.
@@ -53,12 +54,16 @@ pub enum Loss {
     Linear { scale: f64 },
 }
 
-pub fn Loss.cost(l: Loss, upper: f64, truth: f64) -> f64 {
-    if !(truth > upper) { return 0.0 }
+pub fn Loss.cost(l: Loss, upper: f64, truth: f64) -> f64 { l.of(truth - upper) }
+
+/// Cost of a truth at this distance outside its bounds.
+@inline
+pub fn Loss.of(l: Loss, shortfall: f64) -> f64 {
+    if !(shortfall > 0.0) { return 0.0 }
     match l {
         .Miss => 1.0
-        .Exponential { rate } => -std.f64.expm1(-rate * (truth - upper))
-        .Linear { scale } => std.f64.min((truth - upper) / scale, 1.0)
+        .Exponential { rate } => -std.f64.expm1(-rate * shortfall)
+        .Linear { scale } => std.f64.min(shortfall / scale, 1.0)
     }
 }
 
@@ -76,8 +81,9 @@ priv fn check_per_node(values: [f64], count: u64) fails { Invalid } {
 /// Refuse a law that does not fit `count` nodes or the score.
 priv fn check_law(law: Law, count: u64, score: Score) fails { Invalid } {
     if law.window == 0 { fail Invalid { reason: "the window must be at least 1" } }
-    if law.censoring is .KaplanMeier && score is .Absolute {
-        fail Invalid { reason: "a censored sale is no limit of an absolute score" }
+    check_single(score)?
+    if law.censoring is .KaplanMeier && !is_monotone(score) {
+        fail Invalid { reason: "a censored sale is no limit of this score" }
     }
     let valid = match law.scale {
         .Unit => true

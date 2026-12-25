@@ -2,9 +2,16 @@ namespace m5
 
 const LAW_WINDOW: u64 = 52
 
-/// Time the calibrators for censored sales, with a day without sales as a stockout. Each time
-/// covers its `replay` call only.
-priv fn run_censored(move sales: Sales, out: Option<str>) -> str needs { std.tasks.Tasks, std.sys.Fs } fails { calibre.Invalid, std.sys.IoError } {
+/// Every node of the hierarchy, and what the calibrators read.
+priv struct Bench {
+    hierarchy: calibre.Hierarchy
+    truth: calibre.Panel
+    forecasts: calibre.Forecasts
+    level: Vec<f64>
+}
+
+/// Forecasts of 9 days, with a day without sales as a stockout.
+priv fn prepare(move sales: Sales) -> Bench needs { std.tasks.Tasks } fails { calibre.Invalid } {
     let Sales { series, attributes, values, days } = move sales
     let n = series.len()
     let stockouts: Vec<bool> = [x == 0.0 for x in values]
@@ -12,10 +19,27 @@ priv fn run_censored(move sales: Sales, out: Option<str>) -> str needs { std.tas
     let hierarchy = calibre.Hierarchy.from_attributes(panel.series, attributes, levels(), true)?
     let truth = hierarchy.aggregate(panel)?
     let forecasts = calibre.Model.WindowAverage { window: WINDOW }.forecast(truth, [FIRST_ORIGIN + o for o in 0..ORIGINS], 9)?
-    let nodes = hierarchy.count()
-    let level: Vec<f64> = Vec.filled<f64>(nodes, LEVEL)
+    let level: Vec<f64> = Vec.filled<f64>(hierarchy.count(), LEVEL)
+    Bench { hierarchy: move hierarchy, truth: move truth, forecasts: move forecasts, level: move level }
+}
+
+/// Time one `replay` call, and give its line of the report.
+priv fn timed(b: Bench, name: str, target: calibre.Target, score: calibre.Score, method: calibre.Calibrator, out: Option<str>) -> str needs { std.tasks.Tasks, std.sys.Fs } fails { calibre.Invalid, std.sys.IoError } {
+    let start = std.perf.now_ns()
+    let bounds = calibre.replay(b.forecasts, b.truth, target, b.level, score, method)?
+    let line = "    \"${name}\": ${milliseconds((std.perf.now_ns() - start).to_f64() / 1e9)}"
+    if out is .Some(dir) { dump_field(dir, name, bounds, .Threshold)? }
+    line
+}
+
+priv fn seconds_of(b: Bench, lines: Vec<str>) -> str { "{\n  \"nodes\": ${b.hierarchy.count()},\n  \"seconds\": {\n${std.text.join(lines, ",\n")}\n  }\n}\n" }
+
+/// Time the calibrators for censored sales.
+priv fn run_censored(move sales: Sales, out: Option<str>) -> str needs { std.tasks.Tasks, std.sys.Fs } fails { calibre.Invalid, std.sys.IoError } {
+    let b = prepare(move sales)?
+    let nodes = b.hierarchy.count()
     let law = calibre.Law { window: LAW_WINDOW }
-    let pooled = calibre.Law { window: LAW_WINDOW, pool: .Some(calibre.Pool { groups: hierarchy.level.clone(), weights: Vec.filled<f64>(nodes, 1.0) }) }
+    let pooled = calibre.Law { window: LAW_WINDOW, pool: .Some(calibre.Pool { groups: b.hierarchy.level.clone(), weights: Vec.filled<f64>(nodes, 1.0) }) }
     let plan: calibre.CensoredMethod = .Bellman { gamma: 0.5, lookahead: 3, grid: 41, lambda_init: 1.0, lambda_max: 20.0, cost_weights: Vec.filled<f64>(nodes, 1.0) }
     let methods: Vec<calibre.Calibrator> = [
         .Censored { law: law.clone(), method: .KmSplit { cap: false } },
@@ -27,12 +51,9 @@ priv fn run_censored(move sales: Sales, out: Option<str>) -> str needs { std.tas
     for m in 0..methods.len() {
         let name = ["km_split", "km_aci", "km_split_pooled", "bci"][m]
         let columns: u64 = if name == "bci" { 3 } else { 1 }
-        let start = std.perf.now_ns()
-        let bounds = calibre.replay(forecasts, truth, .Span { first: 1, last: 7, columns }, level, .Signed, methods[m])?
-        lines.push("    \"${name}\": ${milliseconds((std.perf.now_ns() - start).to_f64() / 1e9)}")
-        if out is .Some(dir) { dump_field(dir, name, bounds, .Threshold)? }
+        lines.push(timed(b, name, .Span { first: 1, last: 7, columns }, .Signed, methods[m], out)?)
     }
-    "{\n  \"nodes\": ${nodes},\n  \"seconds\": {\n${std.text.join(lines, ",\n")}\n  }\n}\n"
+    seconds_of(b, lines)
 }
 
 // `blood build m5.censored` needs `main` to be the only function here.

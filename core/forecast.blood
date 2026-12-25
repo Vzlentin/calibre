@@ -1,6 +1,7 @@
 namespace calibre
 
-/// Point forecasts `[S, H, O]`, origins last. NaN means no forecast.
+/// Point forecasts `[S, H, O]`, origins last. NaN means no forecast. With `quantiles`, they are
+/// forecasts of these quantiles, `[S, H, O, Q]`.
 ///
 /// Step `h` at origin `o` is the forecast for the period `origins[o] + h + 1`, from the data
 /// up to and including `origins[o]`.
@@ -9,9 +10,16 @@ pub struct Forecasts {
     pub count: u64
     pub horizon: u64
     pub origins: Vec<u64>
+    /// Levels `[Q]` in increasing order, empty for point forecasts.
+    pub quantiles: Vec<f64> = []
 }
 
-/// Forecasts `[H, O]` of series `s`.
+/// Refuse quantile forecasts: a sum or a mean of quantiles is no quantile of the sum.
+priv fn check_points(f: Forecasts) fails { Invalid } {
+    if f.quantiles.len() > 0 { fail Invalid { reason: "this step needs point forecasts" } }
+}
+
+/// Point forecasts `[H, O]` of series `s`.
 pub fn Forecasts.block(f: Forecasts, s: u64) -> [f32] {
     let size = f.horizon * f.origins.len()
     f.points.view_of()[s * size..(s + 1) * size]

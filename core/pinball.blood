@@ -1,0 +1,23 @@
+namespace calibre
+
+/// Pinball loss of a bound at the level `tau`: a unit of truth above the bound costs `tau`, and a unit
+/// below it costs `1 - tau`. NaN without one of the two.
+pub fn pinball(truth: f32, bound: f32, tau: f64) -> f64 {
+    let gap = truth.to_f64() - bound.to_f64()
+    if gap > 0.0 { tau * gap } else { (tau - 1.0) * gap }
+}
+
+/// Mean pinball loss over the cells where both values are finite, NaN when there is none.
+pub fn pinball_loss(truths: [f32], bounds: [f32], tau: f64) -> f64 fails { Invalid } {
+    if truths.len() != bounds.len() { fail Invalid { reason: "each truth needs a bound" } }
+    if !(tau > 0.0 && tau < 1.0) { fail Invalid { reason: "a level must be strictly between 0 and 1" } }
+    let sum: f64 = 0.0
+    let count: u64 = 0
+    for i in 0..truths.len() {
+        if truths[i].is_finite() && bounds[i].is_finite() {
+            sum += pinball(truths[i], bounds[i], tau)
+            count += 1
+        }
+    }
+    if count == 0 { std.f64.NAN } else { sum / count.to_f64() }
+}

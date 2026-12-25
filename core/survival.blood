@@ -38,6 +38,9 @@ pub fn Survival.count(s: Survival) -> u64 { s.entries.len() }
 
 pub fn Survival.largest(s: Survival) -> f64 { s.entries[s.entries.len() - 1].score }
 
+/// The score of a 1-based rank, without the weights and the flags.
+pub fn Survival.pick(s: Survival, rank: u64) -> f64 { s.entries[rank - 1].score }
+
 /// Give a finite score to the next `turn`.
 pub fn Survival.add(mut s: Survival, score: f64, censored: bool, weight: f64, origin: u64) {
     s.fresh.push(Entry { score, weight, origin: origin.to_u32(), censored })
@@ -140,6 +143,15 @@ pub fn Survival.candidates(s: Survival, probs: [f64], mut theta: [f64], mut tail
         let t = if at == 0 { high } else { s.jumps[at - 1] }
         while larger > 0 && s.jumps[larger - 1] <= t { larger -= 1 }
         theta[g] = t
+        tail[g] = std.f64.min(s.above[larger], 1.0)
+    }
+}
+
+/// The mass above each threshold, for thresholds in increasing order.
+pub fn Survival.tails(s: Survival, theta: [f64], mut tail: [f64]) {
+    let larger = s.jumps.len()
+    for g in 0..theta.len() {
+        while larger > 0 && s.jumps[larger - 1] <= theta[g] { larger -= 1 }
         tail[g] = std.f64.min(s.above[larger], 1.0)
     }
 }

@@ -1,0 +1,192 @@
+namespace calibre
+
+/// Forecasts of the targets of a stepper: `N` nodes, `C` columns and `O` origins.
+pub struct Columns {
+    /// Forecasts `[N, C, O]`, or `[N, C, O, Q]` with `quantiles`. NaN is no forecast.
+    pub points: Vec<f32>
+    /// Periods `[N, C]` from an origin to the end of its target, at least 1.
+    pub delays: Vec<u64>
+    pub origins: Vec<u64>
+    /// Levels `[Q]` in increasing order, empty for point forecasts.
+    pub quantiles: Vec<f64> = []
+}
+
+/// Scores `[N, C, K]` from before the first origin, and their censoring flags.
+pub struct SeedScores {
+    pub scores: Vec<f32>
+    pub censored: Vec<bool>
+    pub origins: Vec<u64>
+}
+
+/// A calibration in real time, one origin after the other.
+///
+/// `record` gives the scores of a target at any time, and again when they change. `step` gives the
+/// thresholds of the next origin. They read a score only when its target is complete, and a complete
+/// target without a recorded score has none. With the scores of a `replay`, they are its thresholds.
+///
+/// A late or changed score counts from the next step on, in the window and in the scales. It does not
+/// change the state of an online method, which learns from a score once, when its target is complete.
+/// `Recent`, `Shortest`, `Forest` and `Risk` have no steps.
+pub struct Stepper {
+    priv method: Calibrator
+    priv book: Book
+    /// One state per node and column for a method that runs alone. Empty for one that runs on teams.
+    priv solos: Vec<Solo>
+    priv law: Law
+    priv teams: Teams
+    priv states: Vec<Team>
+    priv stage: Stage
+    /// Issued thresholds `[N, C, T, O]`: the lower one, then the upper one, when a score has a pair.
+    priv thresholds: Vec<f32>
+    priv next: u64
+}
+
+/// The settings of a stepper, and the scores that it got.
+priv struct Book {
+    score: Score
+    levels: Vec<f64>
+    columns: Columns
+    /// Number of columns.
+    width: u64
+    seed: SeedScores
+    schedules: Vec<Schedule>
+    /// Schedule `[N, C]` of each node and column.
+    slots: Vec<u32>
+    /// Recorded scores and flags `[N, C, O]`.
+    scores: Vec<f32>
+    censored: Vec<bool>
+}
+
+priv fn trajectory_of(b: Book) -> Trajectory {
+    Trajectory {
+        score: b.score, quantiles: b.columns.quantiles, levels: b.levels, columns: b.width, origins: b.columns.origins.len()
+        points: b.columns.points, scores: b.scores, stride: b.width * b.columns.origins.len(), censored: b.censored
+        seeds: b.seed.scores, seed_censored: b.seed.censored, seed_width: b.seed.origins.len()
+        schedules: b.schedules, slots: b.slots
+    }
+}
+
+/// Thresholds per cell.
+priv fn tails_of(score: Score) -> u64 { if score is .Asymmetric { 2 } else { 1 } }
+
+/// Start a stepper. `levels` has one level per node.
+pub fn Stepper.new(columns: Columns, levels: [f64], score: Score, method: Calibrator, seed: Option<SeedScores> = .None) -> Stepper fails { Invalid } {
+    let count = levels.len()
+    let n = columns.origins.len()
+    if count == 0 || n == 0 || !increasing(columns.origins) { fail Invalid { reason: "a stepper needs a node, and strictly increasing origins" } }
+    check_levels(levels, count)?
+    let width = columns.delays.len() / count
+    if width == 0 || columns.delays.len() != count * width { fail Invalid { reason: "each node and column needs a delay" } }
+    if columns.delays.contains(0) { fail Invalid { reason: "a target ends at least 1 period after its origin" } }
+    check_quantiles(columns.quantiles, score)?
+    if columns.points.len() != count * width * n * std.num.max(columns.quantiles.len(), 1) {
+        fail Invalid { reason: "forecasts need a value per node, column, origin and quantile" }
+    }
+    check_method(method, levels, score)?
+    if method is .Recent { .. } | .Shortest { .. } | .Forest { .. } | .Risk { .. } { fail Invalid { reason: "only a replay takes this method" } }
+    let whole = method is .Censored { method: .Bellman { .. }, .. }
+    for at in width..columns.delays.len() {
+        if whole && columns.delays[at] != columns.delays[at - width] { fail Invalid { reason: "one plan needs the same delay for every node of a column" } }
+    }
+    let past = if seed is .Some(given) { given.clone() } else { SeedScores { scores: [], censored: [], origins: [] } }
+    let size = count * width * past.origins.len()
+    if past.scores.len() != size || past.censored.len() != size || !increasing(past.origins) {
+        fail Invalid { reason: "a seed needs a score and a flag per node, column and origin, and strictly increasing origins" }
+    }
+
+    check_pending(method, past.origins, columns.origins)?
+    let calendar = schedules(columns.delays.clone(), columns.origins, past.origins, is_pending(method))
+    let slots: Vec<u32> = [schedule_at(calendar, delay).to_u32() for delay in columns.delays]
+    let solos: Vec<Solo> = []
+    let teams = Teams { order: [], weights: [], posts: [], columns: 1, shared: false }
+    let states: Vec<Team> = []
+    let law = team_law(method)
+    if is_solo(method) {
+        for at in 0..slots.len() {
+            let seeds = calendar[slots[at].to_u64()].seeds
+            let solo = new_solo(method, seeds + n)
+            let from = at * past.origins.len()
+            let _ = std.slice.copy_from(mut solo.scores.items.slice_mut(0, seeds), past.scores.view_of()[from..from + seeds])
+            start_solo(mut solo, method, calendar[slots[at].to_u64()], levels[at / width], score is .Asymmetric)
+            solos.push(move solo)
+        }
+    } else {
+        teams = form_teams(law.pool, count, width, whole, slots, calendar.len())
+        for _ in 0..teams.posts.len() { states.push(new_team(teams.columns)) }
+    }
+    let cells = count * width * n
+    let book = Book {
+        score, levels: levels.to_vec(), columns: columns.clone(), width, seed: move past, schedules: move calendar, slots: move slots
+        scores: Vec.filled<f32>(cells, std.f32.NAN), censored: Vec.filled<bool>(cells, false)
+    }
+    for p in 0..states.len() { start_team(mut states[p], team_rule(method), trajectory_of(book), members_of(teams, teams.posts[p])) }
+    Stepper {
+        method: method.clone(), book: move book
+        solos: move solos, law: move law, teams: move teams, states: move states, stage: new_stage(method, width)
+        thresholds: Vec.filled<f32>(cells * tails_of(score), std.f32.NAN), next: 0
+    }
+}
+
+/// Give the scores and censoring flags, one per node, of the target of origin `j` in column `c`.
+pub fn Stepper.record(mut s: Stepper, j: u64, c: u64, scores: [f32], censored: [bool]) fails { Invalid } {
+    let count = s.book.levels.len()
+    let n = s.book.columns.origins.len()
+    if j >= n || c >= s.book.width { fail Invalid { reason: "this target is outside the origins or the columns" } }
+    if scores.len() != count || censored.len() != count { fail Invalid { reason: "each node needs a score and a flag" } }
+    for node in 0..count {
+        let at = node * s.book.width + c
+        s.book.scores[at * n + j] = scores[node]
+        s.book.censored[at * n + j] = censored[node]
+        if s.solos.len() > 0 {
+            let place = s.book.schedules[s.book.slots[at].to_u64()].seeds + j
+            s.solos[at].scores[place] = scores[node]
+            if place < s.solos[at].known { s.solos[at].stale = true }
+        }
+    }
+    for p in 0..s.states.len() {
+        let first = s.teams.posts[p].first
+        if c >= first && c < first + s.teams.columns { s.states[p].stale = true }
+    }
+}
+
+/// Thresholds `[N, C]` of the origin `o`, which must be the next one. For a score with a pair of them,
+/// `[N, C, 2]`, the lower one first.
+pub fn Stepper.step(mut s: Stepper, o: u64) -> Vec<f32> fails { Invalid } {
+    let n = s.book.columns.origins.len()
+    if o != s.next || o >= n { fail Invalid { reason: "the origins of a stepper come in order" } }
+    let tails = tails_of(s.book.score)
+    for at in 0..s.solos.len() {
+        step_solo(mut s.solos[at], s.method, s.book.schedules[s.book.slots[at].to_u64()], o, o + 1, mut s.thresholds.items.slice_mut(at * tails * n, (at + 1) * tails * n))
+    }
+    for p in 0..s.states.len() {
+        let who = members_of(s.teams, s.teams.posts[p])
+        let rows = who.columns * tails
+        let now: Vec<f32> = Vec.filled<f32>(who.nodes.len() * rows, 0.0)
+        step_team(mut s.states[p], team_rule(s.method), s.law, trajectory_of(s.book), who, o, mut s.stage, mut now.items.slice_mut(0, now.len()))
+        for i in 0..who.nodes.len() {
+            let to = (who.nodes[i] * s.book.width + who.first) * tails
+            for k in 0..rows { s.thresholds[(to + k) * n + o] = now[i * rows + k] }
+        }
+    }
+    s.next += 1
+    [s.thresholds[k * n + o] for k in 0..s.thresholds.len() / n]
+}
+
+/// All thresholds `[N, C, O]`, or `[N, C, O, 2]` with a pair of them, and their claim. A threshold is
+/// NaN at an origin without a step.
+pub fn Stepper.finish(move s: Stepper) -> (Vec<f32>, Claim) {
+    let slices: Vec<Tally> = Vec.filled<Tally>(s.book.width * s.book.schedules.len(), Tally {})
+    for at in 0..s.solos.len() { add_tally(mut slices[at % s.book.width * s.book.schedules.len() + s.book.slots[at].to_u64()], s.solos[at].tally) }
+    for p in 0..s.states.len() { add_tally(mut slices[slice_of(trajectory_of(s.book), s.teams, s.teams.posts[p])], s.states[p].tally) }
+    let claim = claim_of(s.method, slices, s.book.censored.contains(true))
+    let tails = tails_of(s.book.score)
+    if tails == 1 { return (move s.thresholds, claim) }
+    let n = s.book.columns.origins.len()
+    let out: Vec<f32> = Vec.with_capacity<f32>(s.thresholds.len())
+    for at in 0..s.book.levels.len() * s.book.width {
+        for o in 0..n {
+            for tail in 0..tails { out.push(s.thresholds[(at * tails + tail) * n + o]) }
+        }
+    }
+    (move out, claim)
+}

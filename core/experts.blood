@@ -1,0 +1,79 @@
+// Dynamically-tuned adaptive conformal inference (Gibbs and Candès, 2024).
+namespace calibre
+
+/// One adaptive method per gamma.
+priv struct Experts {
+    /// Miss rate that each expert aims at, and its share of the mean.
+    rates: Vec<f64>
+    weights: Vec<f64>
+    /// How fast a loss takes weight away.
+    eta: f64
+}
+
+priv fn check_experts(gammas: [f64], interval: u64, window: u64) fails { Invalid } {
+    if window == 0 { fail Invalid { reason: "the window must be at least 1" } }
+    if gammas.len() == 0 { fail Invalid { reason: "the experts need at least one gamma" } }
+    for gamma in gammas { check_step(gamma)? }
+    if interval < 2 { fail Invalid { reason: "the experts adapt over at least 2 origins" } }
+}
+
+priv fn start_experts(mut s: Solo, count: u64, interval: u64) {
+    let hit = 1.0 - s.alpha
+    let square = hit * hit * s.alpha * s.alpha
+    // The mean square loss of an expert at the target.
+    let size = std.f64.max(square * s.alpha + square * hit, 1e-12)
+    s.experts.eta = (3.0 / interval.to_f64()).sqrt() * ((std.f64.ln(count.to_f64() * interval.to_f64()) + 2.0) / size).sqrt()
+    s.experts.rates.clear()
+    s.experts.weights.clear()
+    for _ in 0..count {
+        s.experts.rates.push(s.alpha)
+        s.experts.weights.push(1.0 / count.to_f64())
+    }
+}
+
+/// Move the experts by the score of the origin `j`, whose target is now complete.
+priv fn teach(mut s: Solo, gammas: [f64], interval: u64, window: u64, when: Schedule, j: u64) {
+    let score = s.scores[when.seeds + j]
+    if !score.is_finite() { return }
+    // The window that gave the threshold of this origin.
+    let known = when.known[j]
+    let seen: u32 = 0
+    let above: u32 = 0
+    for x in s.scores.view_of()[window_start(known, window)..known] {
+        seen += if x.is_finite() { 1 } else { 0 }
+        above += if x >= score && x.is_finite() { 1 } else { 0 }
+    }
+    if seen == 0 { return }
+    // The largest miss rate whose threshold still holds the score.
+    let beta = above.to_f64() / (seen + 1).to_f64()
+    let count = gammas.len()
+    let least = std.f64.INFINITY
+    for i in 0..count { least = std.f64.min(least, tilted(beta - s.experts.rates[i], s.alpha)) }
+    let sum: f64 = 0.0
+    for i in 0..count {
+        let loss = tilted(beta - s.experts.rates[i], s.alpha) - least
+        s.experts.weights[i] = s.experts.weights[i] * std.f64.exp(std.f64.max(-s.experts.eta * loss, -500.0))
+        sum += s.experts.weights[i]
+    }
+    // Each expert keeps a small share, so that it can come back.
+    let share = 1.0 / count.to_f64()
+    let sigma = 1.0 / (2.0 * interval.to_f64())
+    for i in 0..count {
+        s.experts.weights[i] = (1.0 - sigma) * (if sum > 0.0 { s.experts.weights[i] / sum } else { share }) + sigma * share
+        let miss: f64 = if beta < s.experts.rates[i] { 1.0 } else { 0.0 }
+        s.experts.rates[i] = s.experts.rates[i] + gammas[i] * (s.alpha - miss)
+    }
+}
+
+/// Pinball loss of a miss rate that is `gap` below the best one.
+priv fn tilted(gap: f64, alpha: f64) -> f64 { alpha * gap - std.f64.min(gap, 0.0) }
+
+priv fn step_experts(mut s: Solo, gammas: [f64], interval: u64, window: u64, cap: bool, when: Schedule, from: u64, to: u64, mut out: [f32]) {
+    for o in from..to {
+        for j in std.num.max(s.known, when.seeds)..when.known[o] { teach(mut s, gammas, interval, window, when, j - when.seeds) }
+        slide_known(mut s, window, when.known[o])
+        let rate: f64 = 0.0
+        for i in 0..gammas.len() { rate += s.experts.weights[i] * s.experts.rates[i] }
+        out[o] = issue(mut s, 1.0 - rate, cap)
+    }
+}

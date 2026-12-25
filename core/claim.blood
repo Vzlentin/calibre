@@ -1,0 +1,105 @@
+namespace calibre
+
+/// What a method proves about its bounds.
+@derive(Copy, Eq)
+pub enum Regime {
+    /// Nothing: the bounds are only empirical.
+    Unproven,
+    /// The average over many origins reaches the level.
+    LongRun,
+}
+
+@derive(Copy, Eq)
+pub enum Quantity {
+    /// The true demand, also where the sales are censored.
+    Demand,
+    /// The observed series: censored sales count as demand.
+    Sales,
+}
+
+/// What the level controls.
+@derive(Copy, Eq)
+pub enum Metric { Coverage, Risk }
+
+/// The guarantee that a method claims for its bounds.
+@derive(Copy)
+pub struct Claim {
+    pub regime: Regime
+    /// A score counts only once its target is complete.
+    pub delay_aware: bool
+    /// The regime holds with these settings.
+    pub holds: bool
+    /// Share of the thresholds that a cap made finite, as the mean over the slices. For Bellman, the
+    /// share issued at the largest lambda.
+    pub capped: f64
+    pub covers: Quantity
+    pub metric: Metric
+    pub scope: Scope
+    /// The method models the censored sales.
+    pub censoring_aware: bool
+}
+
+/// Thresholds that the scores of a slice gave, and those that a cap replaced.
+@derive(Copy)
+priv struct Tally {
+    issued: u64 = 0
+    capped: u64 = 0
+    /// The slice has nodes.
+    held: bool = false
+}
+
+priv fn add_tally(mut sum: Tally, more: Tally) {
+    sum.issued += more.issued
+    sum.capped += more.capped
+    sum.held = true
+}
+
+/// Mean over the slices of the share that a cap replaced.
+priv fn capped_share(slices: [Tally]) -> f64 {
+    let sum: f64 = 0.0
+    let count: u64 = 0
+    for slice in slices {
+        if !slice.held { continue }
+        count += 1
+        if slice.issued > 0 { sum += slice.capped.to_f64() / slice.issued.to_f64() }
+    }
+    if count == 0 { 0.0 } else { sum / count.to_f64() }
+}
+
+/// The claim of a method. `flagged` tells that a target of the origins is censored.
+priv fn claim_of(method: Calibrator, slices: [Tally], flagged: bool) -> Claim {
+    let plain = Claim {
+        regime: .Unproven
+        delay_aware: true
+        holds: false
+        capped: capped_share(slices)
+        covers: if flagged { .Sales } else { .Demand }
+        metric: .Coverage
+        scope: .Node
+        censoring_aware: false
+    }
+    match method {
+        .Split { groups, .. } => Claim { scope: if groups is .Some(_) { .Pool } else { .Node }, ..plain }
+        .Recent { .. } | .Shortest { .. } | .Forest { .. } => plain
+        .Adaptive { cap, .. } | .Experts { cap, .. } => Claim { regime: .LongRun, holds: !cap, ..plain }
+        // The integral bounds the sum of the errors. Without it, nothing does.
+        .Pid { pid } => Claim { regime: .LongRun, holds: pid.ki > 0.0, ..plain }
+        .Tracker { .. } => Claim { regime: .LongRun, holds: true, ..plain }
+        .Risk { .. } => Claim { metric: .Risk, ..plain }
+        .Censored { law, method: censored } => {
+            let aware = law.censoring is .KaplanMeier
+            let modelled = Claim {
+                covers: if aware { .Demand } else { .Sales }
+                scope: if law.pool is .Some(_) { .Pool } else { .Node }
+                censoring_aware: aware
+                ..plain
+            }
+            match censored {
+                .KmSplit { .. } => modelled
+                .KmAdaptive { cap, .. } => Claim { regime: .LongRun, holds: !cap, ..modelled }
+                .Risk { .. } => Claim { regime: .LongRun, holds: true, metric: .Risk, ..modelled }
+                .Bellman { .. } => Claim { regime: .LongRun, ..modelled }
+            }
+        }
+    }
+}

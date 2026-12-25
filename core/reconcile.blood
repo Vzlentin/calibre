@@ -4,6 +4,7 @@ namespace calibre
 ///
 /// A node sums the bottoms that have a forecast. It is NaN only when none has one.
 pub fn bottom_up(f: Forecasts, h: Hierarchy) -> Forecasts needs { std.tasks.Tasks } fails { Invalid } {
+    check_points(f)?
     if f.count != h.bottoms { fail Invalid { reason: "bottom-up needs the forecasts of every bottom series" } }
     let size = f.horizon * f.origins.len()
     let missing = has_nan(f.points)

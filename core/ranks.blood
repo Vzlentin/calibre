@@ -9,6 +9,9 @@ pub fn conformal_rank(count: u64, level: f64) -> u64 {
     (level * (count + 1).to_f64() - 1e-12).ceil().to_u64()
 }
 
+/// Empirical rank `ceil(level * count)` in 1-based order, at least 1 and at most `count`.
+priv fn empirical_rank(count: u64, level: f64) -> u64 { std.num.clamp((level * count.to_f64()).ceil().to_u64(), 1, count) }
+
 /// The last scores of one row in increasing order. It slides without a new sort.
 pub struct Ranks {
     priv x: Vec<f32>
@@ -71,6 +74,12 @@ pub fn Ranks.pick(r: Ranks, rank: u64) -> f32 {
     if r.count == 0 || rank > r.count { return std.f32.INFINITY }
     if rank == 0 { std.f32.NEG_INFINITY } else { r.x[rank - 1] }
 }
+
+/// The score of a 1-based rank from the largest one down: `-inf` past the last score.
+pub fn Ranks.pick_down(r: Ranks, rank: u64) -> f32 { if rank > r.count { std.f32.NEG_INFINITY } else { r.x[r.count - rank] } }
+
+/// The score of the empirical rank of a level, `+inf` without a score.
+pub fn Ranks.empirical(r: Ranks, level: f64) -> f32 { if r.count == 0 { std.f32.INFINITY } else { r.x[empirical_rank(r.count, level) - 1] } }
 
 /// The largest score held.
 pub fn Ranks.largest(r: Ranks) -> f32 { r.x[r.count - 1] }

@@ -119,6 +119,7 @@ pub fn ExpWeights.combine(set: ExpWeights, models: [Forecasts], truth: Panel, st
     let horizon = first.horizon
     let n = first.origins.len()
     for f in models {
+        check_points(f)?
         if f.count != count || f.horizon != horizon || !f.origins.view_of().eq(first.origins) || strata.len() != count || truth.count() != count {
             fail Invalid { reason: "models, truth and strata must share the series, steps and origins" }
         }

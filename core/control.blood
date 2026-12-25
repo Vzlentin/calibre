@@ -1,0 +1,97 @@
+// Conformal risk control over a grid of thresholds (Angelopoulos et al., 2024).
+namespace calibre
+
+/// Slack on the mean cost, so that float drift cannot refuse a threshold that is exactly at the target.
+const COST_SLACK: f64 = 1e-12
+
+/// Candidate thresholds, from the tightest bounds to the widest ones.
+pub struct Grid {
+    /// Thresholds of the upper bound `[G]`, or `[N, G]` with `per_node`. A row increases.
+    pub upper: Vec<f64>
+    /// The matching thresholds of the lower bound, for a score with a pair of them. A row decreases.
+    pub lower: Vec<f64> = []
+    /// One row per node, instead of one for all.
+    pub per_node: bool = false
+}
+
+priv fn check_grid(g: Grid, count: u64, score: Score) fails { Invalid } {
+    let rows = if g.per_node { count } else { 1 }
+    let size = g.upper.len()
+    if size == 0 || size % rows != 0 { fail Invalid { reason: "a grid needs a candidate, and as many for each node" } }
+    if g.lower.len() != (if score is .Asymmetric { size } else { 0 }) { fail Invalid { reason: "a grid needs a lower candidate for each upper one with the asymmetric score, and none with another" } }
+    for at in 0..size {
+        let first = at % (size / rows) == 0
+        if !g.upper[at].is_finite() || !(first || g.upper[at] > g.upper[at - 1]) { fail Invalid { reason: "the candidates must be finite, and widen strictly" } }
+        if g.lower.len() > 0 && (!g.lower[at].is_finite() || !(first || g.lower[at] < g.lower[at - 1])) { fail Invalid { reason: "the candidates must be finite, and widen strictly" } }
+    }
+}
+
+/// The candidates of a node, and their costs `[O, G]`.
+priv struct Candidates {
+    lower: Vec<f64>
+    upper: Vec<f64>
+    costs: Vec<f64>
+}
+
+/// Bounds of one forecast in float64.
+priv fn bounds_at(score: Score, quantiles: [f64], cell: [f32], knots: [f64], lower: f64, upper: f64) -> (f64, f64) {
+    match score {
+        .Signed => (std.f64.NEG_INFINITY, cell[0].to_f64() + upper)
+        .Absolute => (cell[0].to_f64() - upper, cell[0].to_f64() + upper)
+        .Asymmetric => (cell[0].to_f64() + lower, cell[0].to_f64() + upper)
+        .Cqr => (cell[0].to_f64() - upper, cell[1].to_f64() + upper)
+        .UpperQuantiles | .NestedQuantiles => curve_bounds(score, knots, quantiles, upper)
+    }
+}
+
+/// Cost of each candidate of `node` at each origin, from the forecasts and the truths of a column.
+priv fn load_candidates(mut c: Candidates, loss: Loss, g: Grid, node: u64, count: u64, score: Score, quantiles: [f64], cells: [f32], truths: [f32]) {
+    let size = g.upper.len() / (if g.per_node { count } else { 1 })
+    let from = if g.per_node { node * size } else { 0 }
+    let depth = std.num.max(quantiles.len(), 1)
+    c.lower.clear()
+    c.upper.clear()
+    c.costs.clear()
+    for at in from..from + size {
+        c.upper.push(g.upper[at])
+        c.lower.push(if g.lower.len() > 0 { g.lower[at] } else { 0.0 })
+    }
+    let knots: Vec<f64> = []
+    for o in 0..truths.len() {
+        let cell = cells[o * depth..(o + 1) * depth]
+        let truth = truths[o].to_f64()
+        if truth.is_nan() || !load_knots(cell, mut knots) {
+            // No score: the mean leaves this origin out.
+            for _ in 0..size { c.costs.push(0.0) }
+            continue
+        }
+        for k in 0..size {
+            let (lower, upper) = bounds_at(score, quantiles, cell, knots, c.lower[k], c.upper[k])
+            c.costs.push(loss.of(std.f64.max(lower - truth, 0.0) + std.f64.max(truth - upper, 0.0)))
+        }
+    }
+}
+
+/// First candidate whose mean cost is at most the target, with one more origin of cost 1. Without one,
+/// the threshold is infinite.
+priv fn replay_risk(s: Solo, when: Schedule, mut out: [f32]) {
+    let n = when.known.len()
+    let high = out.len() - n
+    let size = s.candidates.upper.len()
+    let sums: Vec<f64> = Vec.filled<f64>(size, 0.0)
+    let count: u64 = 0
+    let known: u64 = 0
+    for o in 0..n {
+        while known < when.known[o] {
+            if s.scores[known].is_finite() {
+                for k in 0..size { sums[k] += s.candidates.costs[known * size + k] }
+                count += 1
+            }
+            known += 1
+        }
+        let most = s.alpha * (count + 1).to_f64() + COST_SLACK
+        let first = std.slice.find_index(sums) { sum => sum + 1.0 <= most }
+        out[high + o] = if first is .Some(k) { s.candidates.upper[k].to_f32() } else { std.f32.INFINITY }
+        if high > 0 { out[o] = if first is .Some(k) { s.candidates.lower[k].to_f32() } else { std.f32.NEG_INFINITY } }
+    }
+}
