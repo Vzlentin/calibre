@@ -7,6 +7,8 @@
     ./repro.py same             M5, both programs, every output value by value
     ./repro.py time             M5, alternating timed runs, written to results/
     ./repro.py censored         the calibrators for censored sales: random cases, then M5
+    ./repro.py models           the forecasting models: random cases, against calibre with LightGBM
+    ./repro.py accuracy         the boosted trees: accuracy on all of M5, then inventory cost on VN2
 
 `build` needs `blood` 0.0.22. The other steps also need `uv` and a checkout of the Python calibre
 that has `ExpWeights` and `RollingSplit` (`--calibre`), which is not public yet. It downloads the M5 files once.
@@ -36,6 +38,11 @@ M5_SHA256 = {
     "calendar.csv": "568d0fe5f41790142379698732908e4e57432c1c6396f3f59fb880a9c2b54231",
     "sales_train_evaluation.csv": "c21a519596680feb86f27a9e62f6c8b583f8be60c2c195f080ae8ca2990af2b7",
 }
+M5_SCORE_SHA256 = {
+    "sales_test_evaluation.csv": "73773250dd7f7464f7a1bf3a54874dc7fc8cbb49885cd0bf1efe09bf48fd930d",
+    "sell_prices.csv": "5c7cf045b1abbdc8d5007809c40b3682c5216075937f93e2cef01caddc4a30d9",
+}
+MODEL_EXTRAS = ("ml", "stats")
 PEAK_GB = {"python": 13.0, "blood": 3.2}
 """Peak memory of each program on all of M5. It scales with the number of series."""
 WORKLOADS = {"gate": "Seasonal naive, bottom-up, 2 split calibrations", "ensemble": "2 models, ExpWeights, bottom-up, ACI"}
@@ -49,7 +56,7 @@ def text(*command: str, cwd: Path | None = None) -> str:
 class Repro:
     def __init__(self, args: argparse.Namespace) -> None:
         self.keep, self.runs, self.cases = args.keep, args.runs, args.cases
-        self.calibre, self.data = args.calibre.expanduser(), args.data.expanduser()
+        self.calibre, self.data, self.vn2 = (path.expanduser() for path in (args.calibre, args.data, args.vn2))
         self.force = args.force
         self.env = os.environ | {"PATH": f"{Path.home()}/.blood/bin:{os.environ['PATH']}"}
         if sys.platform == "linux":
@@ -58,8 +65,10 @@ class Repro:
     def run(self, *command: object, cwd: Path = HERE) -> None:
         subprocess.run([str(c) for c in command], cwd=cwd, env=self.env, check=True)
 
-    def python(self, script: str, *args: object) -> list[str]:
-        return ["uv", "run", "--project", str(self.calibre), "--frozen", "python", str(HERE / "python" / script), *map(str, args)]
+    def python(self, script: str, *args: object, extras: tuple[str, ...] = ()) -> list[str]:
+        # The extras belong to a member of the workspace, so uv only takes them with all of its packages.
+        wanted = ["--all-packages", *(word for extra in extras for word in ("--extra", extra))] if extras else []
+        return ["uv", "run", "--project", str(self.calibre), "--frozen", *wanted, "python", str(HERE / "python" / script), *map(str, args)]
 
     def build(self) -> None:
         for step in ("check", "test", "lint"):
@@ -70,15 +79,15 @@ class Repro:
     def fuzz(self) -> None:
         self.run(*self.python("fuzz.py", HERE / "casesbin", self.cases, time.time_ns() % 2**32))
 
-    def fetch(self) -> None:
-        """Download the M5 files unless they are there, and check what they hold."""
+    def fetch(self, files: dict[str, str] = M5_SHA256) -> None:
+        """Download the M5 `files` unless they are there, and check what they hold."""
         self.data.mkdir(parents=True, exist_ok=True)
-        if any(not (self.data / name).exists() for name in M5_SHA256):
+        if any(not (self.data / name).exists() for name in files):
             print(f"downloading M5 to {self.data}")
             with urllib.request.urlopen(M5_URL) as reply, zipfile.ZipFile(io.BytesIO(reply.read())) as archive:
-                for name in M5_SHA256:
+                for name in files:
                     archive.extract(name, self.data)
-        for name, want in M5_SHA256.items():
+        for name, want in files.items():
             if hashlib.sha256((self.data / name).read_bytes()).hexdigest() != want:
                 sys.exit(f"{self.data / name} is not the M5 file of this benchmark")
 
@@ -102,6 +111,16 @@ class Repro:
             self.run(HERE / "m5censored", self.data, 32, outs["blood"])
             self.run(*self.python("compare.py", outs["python"], outs["blood"]))
         self.run(HERE / "m5censored", self.data, 1)
+
+    def models(self) -> None:
+        self.run("blood", "build", "cases.models", "-o", "./modelsbin")
+        self.run(*self.python("fuzz_models.py", HERE / "modelsbin", self.cases, time.time_ns() % 2**32, extras=MODEL_EXTRAS))
+
+    def accuracy(self) -> None:
+        self.run("blood", "build", "cases.models", "-o", "./modelsbin")
+        self.fetch(M5_SHA256 | M5_SCORE_SHA256)
+        self.run(*self.python("m5_accuracy.py", HERE / "modelsbin", self.data, extras=MODEL_EXTRAS))
+        self.run(*self.python("vn2_cost.py", HERE / "modelsbin", self.vn2, self.calibre, extras=MODEL_EXTRAS))
 
     def check_memory(self, *names: str) -> None:
         need = max(PEAK_GB[name] for name in names) / self.keep + 0.3
@@ -198,13 +217,14 @@ def slug(name: str) -> str:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("step", choices=("all", "build", "fuzz", "same", "time", "censored"))
+    parser.add_argument("step", choices=("all", "build", "fuzz", "same", "time", "censored", "models", "accuracy"))
     parser.add_argument("--keep", type=int, default=8, help="take every KEEP-th series (default 8, 1 is all of M5)")
     parser.add_argument("--runs", type=int, default=5, help="timed runs of each program")
     parser.add_argument("--cases", type=int, default=1000, help="random cases of the fuzzer")
     parser.add_argument("--calibre", type=Path, default=Path(os.environ.get("CALIBRE_PYTHON", "~/Dev/calibre")),
                         help="checkout of the Python calibre (default $CALIBRE_PYTHON)")
     parser.add_argument("--data", type=Path, default=Path("~/data/m5"))
+    parser.add_argument("--vn2", type=Path, default=Path("~/data/vn2"), help="folder with the VN2 files, as week_0_sales.csv")
     parser.add_argument("--force", action="store_true", help="run on battery or with little memory")
     args = parser.parse_args()
     if args.keep < 1 or args.runs < 1:

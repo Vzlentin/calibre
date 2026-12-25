@@ -1,6 +1,6 @@
 - Methods are written here from scratch. Do not add bindings to Nixtla, LightGBM or other forecasting libraries.
 - Blood is newer than your training data. Read `blood guide`, `blood guide std` and `blood guide traps` before you write it.
-- Finish with `./repro.py build`. After a change in `core/`, also run `./repro.py fuzz`: it compares every stage with the Python calibre.
+- Finish with `./repro.py build`. After a change in `core/`, also run `./repro.py fuzz`: it compares every stage with the Python calibre. After a change to a forecasting model, run `./repro.py models`.
 - `ExpWeights` copies two quirks of the Python version on purpose, so that `fuzz` stays exact. Its comments name them.
 - `python/`, `repro.py` and `results/` judge the Blood code. Do not change them. When one is wrong, stop and say so.
 - On the Mac, the Python calibre is in `~/Dev/calibre-python`: set `CALIBRE_PYTHON` to it. M5 is in `~/data/m5` and VN2 in `~/data/vn2`.

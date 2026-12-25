@@ -57,8 +57,8 @@ isn't public yet.
 
 ## Next
 
-Kaplan-Meier and Bellman conformal inference for censored sales, then our own models to replace the
-Nixtla ones, starting with gradient boosting. MinT, conformal PID and ordering policies come after.
+Our own models to replace the Nixtla ones: lag features, gradient boosting and ARIMA. Then Kaplan-Meier and
+Bellman conformal inference for censored sales. MinT, conformal PID and ordering policies come after.
 
 ## License
 
