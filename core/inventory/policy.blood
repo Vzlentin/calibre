@@ -27,7 +27,9 @@ pub trait Policy {
         let plan = plan_of(forecasts, bounds, origin..origin + 1)?
         let now = outlook_at(plan, 0)
         check_state(state, p.lead_time(), now)?
-        p.act(now, state)?
+        let placed = p.act(now, state)?
+        check_orders(placed, state.count())?
+        placed
     }
 }
 
@@ -58,6 +60,12 @@ pub struct OrderResult {
     pub orders: Vec<f32>
     /// True where the order does not follow the bound: it was `+inf` or NaN, or the order was above the maximum.
     pub capped: Vec<bool>
+}
+
+/// Refuse the orders of a policy that are not one unit count per series.
+priv fn check_orders(placed: OrderResult, series: u64) fails { Invalid } {
+    if placed.orders.len() != series || !all_units(placed.orders) { fail Invalid { reason: "each series needs an order that is finite and at least 0" } }
+    if placed.capped.len() != series { fail Invalid { reason: "each order needs a capped flag" } }
 }
 
 /// What a policy reads at the origins that order.

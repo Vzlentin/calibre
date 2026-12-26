@@ -123,8 +123,7 @@ pub fn rollout<O: OrderStepper>(initial: InventoryState, mut orders: O, demand: 
         } else {
             OrderResult { orders: Vec.filled<f32>(n, 0.0), capped: Vec.filled<bool>(n, false) }
         }
-        if placed.orders.len() != n || !all_units(placed.orders) { fail Invalid { reason: "each series needs an order that is finite and at least 0" } }
-        if placed.capped.len() != n { fail Invalid { reason: "each order needs a capped flag" } }
+        check_orders(placed, n)?
         settle(mut out, t, placed, demand, costs)
         orders.record(t, [out.sales[s * periods + t] for s in 0..n], out.final_state)?
     }

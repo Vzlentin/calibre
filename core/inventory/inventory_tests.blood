@@ -910,6 +910,41 @@ test "a policy reads each step of its origin, on a target with other steps for e
     }
 }
 
+/// A policy that gives these orders, whatever it reads.
+priv struct TheseOrders { orders: Vec<f32>, flags: u64 }
+
+impl Policy for TheseOrders {
+    fn lead_time(p: Self) -> u64 { 0 }
+
+    fn review(p: Self) -> u64 { 1 }
+
+    fn target(p: Self) -> Target { .Step }
+
+    fn act(p: Self, now: Outlook, state: InventoryState) -> OrderResult fails { Invalid } {
+        OrderResult { orders: p.orders.clone(), capped: Vec.filled<bool>(p.flags, false) }
+    }
+}
+
+test "a live order refuses what a rollout refuses" {
+    provide { std.tasks.PoolTasks } {
+        let forecasts = steps_of([1.0, 1.0], 2, 1)
+        let bounds = replay(forecasts, RollingSplit {}, Panel.complete(["a", "b"], [0.0, 0.0])?, target: .Step, level: [0.5])?
+        let state = InventoryState.new([0.0, 0.0], [])?
+        assert TheseOrders { orders: [0.0, 3.0], flags: 2 }.order(forecasts, bounds, 0, state)?.orders == [0.0, 3.0]
+        let bad: Vec<TheseOrders> = [
+            TheseOrders { orders: [0.0, std.f32.NAN], flags: 2 }
+            TheseOrders { orders: [std.f32.INFINITY, 0.0], flags: 2 }
+            TheseOrders { orders: [0.0, -1.0], flags: 2 }
+            TheseOrders { orders: [1.0], flags: 2 }
+            TheseOrders { orders: [1.0, 1.0, 1.0], flags: 2 }
+            TheseOrders { orders: [1.0, 1.0], flags: 1 }
+        ]
+        for i in 0..bad.len() {
+            if (try bad[i].order(forecasts, bounds, 0, state)).is_ok() { std.test.fail_msg("the bad orders $i are accepted") }
+        }
+    }
+}
+
 /// True when a closed loop of 2 series takes the policy.
 priv fn loops<P: Policy>(move policy: P) -> bool needs { std.tasks.Tasks } fails { Invalid } {
     let state = InventoryState.new([3.0, 0.0], Vec.filled<f32>(2 * policy.lead_time(), 1.0))?
