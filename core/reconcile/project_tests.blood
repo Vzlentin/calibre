@@ -15,7 +15,7 @@ test "a reconciler moves the nodes by the least weighted squares, also over seve
         let h = rings()
         let f = Forecasts { points: [((i * 37) % 101).to_f32() for i in 0..h.count() * 3], count: h.count(), horizon: 3, origins: [0] }
         for structural in [false, true] {
-            let nodes = reconcile(f, h, if structural { .WlsStruct } else { .Ols })?
+            let nodes = if structural { reconcile(f, WlsStruct {}, h)? } else { reconcile(f, Ols {}, h)? }
             // At the minimum, the weighted moves of the nodes that hold a series sum to 0.
             for i in 0..3u64 {
                 let sums = Vec.filled<f64>(h.bottoms, 0.0)
@@ -41,7 +41,6 @@ test "a projection returns the coherent part of its forecasts, over several tile
         }
         let history = one_step(errors, count)?
         for shrunk in [false, true] {
-            let method: Reconciler = if shrunk { .MinTShrink { history: history.clone() } } else { .Ols }
             let w = if shrunk { shrunk_covariance(history)? } else { diagonal_covariance(Vec.filled<f64>(count, 1.0)) }
             assert shrunk == (w.columns > 0)
             // The projection removes a move `W C' u`, so the answer is the coherent part.
@@ -68,7 +67,7 @@ test "a projection returns the coherent part of its forecasts, over several tile
                 }
             }
             let f = Forecasts { points: move points, count, horizon: 1, origins: [o for o in 0..columns] }
-            let nodes = reconcile(f, h, method)?
+            let nodes = if shrunk { reconcile(f, MinTShrink { errors: history.clone() }, h)? } else { reconcile(f, Ols {}, h)? }
             for at in 0..whole.len() { assert std.f32.abs(nodes.points[at] - whole[at]) <= 0.01 }
         }
     }
@@ -79,12 +78,12 @@ test "bottom-up loses a missing error for the nodes above it, and a projection f
         let h = tree([[0], [1], [2], [0, 1], [0, 1, 2]], 3)
         let none = std.f32.NAN
         let e = FitErrors { errors: [1.0, none, 2.0, 5.0, 4.0, 6.0, 3.0, 7.0, 7.0, 11.0], count: 5, horizon: 1, origins: [4, 5] }
-        let summed = bottom_up_errors(e, h)?
+        let summed = fit_reconciler(BottomUp {}, h)?.reconcile_errors(e)?
         for (node, known) in [(0u64, false), (1u64, true), (2u64, true), (3u64, false), (4u64, false)] {
             assert summed.errors[node * 2].is_finite()
             assert summed.errors[node * 2 + 1].is_finite() == known
         }
-        let projected = Reconciler.Ols.fit(h)?.reconcile_errors(e)?
+        let projected = fit_reconciler(Ols {}, h)?.reconcile_errors(e)?
         assert projected.origins == [4, 5]
         // The first column is coherent.
         for node in 0..5u64 {
@@ -92,8 +91,8 @@ test "bottom-up loses a missing error for the nodes above it, and a projection f
             assert projected.errors[node * 2 + 1].is_nan()
         }
         let short = FitErrors { errors: [1.0, 2.0], count: 2, horizon: 1, origins: [4] }
-        assert (try bottom_up_errors(short, h)).is_err()
-        assert (try Reconciler.Ols.fit(h)?.reconcile_errors(short)).is_err()
+        assert (try fit_reconciler(BottomUp {}, h)?.reconcile_errors(short)).is_err()
+        assert (try fit_reconciler(Ols {}, h)?.reconcile_errors(short)).is_err()
     }
 }
 
@@ -102,7 +101,7 @@ test "bottom-up takes the series or the nodes, and nothing else" {
         let h = tree([[0], [1], [0, 1]], 2)
         for (count, valid) in [(1u64, false), (2u64, true), (3u64, true), (4u64, false)] {
             let f = Forecasts { points: Vec.filled<f32>(count, 2.0), count, horizon: 1, origins: [0] }
-            assert (try bottom_up(f, h)).is_ok() == valid
+            assert (try reconcile(f, BottomUp {}, h)).is_ok() == valid
         }
     }
 }

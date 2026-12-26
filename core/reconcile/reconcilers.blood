@@ -1,0 +1,46 @@
+namespace calibre
+
+/// Each group is the sum of the forecasts of its series that have one.
+@derive(Copy)
+pub struct BottomUp {}
+
+impl Reconciler for BottomUp {
+    fn spread(r: Self, tree: Hierarchy) -> Spread fails { Invalid } { .SeriesOnly }
+}
+
+/// Every node counts the same.
+@derive(Copy)
+pub struct Ols {}
+
+impl Reconciler for Ols {
+    fn spread(r: Self, tree: Hierarchy) -> Spread fails { Invalid } { .Variances(Vec.filled<f64>(tree.count(), 1.0)) }
+}
+
+/// The variance of a node is the number of its series.
+@derive(Copy)
+pub struct WlsStruct {}
+
+impl Reconciler for WlsStruct {
+    fn spread(r: Self, tree: Hierarchy) -> Spread fails { Invalid } { .Variances([tree.children(node).len().to_f64() for node in 0..tree.count()]) }
+}
+
+/// The variance of a node is the mean square of its known errors, from `one_step_errors`.
+pub struct WlsVar { pub errors: FitErrors }
+
+impl Reconciler for WlsVar {
+    fn spread(r: Self, tree: Hierarchy) -> Spread fails { Invalid } {
+        check_history(r.errors, tree.count())?
+        .Variances(mean_squares(r.errors)?)
+    }
+}
+
+/// The covariance of the errors, from `one_step_errors`, shrunk as Schafer and Strimmer do. It needs two
+/// periods where every node has an error.
+///
+/// It refuses some histories that are almost one single error up to scale, which the Python version
+/// answers: the variances that decide the result are then too small for float64.
+pub struct MinTShrink { pub errors: FitErrors }
+
+impl Reconciler for MinTShrink {
+    fn spread(r: Self, tree: Hierarchy) -> Spread fails { Invalid } { .Shrunk(r.errors.clone()) }
+}

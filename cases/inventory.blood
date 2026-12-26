@@ -176,7 +176,7 @@ priv fn run_interval(mut w: Words, mut out: std.bytes.Bytes) fails { calibre.Inv
         _ => .Time { block_size }
     }
     let at: u64 = 0
-    let r = calibre.bootstrap_ci(values, periods, baseline, statistic, resample, n_boot, level, { _ =>
+    let r = calibre.bootstrap_ci(values, periods, calibre.BootstrapOptions { statistic, resample: move resample, baseline: move baseline, n_boot, level }, { _ =>
         at += 1
         draws[at - 1]
     })?
@@ -194,7 +194,7 @@ priv fn run_vn2(mut w: Words, mut out: std.bytes.Bytes) needs { std.tasks.Tasks 
     let count = bottoms.count()
     let codes = w.counts()
     let windows = w.counts()
-    let choice = calibre.FrozenBestPerStratum { validation_end: w.count(), window: w.count(), eligible: .None }
+    let choice = calibre.FrozenBestPerStratum { validation_end: w.count(), window: w.count() }
     let first_order = w.count()
     let orders = w.count()
     let calibration_origins = w.count()
@@ -208,12 +208,12 @@ priv fn run_vn2(mut w: Words, mut out: std.bytes.Bytes) needs { std.tasks.Tasks 
     let span = line.origins()
     let origins = [span.first + o for o in 0..span.count]
     let attributes = [calibre.Attribute { name: "a$a", values: ["v${100000 + codes[a * count + i]}" for i in 0..count] } for a in 0..codes.len() / count]
-    let tree = calibre.Hierarchy.from_attributes(bottoms.series, attributes, [[a] for a in 0..attributes.len()], true)?
+    let tree = calibre.Hierarchy.from_attributes(bottoms.series, attributes)?
     let truth = tree.aggregate(bottoms)?
-    let models = [calibre.Model.WindowAverage { window }.forecast(truth, origins, horizon)? for window in windows]
-    let mixed = choice.combine(models, truth, tree.level)?
-    let history = calibre.residual_window(mixed, truth, choice.fit_origins(truth.periods, span.first, first_order)?)?
-    let nodes = calibre.reconcile(mixed, tree, .MinTShrink { history: move history })?
+    let models = [calibre.forecast(truth, calibre.WindowAverage { window }, origins, horizon)? for window in windows]
+    let mixed = calibre.combine(models, choice, truth, tree.level)?
+    let errors = calibre.one_step_errors(mixed, truth, choice.fit_origins(truth.periods, span.first..first_order)?)?
+    let nodes = calibre.reconcile(mixed, calibre.MinTShrink { errors: move errors }, tree)?
     let level = calibre.critical_ratio(stock.holding, stock.shortage)?
     let bounds = calibre.replay(nodes, truth, policy.target(), Vec.filled<f64>(nodes.count, level), score_of(s), method_of(s))?
 

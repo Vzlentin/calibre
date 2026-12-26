@@ -1,0 +1,186 @@
+namespace calibre
+
+/// Forecasts `[S, H, O]` of `count` series, or `[S, H, O, Q]` with `quantiles`. NaN is no forecast.
+///
+/// Step `h`, from 1, at origin `o` is for the period `origins[o] + h`.
+@derive(bind.Pack)
+pub struct Forecasts {
+    pub points: Vec<f32>
+    pub count: u64
+    pub horizon: u64
+    pub origins: Vec<u64>
+    /// Levels `[Q]` in increasing order, empty for point forecasts.
+    pub quantiles: Vec<f64> = []
+}
+
+/// Values of a cell: one per quantile, or the point.
+priv fn depth_of(quantiles: [f64]) -> u64 { std.num.max(quantiles.len(), 1) }
+
+/// Refuse quantile forecasts: a sum or a mean of quantiles is no quantile of the sum.
+priv fn check_points(f: Forecasts) fails { Invalid } {
+    if !f.quantiles.is_empty() { fail Invalid { reason: "this step needs point forecasts" } }
+}
+
+/// Point forecasts `[H, O]` of series `s`.
+priv fn block_of(f: Forecasts, s: u64) -> [f32] {
+    let size = f.horizon * f.origins.len()
+    f.points.view_of()[s * size..(s + 1) * size]
+}
+
+/// Refuse forecasts whose fields do not fit together.
+priv fn check_shape(f: Forecasts) fails { Invalid } {
+    let size = try {
+        std.u64.checked_mul(std.u64.checked_mul(std.u64.checked_mul(f.count, f.horizon)?, f.origins.len())?, depth_of(f.quantiles))?
+    } catch { std.Overflow { .. } => fail Invalid { reason: "the forecasts have too many series or steps" } }
+    if f.points.len() != size { fail Invalid { reason: "forecasts need a value for each series, step, origin and quantile" } }
+    if !is_increasing(f.origins) { fail Invalid { reason: "the origins of forecasts must be strictly increasing" } }
+    for level in f.quantiles { check_level(level)? }
+    if !is_increasing(f.quantiles) { fail Invalid { reason: "the quantiles of forecasts must be strictly increasing" } }
+}
+
+/// Add the forecasts of later origins. A live run adds one origin per period.
+pub fn Forecasts.append(mut f: Forecasts, later: Forecasts) fails { Invalid } {
+    check_shape(f)?
+    check_shape(later)?
+    if later.count != f.count || later.horizon != f.horizon || later.quantiles != f.quantiles {
+        fail Invalid { reason: "later forecasts need the same series, steps and quantiles" }
+    }
+    if later.origins.is_empty() { fail Invalid { reason: "later forecasts need an origin" } }
+    if !f.origins.is_empty() && later.origins[0] <= f.origins[f.origins.len() - 1] { fail Invalid { reason: "an origin must come after those that already have forecasts" } }
+    let old = f.origins.len() * depth_of(f.quantiles)
+    let new = later.origins.len() * depth_of(f.quantiles)
+    let points = Vec.with_capacity<f32>(f.points.len() + later.points.len())
+    for row in 0..f.count * f.horizon {
+        for x in f.points.view_of()[row * old..(row + 1) * old] { points.push(x) }
+        for x in later.points.view_of()[row * new..(row + 1) * new] { points.push(x) }
+    }
+    f.points = move points
+    f.origins.append_copy(later.origins)
+}
+
+/// First bytes of saved forecasts, and the version of their layout.
+priv const MAGIC: [u8; 7] = b"calibre"
+priv const VERSION: u8 = 1
+
+/// The forecasts as bytes, to keep them until the next period.
+pub fn Forecasts.to_bytes(f: Forecasts) -> Vec<u8> {
+    let out = MAGIC.to_vec()
+    out.push(VERSION)
+    f.pack(mut out.items)
+    out
+}
+
+/// Read what `to_bytes` wrote. Other bytes are refused, and so are forecasts whose fields do not fit together.
+pub fn Forecasts.from_bytes(bytes: [u8]) -> Forecasts fails { Invalid } {
+    let f = try {
+        let r = bind.reader_with_limit(bytes, std.u64.MAX)?
+        bind.expect_header(bytes, mut r, MAGIC, VERSION)?
+        let read: Forecasts = bind.Pack.unpack(bytes, mut r)?
+        bind.finished(bytes, r)?
+        read
+    } catch {
+        bind.TooLarge { .. } | std.Malformed { .. } => fail Invalid { reason: "these bytes are not saved forecasts" }
+    }
+    check_shape(f)?
+    f
+}
+
+/// Errors `truth - forecast` `[S, H, O]` of forecasts that their fit has not seen, NaN when unknown.
+///
+/// `FitErrors.new` is the only way in, so every other function trusts the shape.
+pub struct FitErrors {
+    pub errors: Vec<f32>
+    priv count: u64
+    priv horizon: u64
+    pub origins: Vec<u64>
+}
+
+pub fn FitErrors.new(move errors: Vec<f32>, count: u64, horizon: u64, move origins: Vec<u64>) -> FitErrors fails { Invalid } {
+    if errors.is_empty() || errors.len() != count * horizon * origins.len() { fail Invalid { reason: "the errors need a value for each series, step and origin" } }
+    if !is_increasing(origins) { fail Invalid { reason: "the origins of the errors must be strictly increasing" } }
+    for x in errors {
+        if x.is_infinite() { fail Invalid { reason: "an error is finite, or NaN when it is unknown" } }
+    }
+    FitErrors { errors: move errors, count, horizon, origins: move origins }
+}
+
+/// Turn each infinite value into an unknown one.
+priv fn keep_finite(mut errors: Vec<f32>) {
+    for x in mut errors { x = if x.is_finite() { x } else { std.f32.NAN } }
+}
+
+/// Errors of the first step at `origins`. They are the history of `WlsVar` and `MinTShrink`.
+///
+/// Give origins from before the first decision: the error of an origin reads the next period. A series
+/// counts as 0 outside its history, as in `Hierarchy.aggregate`.
+pub fn one_step_errors(f: Forecasts, truth: Panel, origins: [u64]) -> FitErrors needs { std.tasks.Tasks } fails { Invalid } {
+    check_points(f)?
+    check_origins(truth, origins)?
+    if f.count != truth.count() { fail Invalid { reason: "the forecasts and the truth must have the same series" } }
+    let columns = find_origins(f, origins)?
+    for origin in origins {
+        if origin + 1 >= truth.periods { fail Invalid { reason: "the target of an error must be a period of the panel" } }
+    }
+    let t = origins.len()
+    let out = Vec.filled<f32>(f.count * t, 0.0)
+    std.tasks.par_for_chunks_mut(mut out, t) { s, mut row =>
+        let points = block_of(f, s)
+        for i in 0..t {
+            let value = truth.at(s, origins[i] + 1)
+            row[i] = (if value.is_nan() { 0.0 } else { value }) - points[columns[i]]
+        }
+    }
+    keep_finite(mut out)
+    FitErrors { errors: move out, count: f.count, horizon: 1, origins: origins.to_vec() }
+}
+
+/// Position of each origin in those of the forecasts.
+priv fn find_origins(f: Forecasts, origins: [u64]) -> Vec<u64> fails { Invalid } {
+    let out: Vec<u64> = []
+    for origin in origins {
+        let at = std.slice.partition_point(f.origins) { x => x < origin }
+        if at == f.origins.len() || f.origins[at] != origin { fail Invalid { reason: "the forecasts miss an origin" } }
+        out.push(at)
+    }
+    out
+}
+
+/// Errors `[S, H, O]` of the model that each series has in `selected`, on the origins of all these models.
+///
+/// `errors` has one entry per model. A series without a model has no known error. The result is `.None` when
+/// a selected model has no errors.
+pub fn selected_errors(errors: [Option<FitErrors>], selected: [Option<u64>]) -> Option<FitErrors> fails { Invalid } {
+    let used = Vec.filled<bool>(errors.len(), false)
+    for choice in selected {
+        if choice is .Some(m) {
+            if m >= errors.len() { fail Invalid { reason: "each model needs an entry in the errors" } }
+            used[m] = true
+        }
+    }
+    let horizon: u64 = 0
+    let origins: Vec<u64> = []
+    for m in 0..errors.len() {
+        if !used[m] { continue }
+        let .Some(e) = errors[m] else { return .None }
+        if e.count != selected.len() || (horizon > 0 && e.horizon != horizon) { fail Invalid { reason: "the errors must share the series and the steps" } }
+        horizon = e.horizon
+        origins.append_copy(e.origins)
+    }
+    if horizon == 0 { return .None }
+    origins.sort()
+    origins.dedup()
+    let k = origins.len()
+    let out = Vec.filled<f32>(selected.len() * horizon * k, std.f32.NAN)
+    for m in 0..errors.len() {
+        if !used[m] { continue }
+        let .Some(e) = errors[m] else { continue }
+        let places = [std.slice.partition_point(origins) { x => x < origin } for origin in e.origins]
+        for s in 0..selected.len() {
+            if selected[s] != .Some(m) { continue }
+            for h in 0..horizon {
+                for i in 0..places.len() { out[(s * horizon + h) * k + places[i]] = e.errors[(s * horizon + h) * places.len() + i] }
+            }
+        }
+    }
+    .Some(FitErrors { errors: move out, count: selected.len(), horizon, origins: move origins })
+}

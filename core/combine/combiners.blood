@@ -1,0 +1,155 @@
+namespace calibre
+
+/// Exponential weights: each model weighs `exp(-eta * loss / mean loss)`.
+@derive(Copy)
+pub struct ExpWeights {
+    pub eta: f64 = 1.0
+    /// Last known origins that count.
+    pub window: u64 = std.u64.MAX
+    /// No weight passes this one.
+    pub max_weight: f64 = 1.0
+    pub loss: ModelLoss = .Mae
+}
+
+impl Combiner for ExpWeights {
+    /// Equal weights when no loss is known. A model with no known loss weighs `exp(-500)`, as in the Python
+    /// calibre: next to nothing, unless `max_weight` moves weight to it.
+    fn weigh(c: Self, losses: [f64], mut weights: [f64]) {
+        let known: f64 = 0.0
+        let sum: f64 = 0.0
+        let least = std.f64.INFINITY
+        for loss in losses {
+            if loss.is_finite() {
+                known += 1.0
+                sum += loss
+                least = if loss < least { loss } else { least }
+            }
+        }
+        let mean = if known > 0.0 { sum / known } else { 1.0 }
+        let scale = if mean > 1e-12 { mean } else { 1.0 }
+        let total: f64 = 0.0
+        for i in 0..weights.len() {
+            let logit = if losses[i].is_finite() { -c.eta * ((losses[i] - least) / scale) } else { std.f64.NEG_INFINITY }
+            weights[i] = (if logit < -500.0 { -500.0 } else { logit }).exp()
+            total += weights[i]
+        }
+        // Each weight is at least `exp(-500)`, so the total is above 0.
+        for w in mut weights { w /= total }
+        cap_weights(mut weights, c.max_weight)
+    }
+
+    fn evidence(c: Self) -> Evidence { .Known { window: c.window, loss: c.loss } }
+
+    fn check(c: Self) -> () fails { Invalid } {
+        if !(c.eta >= 0.0 && c.eta.is_finite()) || !(c.max_weight > 0.0 && c.max_weight <= 1.0) {
+            fail Invalid { reason: "exponential weights need a finite eta >= 0 and max_weight in (0, 1]" }
+        }
+    }
+}
+
+/// Move the weight above `limit` to the models below it, in proportion.
+priv fn cap_weights(mut w: [f64], limit: f64) {
+    let m = w.len()
+    if limit >= 1.0 { return }
+    if limit <= 1.0 / m.to_f64() {
+        for i in 0..m { w[i] = 1.0 / m.to_f64() }
+        return
+    }
+    for _ in 0..m {
+        let excess: f64 = 0.0
+        let free: f64 = 0.0
+        for x in w { if x > limit { excess += x - limit } else if x > 0.0 { free += x } }
+        if excess == 0.0 { break }
+        for i in 0..m {
+            if w[i] > limit { w[i] = limit } else if w[i] > 0.0 && free > 0.0 { w[i] += excess * (w[i] / free) }
+        }
+    }
+    let sum: f64 = 0.0
+    for x in w { sum += x }
+    for i in 0..m { w[i] /= sum }
+}
+
+/// The model with the lowest loss so far, for each stratum, step and origin. The first of equal models
+/// wins. Before the first known loss, it is the mean of the models.
+@derive(Copy)
+pub struct BestPerStratum {
+    /// Last known origins that count.
+    pub window: u64 = std.u64.MAX
+    pub loss: ModelLoss = .Mae
+}
+
+impl Combiner for BestPerStratum {
+    fn weigh(c: Self, losses: [f64], mut weights: [f64]) {
+        if lowest(losses) is .Some(best) { weights[best] = std.f64.INFINITY } else { std.slice.fill(mut weights, 1.0) }
+    }
+
+    fn evidence(c: Self) -> Evidence { .Known { window: c.window, loss: c.loss } }
+
+    /// As in the Python calibre, this mean leaves out NaN only, and an infinite forecast counts.
+    fn mean(c: Self, models: [Forecasts], at: u64, weights: [f64]) -> f32 {
+        let sum: f64 = 0.0
+        let known: u64 = 0
+        for f in models {
+            let x = f.points[at]
+            if !x.is_nan() {
+                sum += x.to_f64()
+                known += 1
+            }
+        }
+        if known > 0 { (sum / known.to_f64()).to_f32() } else { std.f32.NAN }
+    }
+}
+
+/// The model with the lowest error on one validation, for each stratum. It never changes after that.
+///
+/// The error of a series is that of the first step, over the mean step of its values, so that every
+/// series of a stratum weighs the same. It counts the origins where every eligible model has a forecast.
+/// A stratum without an error has no forecast.
+pub struct FrozenBestPerStratum {
+    /// Last period of the validation. The choice reads no later value.
+    pub validation_end: u64
+    /// Number of origins in the validation.
+    pub window: u64
+    /// Flags `[K, M]` of the models that each stratum can take. `.None` allows all of them.
+    pub eligible: Option<Vec<bool>> = .None
+}
+
+impl Combiner for FrozenBestPerStratum {
+    fn weigh(c: Self, losses: [f64], mut weights: [f64]) {
+        if lowest(losses) is .Some(best) { weights[best] = std.f64.INFINITY }
+    }
+
+    fn evidence(c: Self) -> Evidence { .Validation { end: c.validation_end, window: c.window, eligible: c.eligible.clone() } }
+}
+
+/// Model of each series, `.None` where its stratum has no error to compare.
+pub fn FrozenBestPerStratum.select(c: FrozenBestPerStratum, models: [Forecasts], truth: Panel, strata: [u32]) -> Vec<Option<u64>> needs { std.tasks.Tasks } fails { Invalid } {
+    check_models(models, truth, strata)?
+    let m = models.len()
+    let alone = weigh_cells(c, validation_losses(models, truth, strata, c.validation_end, c.window, c.eligible)?, m).alone
+    [if alone[k.to_u64()] < m { .Some(alone[k.to_u64()]) } else { .None } for k in strata]
+}
+
+/// The origins of the validation, whose errors can fit a reconciler on a calendar of `periods`.
+///
+/// `calibration` is the range of origins before the first decision. It must hold all of them, so that
+/// the fit reads nothing after that decision.
+pub fn FrozenBestPerStratum.fit_origins(c: FrozenBestPerStratum, periods: u64, calibration: std.Range) -> Vec<u64> fails { Invalid } {
+    let origins = validation_origins(c.validation_end, c.window, periods)?
+    if c.validation_end > calibration.end { fail Invalid { reason: "the validation must end before or at the first decision" } }
+    if origins[0] < calibration.cur { fail Invalid { reason: "the calibration must cover every validation origin" } }
+    origins
+}
+
+/// Position of the first lowest loss, `.None` when all are NaN.
+priv fn lowest(losses: [f64]) -> Option<u64> {
+    let best: Option<u64> = .None
+    let least = std.f64.INFINITY
+    for i in 0..losses.len() {
+        if losses[i] < least {
+            least = losses[i]
+            best = .Some(i)
+        }
+    }
+    best
+}

@@ -1,0 +1,113 @@
+namespace calibre
+
+/// Forecasts of 2 series and 2 steps. Each value says its series, its step, its origin and its quantile.
+priv fn traced(origins: [u64], quantiles: [f64]) -> Forecasts {
+    let points: Vec<f32> = []
+    for s in 0..2u64 {
+        for h in 0..2u64 {
+            for origin in origins {
+                for q in 0..std.num.max(quantiles.len(), 1) { points.push((1000 * s + 100 * h + 10 * origin + q).to_f32()) }
+            }
+        }
+    }
+    Forecasts { points: move points, count: 2, horizon: 2, origins: origins.to_vec(), quantiles: quantiles.to_vec() }
+}
+
+priv fn same_bits(a: Forecasts, b: Forecasts) -> bool {
+    if a.count != b.count || a.horizon != b.horizon || a.origins != b.origins { return false }
+    if a.points.len() != b.points.len() || a.quantiles.len() != b.quantiles.len() { return false }
+    for i in 0..a.points.len() { if a.points[i].to_bits() != b.points[i].to_bits() { return false } }
+    for i in 0..a.quantiles.len() { if a.quantiles[i].to_bits() != b.quantiles[i].to_bits() { return false } }
+    true
+}
+
+test "forecasts that grow origin by origin are those of one call" {
+    provide { std.tasks.PoolTasks } {
+        let p = full([1.0, 4.0, 2.0, 8.0, 5.0, 7.0, 3.0, 9.0, 6.0, 2.0, 1.0, 8.0], 2)?
+        let m = WindowAverage { window: 2, min_samples: .Some(1) }
+        let made = forecast(p, m, [1], 3)?
+        made.append(forecast(p, m, [2, 4], 3)?)?
+        made.append(forecast(p, m, [5], 3)?)?
+        assert same_bits(made, forecast(p, m, [1, 2, 4, 5], 3)?)
+    }
+}
+
+test "quantile forecasts grow with their quantiles" {
+    let levels: Vec<f64> = [0.1, 0.5, 0.9]
+    let made = traced([3], levels)
+    made.append(traced([5, 6], levels))?
+    made.append(traced([9], levels))?
+    assert same_bits(made, traced([3, 5, 6, 9], levels))
+}
+
+test "append refuses an origin that is not later, or another shape, and changes nothing" {
+    let made = traced([3, 5], [0.1, 0.9])
+    let next = traced([6], [0.1, 0.9])
+    let bad: Vec<Forecasts> = [
+        traced([5], [0.1, 0.9]),
+        traced([4], [0.1, 0.9]),
+        traced([5, 6], [0.1, 0.9]),
+        traced([], [0.1, 0.9]),
+        traced([6], []),
+        traced([6], [0.1, 0.8]),
+        // As many values as `next`, for another number of series and steps.
+        Forecasts { count: 4, horizon: 1, ..next.clone() },
+        Forecasts { count: 1, horizon: 4, ..next.clone() },
+        // One value is missing.
+        Forecasts { points: next.points.slice(0, 7), ..next.clone() },
+    ]
+    for i in 0..bad.len() {
+        if (try made.append(bad[i])).is_ok() { std.test.fail_msg("the bad forecasts $i are accepted") }
+        assert same_bits(made, traced([3, 5], [0.1, 0.9]))
+    }
+    made.append(next)?
+    assert same_bits(made, traced([3, 5, 6], [0.1, 0.9]))
+}
+
+/// Values that a text or a comparison can lose: two kinds of NaN, -0.0, an infinity, and the smallest value.
+priv fn delicate() -> Forecasts {
+    let f = traced([3, 5, 9], [0.1, 1.0 / 3.0])
+    let odd: [u32; 5] = [0x7fc0_0000, 0xffc0_1234, 0x8000_0000, 0x7f80_0000, 0x0000_0001]
+    for i in 0..odd.len() { f.points[4 * i] = std.f32.from_bits(odd[i]) }
+    f
+}
+
+test "saved forecasts come back with every bit" {
+    for f in [delicate(), traced([0], []), Forecasts { points: [std.f32.NAN], count: 1, horizon: 1, origins: [1 << 40] }] {
+        assert same_bits(Forecasts.from_bytes(f.to_bytes())?, f)
+    }
+}
+
+test "bytes that are cut, or are not saved forecasts, are refused" {
+    let bytes = delicate().to_bytes()
+    assert (try Forecasts.from_bytes(bytes)).is_ok()
+    for size in 0..bytes.len() {
+        if (try Forecasts.from_bytes(bytes.view_of()[0..size])).is_ok() { std.test.fail_msg("$size of ${bytes.len()} bytes are accepted") }
+    }
+    let longer = bytes.clone()
+    longer.push(0)
+    assert (try Forecasts.from_bytes(longer)).is_err()
+    let other = bytes.clone()
+    other[0] = other[0] ^ 1
+    assert (try Forecasts.from_bytes(other)).is_err()
+    assert (try Forecasts.from_bytes(std.bytes.of_str("product,order\ncoffee,12\ntea,7\n"))).is_err()
+    assert (try Forecasts.from_bytes(Vec.filled<u8>(bytes.len(), 0))).is_err()
+}
+
+test "saved forecasts whose shape does not match their values are refused" {
+    // 2 series, 2 steps, 3 origins and 2 quantiles: 24 values.
+    let f = traced([3, 5, 9], [0.1, 0.9])
+    assert (try Forecasts.from_bytes(f.to_bytes())).is_ok()
+    let bad: Vec<Forecasts> = [
+        Forecasts { count: 3, ..f.clone() },
+        Forecasts { horizon: 1, ..f.clone() },
+        Forecasts { origins: [3, 5], ..f.clone() },
+        Forecasts { quantiles: [], ..f.clone() },
+        Forecasts { points: f.points.slice(0, 23), ..f.clone() },
+        // The size of this shape is past the largest u64.
+        Forecasts { count: 1 << 63, ..f.clone() },
+    ]
+    for i in 0..bad.len() {
+        if (try Forecasts.from_bytes(bad[i].to_bytes())).is_ok() { std.test.fail_msg("the bad shape $i is accepted") }
+    }
+}

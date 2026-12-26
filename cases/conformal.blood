@@ -196,7 +196,7 @@ priv fn replayed(mut w: Words) -> Vec<f32> needs { std.tasks.Tasks } fails { cal
     let method = method_of(s)
     let score = score_of(s)
     let names = ["s${1000 + i}" for i in 0..n]
-    let truth = calibre.Panel.new(move names, periods, move data, move indptr, move starts, move censored)?
+    let truth = flagged(calibre.Panel.new(move names, periods, move data, move indptr, move starts)?, move censored)?
     let forecasts = calibre.Forecasts { points: move points, count: n, horizon, origins: move origins, quantiles: s.quantiles.clone() }
     let target: calibre.Target = if columns == 0 { .Step } else { .Spans { first, last, columns } }
     let seed: Option<calibre.Seed> = if errors.is_empty() { .None } else { .Some(calibre.Seed { errors: move errors, origins: move error_origins }) }

@@ -49,8 +49,8 @@ priv fn run(folder: str, setup: Setup) -> Backtest needs { std.sys.Fs, std.tasks
     let weeks = days.len()
 
     // The series and the sums of each level.
-    let bottoms = calibre.Panel.new(move series, weeks, move sales, [s * weeks for s in 0..count + 1], Vec.filled<u64>(count, 0), .None)?
-    let tree = calibre.Hierarchy.from_attributes(bottoms.series, attributes, [[a] for a in 0..ATTRIBUTES.len()], true)?
+    let bottoms = calibre.Panel.complete(move series, move sales)?
+    let tree = calibre.Hierarchy.from_attributes(bottoms.series, attributes)?
     let truth = tree.aggregate(bottoms)?
 
     // The last decision drives the last week of the file.
@@ -58,15 +58,15 @@ priv fn run(folder: str, setup: Setup) -> Backtest needs { std.sys.Fs, std.tasks
     let origins = periods_of(line.origins())
 
     // Every model forecasts every node, then each level keeps one of them.
-    let models = [calibre.Model.WindowAverage { window }.forecast(truth, origins, HORIZON)? for window in WINDOWS]
-    if setup is .Trees { trees } { models.append_move(forecast_trees(truth, days, origins, trees)?) }
-    let choice = calibre.FrozenBestPerStratum { validation_end: validation_week(days)?, window: VALIDATION_WEEKS, eligible: .None }
-    let mixed = choice.combine(models, truth, tree.level)?
+    let models = [calibre.forecast(truth, calibre.WindowAverage { window }, origins, HORIZON)? for window in WINDOWS]
+    if setup is .Trees { trees } { models.push(forecast_trees(truth, days, origins, trees)?) }
+    let choice = calibre.FrozenBestPerStratum { validation_end: validation_week(days)?, window: VALIDATION_WEEKS }
+    let mixed = calibre.combine(models, choice, truth, tree.level)?
 
     // The forecast of each group is then the sum of the forecasts of its series.
-    let fit_origins = choice.fit_origins(weeks, line.calibration().first, line.decisions().first)?
-    let history = calibre.residual_window(mixed, truth, fit_origins)?
-    let nodes = calibre.reconcile(mixed, tree, .MinTShrink { history: move history })?
+    let fit_origins = choice.fit_origins(weeks, line.calibration().first..line.decisions().first)?
+    let errors = calibre.one_step_errors(mixed, truth, fit_origins)?
+    let nodes = calibre.reconcile(mixed, calibre.MinTShrink { errors: move errors }, tree)?
 
     // An upper bound on the demand of the week that each order covers.
     let policy = calibre.Policy.new(.ProjectedOrderUpTo, LEAD_TIME, REVIEW, .None, true, 1)?
@@ -82,26 +82,22 @@ priv fn run(folder: str, setup: Setup) -> Backtest needs { std.sys.Fs, std.tasks
     let stepper = calibre.Policy.Stepper.new(move policy, count, columns, move points, move uppers, .Some(move steps))?
 
     let state = calibre.InventoryState.new(move on_hand, move in_transit, LEAD_TIME)?
-    let settled = periods_of(line.settled())
-    let demand = [bottoms.at(i / settled.len(), settled[i % settled.len()]) for i in 0..count * settled.len()]
+    let settled = line.settled()
+    let demand = bottoms.values(settled.first..settled.first + settled.count)
     let rollout = calibre.rollout(state, demand, HOLDING, SHORTAGE, .Some(ORDERS), mut stepper, { mut p, week, move now => p.step(week, now)? }, { mut _, _, move _, move _ => {} })?
     Backtest { series: bottoms.series.clone(), rollout: move rollout }
 }
 
 /// One model: boosted trees with a Tweedie loss, on every node.
-priv fn forecast_trees(truth: calibre.Panel, days: [i64], origins: [u64], trees: u64) -> Vec<calibre.Forecasts> needs { std.tasks.Tasks } fails { calibre.Invalid } {
-    let booster = calibre.Booster {
-        loss: .Tweedie { power: 1.3 }, trees, rate: 0.05, leaves: 31, depth: 0, min_leaf: 20
-        rows: 0.8, columns: 0.8, l2: 0.0, seed: 0
-    }
+priv fn forecast_trees(truth: calibre.Panel, days: [i64], origins: [u64], trees: u64) -> calibre.Forecasts needs { std.tasks.Tasks } fails { calibre.Invalid } {
+    let booster = calibre.Booster { loss: .Tweedie { power: 1.3 }, trees, rate: 0.05, row_share: 0.8, column_share: 0.8 }
     let features = calibre.Features {
         lags: [1, 2, 3, 4, 8, 13, 52]
         means: [.Rolling { lag: 1, window: 4 }, .Rolling { lag: 1, window: 13 }, .Expanding { lag: 1 }]
         dates: [.Week, .Month]
     }
-    let forecaster = calibre.GlobalForecaster.new(calibre.GlobalForecaster.Config { features: move features, refit_every: REFIT_EVERY, dropna: false, count_targets: true })?
-    let known = calibre.Known.new(days.to_vec(), truth.count(), [])?
-    forecaster.forecast<calibre.Boosted>(truth, known, origins, HORIZON, 1, { x, y => try { [booster.fit(x, y)?] } }, { trees, x => trees.predict(x) })?
+    let forecaster = calibre.GlobalForecaster { calendar: calibre.Calendar.new(days.to_vec()), features: move features, refit_every: REFIT_EVERY, counts: true }
+    forecaster.forecast(truth, booster, origins, HORIZON)?
 }
 
 /// Position of the last week of the validation.

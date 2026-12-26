@@ -1,0 +1,16 @@
+namespace calibre
+
+/// True when saved forecasts with these origins and quantiles can be read again.
+priv fn comes_back(origins: [u64], quantiles: [f64]) -> bool {
+    let points = Vec.filled<f32>(origins.len() * std.num.max(quantiles.len(), 1), 1.0)
+    let f = Forecasts { points: move points, count: 1, horizon: 1, origins: origins.to_vec(), quantiles: quantiles.to_vec() }
+    (try Forecasts.from_bytes(f.to_bytes())).is_ok()
+}
+
+test "saved forecasts need origins and quantiles that increase, and quantiles between 0 and 1" {
+    assert comes_back([3, 5, 9], [0.1, 0.5, 0.9])
+    for origins in [[3u64, 9u64, 5u64], [3u64, 3u64, 5u64]] { assert !comes_back(origins, [0.1, 0.5, 0.9]) }
+    for quantiles in [[0.1f64, 0.9f64, 0.5f64], [0.1f64, 0.1f64, 0.5f64], [0.0f64, 0.1f64, 0.5f64], [0.1f64, 0.5f64, 1.0f64]] { assert !comes_back([3, 5, 9], quantiles) }
+    // NaN is not above any other value, and not below it.
+    assert !comes_back([3], [std.f64.NAN])
+}

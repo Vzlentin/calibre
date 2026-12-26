@@ -1,20 +1,30 @@
 namespace calibre
 
-/// Nodes with their bottom series: the `bottoms` series first, then the aggregates.
+/// A tree of sums. Its nodes are the `bottoms` series first, then the groups, then the total.
 ///
-/// Node `n` sums the series `members[indptr[n]..indptr[n + 1]]`, in increasing order.
+/// Node `n` sums the series `members[indptr[n]..indptr[n + 1]]`, in increasing order. The groups of a level
+/// come in the text order of their values: "10" is before "2".
 pub struct Hierarchy {
     pub nodes: Vec<str>
+    /// Level `[N]` of each node, 0 for the series. It is the usual `strata` of `combine`.
     pub level: Vec<u32>
     priv indptr: Vec<u64>
     priv members: Vec<u32>
     pub bottoms: u64
 }
 
-/// One attribute of the series, such as their store.
+/// One attribute of the series, such as their region.
 pub struct Attribute {
     pub name: str
+    /// `[S]`
     pub values: Vec<str>
+}
+
+pub struct HierarchyOptions {
+    /// Each level crosses the attributes at these positions. Without any, each attribute is a level.
+    pub levels: Vec<Vec<u64>> = []
+    /// Add the sum of every series.
+    pub total: bool = true
 }
 
 /// Distinct values of an attribute in increasing order, and the rank of each series' value.
@@ -42,24 +52,22 @@ priv fn factorize(values: [str]) -> Factor {
     Factor { names: move names, codes: [rank[c.to_u64()] for c in codes] }
 }
 
+/// Number of nodes.
 pub fn Hierarchy.count(h: Hierarchy) -> u64 { h.nodes.len() }
 
+/// The series that a node sums.
 pub fn Hierarchy.children(h: Hierarchy, node: u64) -> [u32] { h.members.view_of()[h.indptr[node]..h.indptr[node + 1]] }
 
-/// Aggregates of each level, plus `total` when `include_total`. A level crosses the attributes
-/// at the given positions. An aggregate that sums the same series as an earlier node is dropped.
-pub fn Hierarchy.from_attributes(
-    series: [str],
-    attributes: [Attribute],
-    levels: [Vec<u64>],
-    include_total: bool,
-) -> Hierarchy fails { Invalid } {
+/// The groups that the attributes make. A group that sums the same series as an earlier node is left out.
+pub fn Hierarchy.from_attributes(series: [str], attributes: [Attribute], options: HierarchyOptions = HierarchyOptions {}) -> Hierarchy fails { Invalid } {
     let n = series.len()
     if n == 0 { fail Invalid { reason: "a hierarchy needs a bottom series" } }
     for a in attributes {
         if a.values.len() != n { fail Invalid { reason: "an attribute must have one value per series" } }
     }
-    let total = include_total && n > 1
+    let single: Vec<Vec<u64>> = [[a] for a in 0..attributes.len()]
+    let levels: [Vec<u64>] = if options.levels.is_empty() { single } else { options.levels }
+    let total = options.total && n > 1
     let factors = [factorize(a.values) for a in attributes]
     let h = Hierarchy {
         nodes: series.to_vec()
@@ -144,9 +152,9 @@ priv fn close_gaps<T: std.Copy>(mut rows: Vec<T>, periods: u64, starts: [u64], i
     rows.truncate(indptr[n])
 }
 
-/// Histories of every node: the sum of its series, from the first to the last observation of
-/// any of them. A series counts as 0 outside its own observations. A value is censored when one
-/// of its series is censored in that period.
+/// The history of every node: the sum of its series, from the first to the last value of any of them.
+///
+/// A series counts as 0 outside its own history. A sum is censored when one of its series is, in that period.
 pub fn Hierarchy.aggregate(h: Hierarchy, p: Panel) -> Panel needs { std.tasks.Tasks } fails { Invalid } {
     if !p.series.view_of().eq(h.nodes.view_of()[0..h.bottoms]) {
         fail Invalid { reason: "panel series must match the bottom nodes in order" }
@@ -156,11 +164,11 @@ pub fn Hierarchy.aggregate(h: Hierarchy, p: Panel) -> Panel needs { std.tasks.Ta
     let dense = Vec.filled<f32>(n * periods, 0.0)
     std.tasks.par_for_chunks_mut(mut dense, periods) { node, mut row =>
         if node < h.bottoms {
-            let _ = std.slice.copy_from(mut row[p.starts[node]..p.starts[node] + p.row(node).len()], p.row(node))
+            let _ = std.slice.copy_from(mut row[p.starts[node]..p.starts[node] + row_of(p, node).len()], row_of(p, node))
         } else {
             let sum = Vec.filled<f64>(periods, 0.0)
             for s in h.children(node) {
-                let x = p.row(s.to_u64())
+                let x = row_of(p, s.to_u64())
                 let a = p.starts[s.to_u64()]
                 accumulate(mut sum.slice_mut(a, a + x.len()), x)
             }

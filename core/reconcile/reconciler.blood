@@ -1,0 +1,103 @@
+namespace calibre
+
+/// A way to make the forecasts of a group the sum of those of its series.
+///
+/// To add one, write `spread`: how far off the forecast of each node is. `reconcile` then moves the
+/// forecasts of the nodes as little as it can, and the nodes with a large error move the most.
+pub trait Reconciler {
+    fn spread(r: Self, tree: Hierarchy) -> Spread fails { Invalid }
+}
+
+/// What a reconciler believes of the errors of the nodes.
+pub enum Spread {
+    /// Only the forecasts of the series count.
+    SeriesOnly,
+    /// Each node has its own error, with this variance `[N]`.
+    Variances { of: Vec<f64> },
+    /// The errors move together, with the covariance of this history shrunk to its diagonal.
+    Shrunk { history: FitErrors },
+}
+
+/// Forecasts of every node that add up, from those of every node. `BottomUp` also takes the series alone.
+pub fn reconcile<R: Reconciler>(f: Forecasts, reconciler: R, tree: Hierarchy) -> Forecasts needs { std.tasks.Tasks } fails { Invalid } { fit_reconciler(reconciler, tree)?.reconcile(f)? }
+
+/// A reconciler that is fitted on a tree, for repeated use.
+pub struct Projection {
+    priv tree: view Hierarchy
+    /// `.None` when only the series count.
+    priv factored: Option<Factored>
+}
+
+/// Fit once, then call `reconcile` on the result many times.
+pub fn fit_reconciler<R: Reconciler>(reconciler: R, tree: Hierarchy) -> Projection from { tree } needs { std.tasks.Tasks } fails { Invalid } {
+    let covariance: Option<Covariance> = match move reconciler.spread(tree)? {
+        .SeriesOnly => .None
+        .Variances { of } => {
+            if of.len() != tree.count() || !of.view_of().all({ v => is_positive(v) }) { fail Invalid { reason: "each node needs a variance that is finite and above 0" } }
+            .Some(diagonal_covariance(move of))
+        }
+        .Shrunk { history } => {
+            check_history(history, tree.count())?
+            .Some(shrunk_covariance(history)?)
+        }
+    }
+    let found: Option<Factored> = match move covariance {
+        .None => .None
+        .Some(w) => .Some(factored(tree, move w)?)
+    }
+    Projection { tree, factored: move found }
+}
+
+/// As the verb `reconcile`.
+pub fn Projection.reconcile(p: Projection, f: Forecasts) -> Forecasts needs { std.tasks.Tasks } fails { Invalid } {
+    check_points(f)?
+    let size = f.horizon * f.origins.len()
+    let points = match p.factored {
+        .None => {
+            check_bottoms(p.tree, f.count)?
+            let bottoms = f.points.view_of()[0..p.tree.bottoms * size]
+            sum_bottoms(bottoms, size, p.tree, has_nan(bottoms))
+        }
+        .Some(found) => {
+            if f.count != p.tree.count() { fail Invalid { reason: "the reconciler needs the forecasts of every node" } }
+            if !all_finite(f.points) { fail Invalid { reason: "the reconciler needs finite forecasts" } }
+            sum_bottoms(project(p.tree, found, f.points, size), size, p.tree, false)
+        }
+    }
+    Forecasts { points: move points, count: p.tree.count(), horizon: f.horizon, origins: f.origins.clone() }
+}
+
+/// Errors of the reconciled forecasts, from the errors of every node. `BottomUp` also takes the series
+/// alone.
+///
+/// A missing error is not a zero. With `BottomUp`, a node has an error when all of its series have one. With
+/// the others, a step and origin where a node has no error has none for any node.
+pub fn Projection.reconcile_errors(p: Projection, e: FitErrors) -> FitErrors needs { std.tasks.Tasks } fails { Invalid } {
+    let size = e.horizon * e.origins.len()
+    let errors = match p.factored {
+        .None => {
+            check_bottoms(p.tree, e.count)?
+            sum_bottoms(e.errors.view_of()[0..p.tree.bottoms * size], size, p.tree, false)
+        }
+        .Some(found) => {
+            if e.count != p.tree.count() { fail Invalid { reason: "the reconciler needs the errors of every node" } }
+            // The truth adds up already, so the errors move as the forecasts do.
+            let out = sum_bottoms(project(p.tree, found, e.errors, size), size, p.tree, false)
+            let known = Vec.filled<bool>(size, true)
+            for node in 0..e.count {
+                for i in 0..size { known[i] = known[i] && e.errors[node * size + i].is_finite() }
+            }
+            for i in 0..out.len() {
+                if !known[i % size] { out[i] = std.f32.NAN }
+            }
+            out
+        }
+    }
+    keep_finite(mut errors)
+    FitErrors { errors: move errors, count: p.tree.count(), horizon: e.horizon, origins: e.origins.clone() }
+}
+
+/// Bottom-up reads the first rows, which are the series.
+priv fn check_bottoms(tree: Hierarchy, count: u64) fails { Invalid } {
+    if count != tree.bottoms && count != tree.count() { fail Invalid { reason: "bottom-up needs every series, or every node" } }
+}

@@ -700,19 +700,17 @@ test "spans per node refuse a node outside the horizon, and one plan needs one d
 test "a sum or a mean refuses quantile forecasts" {
     provide { std.tasks.PoolTasks } {
         let truth = pair(40)?
-        let hierarchy = Hierarchy.from_attributes(truth.series, [], [], true)?
-        assert (try bottom_up(flat(), hierarchy)).is_ok()
-        assert (try bottom_up(forecasts_of(.Cqr), hierarchy)).is_err()
-        let series = Hierarchy.from_attributes(truth.series, [], [], false)?
-        assert (try reconcile(flat(), series, .Ols)).is_ok()
-        assert (try reconcile(forecasts_of(.Cqr), series, .Ols)).is_err()
-        assert (try residual_window(flat(), truth, [5, 6])).is_ok()
-        assert (try residual_window(forecasts_of(.Cqr), truth, [5, 6])).is_err()
-        let weights = ExpWeights { window: .Some(6) }
-        assert (try weights.combine([flat(), flat()], truth, [0, 0])).is_ok()
-        assert (try weights.combine([forecasts_of(.Cqr), forecasts_of(.Cqr)], truth, [0, 0])).is_err()
-        // The only model keeps its quantiles.
-        assert PassThrough {}.combine([forecasts_of(.Cqr)])?.quantiles == forecasts_of(.Cqr).quantiles
+        let hierarchy = Hierarchy.from_attributes(truth.series, [])?
+        assert (try reconcile(flat(), BottomUp {}, hierarchy)).is_ok()
+        assert (try reconcile(forecasts_of(.Cqr), BottomUp {}, hierarchy)).is_err()
+        let series = Hierarchy.from_attributes(truth.series, [], total: false)?
+        assert (try reconcile(flat(), Ols {}, series)).is_ok()
+        assert (try reconcile(forecasts_of(.Cqr), Ols {}, series)).is_err()
+        assert (try one_step_errors(flat(), truth, [5, 6])).is_ok()
+        assert (try one_step_errors(forecasts_of(.Cqr), truth, [5, 6])).is_err()
+        let weights = ExpWeights { window: 6 }
+        assert (try combine([flat(), flat()], weights, truth, [0, 0])).is_ok()
+        assert (try combine([forecasts_of(.Cqr), forecasts_of(.Cqr)], weights, truth, [0, 0])).is_err()
     }
 }
 

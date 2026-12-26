@@ -1,20 +1,20 @@
 namespace calibre
 
-priv fn fits(m: Model, max_history: Option<u64>) -> bool needs { std.tasks.Tasks } fails { Invalid } {
+priv fn fits<M: Forecaster>(m: M, max_history: Option<u64>) -> bool needs { std.tasks.Tasks } fails { Invalid } {
     let p = full([1.0, 3.0, 2.0, 5.0], 1)?
-    (try m.forecast_within(p, [3], 2, max_history)).is_ok()
+    (try forecast(p, m, [3], 2, max_history: max_history)).is_ok()
 }
 
 test "a model refuses a window, a season or a limit outside its range" {
     provide { std.tasks.PoolTasks } {
-        for min_samples in [0u64, 2u64] { assert fits(.WindowAverage { window: 2, min_samples: .Some(min_samples) }, .None)? }
-        assert !fits(.WindowAverage { window: 2, min_samples: .Some(3) }, .None)?
+        for min_samples in [0u64, 2u64] { assert fits(WindowAverage { window: 2, min_samples: .Some(min_samples) }, .None)? }
+        assert !fits(WindowAverage { window: 2, min_samples: .Some(3) }, .None)?
         for (size, valid) in [(1u64, true), (0u64, false)] {
-            assert fits(.WindowAverage { window: size }, .None)? == valid
-            assert fits(.SeasonalNaive { season: size }, .None)? == valid
-            assert fits(.SeasonalArima { season: size }, .None)? == valid
-            assert fits(.Ar1 { slope_limit: 0.5 }, .Some(size))? == valid
-            assert (try Model.SeasonalNaive { season: 1 }.forecast(full([1.0, 3.0], 1)?, [1], size)).is_ok() == valid
+            assert fits(WindowAverage { window: size }, .None)? == valid
+            assert fits(SeasonalNaive { season: size }, .None)? == valid
+            assert fits(SeasonalArima { season: size }, .None)? == valid
+            assert fits(Ar1 { slope_limit: 0.5 }, .Some(size))? == valid
+            assert (try forecast(full([1.0, 3.0], 1)?, SeasonalNaive { season: 1 }, [1], size)).is_ok() == valid
         }
     }
 }
@@ -22,20 +22,20 @@ test "a model refuses a window, a season or a limit outside its range" {
 test "the window average counts its samples in the limit, and reads the mean past it" {
     provide { std.tasks.PoolTasks } {
         // The series starts at the period 1.
-        let p = Panel.new(named(1), 4, [2.0, 4.0, 9.0], [0, 3], [1], .None)?
-        let m = Model.WindowAverage { window: 3, min_samples: .Some(1) }
-        assert m.forecast_within(p, [1, 2, 3], 1, .Some(1))?.points == [2.0, 3.0, 5.0]
-        assert m.forecast(p, [0], 1)?.points[0].is_nan()
-        assert Model.WindowAverage { window: 3, min_samples: .Some(0) }.forecast(p, [0], 1)?.points == [0.0]
-        assert Model.WindowAverage { window: 3, min_samples: .Some(2) }.forecast_within(p, [3], 1, .Some(1))?.points[0].is_nan()
+        let p = Panel.new(named(1), 4, [2.0, 4.0, 9.0], [0, 3], [1])?
+        let m = WindowAverage { window: 3, min_samples: .Some(1) }
+        assert forecast(p, m, [1, 2, 3], 1, max_history: .Some(1))?.points == [2.0, 3.0, 5.0]
+        assert forecast(p, m, [0], 1)?.points[0].is_nan()
+        assert forecast(p, WindowAverage { window: 3, min_samples: .Some(0) }, [0], 1)?.points == [0.0]
+        assert forecast(p, WindowAverage { window: 3, min_samples: .Some(2) }, [3], 1, max_history: .Some(1))?.points[0].is_nan()
     }
 }
 
 test "AR1 forgets the sales before its history, and a constant history stays constant" {
     provide { std.tasks.PoolTasks } {
         let p = full([90.0, 5.0, 5.0, 5.0], 1)?
-        assert Model.Ar1 { slope_limit: 0.9 }.forecast_within(p, [3], 2, .Some(3))?.points == [5.0, 5.0]
-        assert Model.Ar1 { slope_limit: 0.9 }.forecast_within(p, [3], 1, .Some(2))?.points[0].is_nan()
+        assert forecast(p, Ar1 { slope_limit: 0.9 }, [3], 2, max_history: .Some(3))?.points == [5.0, 5.0]
+        assert forecast(p, Ar1 { slope_limit: 0.9 }, [3], 1, max_history: .Some(2))?.points[0].is_nan()
     }
 }
 
@@ -43,41 +43,35 @@ test "SeasonalArima reads the last observations of the limit only" {
     provide { std.tasks.PoolTasks } {
         let long = full([90.0, 7.0, 1.0, 3.0, 2.0, 5.0, 4.0, 4.0, 6.0], 1)?
         let short = full([3.0, 2.0, 5.0, 4.0, 4.0, 6.0], 1)?
-        let m = Model.SeasonalArima { season: 1 }
-        assert m.forecast_within(long, [8], 2, .Some(6))?.points == m.forecast(short, [5], 2)?.points
-        assert m.forecast_within(long, [8], 1, .Some(4))?.points[0].is_nan()
+        let m = SeasonalArima { season: 1 }
+        assert forecast(long, m, [8], 2, max_history: .Some(6))?.points == forecast(short, m, [5], 2)?.points
+        assert forecast(long, m, [8], 1, max_history: .Some(4))?.points[0].is_nan()
     }
 }
 
-test "a residual window needs a forecast and a sale for each origin" {
+test "the one-step errors need a forecast and a value for each origin" {
     provide { std.tasks.PoolTasks } {
-        // The series starts at the period 2, and sells 0 before it.
-        let truth = Panel.new(named(1), 4, [5.0, 6.0], [0, 2], [2], .None)?
+        // The series starts at the period 2, and counts as 0 before it.
+        let truth = Panel.new(named(1), 4, [5.0, 6.0], [0, 2], [2])?
         let f = Forecasts { points: [1.0, 1.0, 2.0], count: 1, horizon: 1, origins: [0, 2, 3] }
-        let window = residual_window(f, truth, [0, 2])?
-        assert window.errors == [-1.0, 5.0] && window.origins == [0, 2] && window.count == 1 && window.horizon == 1
-        assert (try residual_window(f, truth, [])).is_err()
-        assert (try residual_window(f, truth, [1])).is_err()
-        assert (try residual_window(f, truth, [3])).is_err()
+        let e = one_step_errors(f, truth, [0, 2])?
+        assert e.errors == [-1.0, 5.0] && e.origins == [0, 2] && e.count == 1 && e.horizon == 1
+        assert (try one_step_errors(f, truth, [])).is_err()
+        assert (try one_step_errors(f, truth, [1])).is_err()
+        assert (try one_step_errors(f, truth, [3])).is_err()
         let two = Forecasts { points: [1.0, 1.0], count: 2, horizon: 1, origins: [0] }
-        assert (try residual_window(two, truth, [0])).is_err()
+        assert (try one_step_errors(two, truth, [0])).is_err()
         let early = Forecasts { points: [1.0], count: 1, horizon: 1, origins: [0] }
-        assert (try residual_window(early, truth, [1])).is_err()
+        assert (try one_step_errors(early, truth, [1])).is_err()
     }
-}
-
-test "a pass-through takes one model" {
-    assert PassThrough {}.combine(constants([5.0]))?.points[0] == 5.0
-    assert (try PassThrough {}.combine(constants([5.0, 9.0]))).is_err()
-    assert (try PassThrough {}.combine([])).is_err()
 }
 
 test "the fit origins are those of the validation, inside the calibration" {
-    let set = FrozenBestPerStratum { validation_end: 20, window: 4, eligible: .None }
-    assert set.fit_origins(40, 16, 20)? == [16, 17, 18, 19]
-    assert (try set.fit_origins(40, 17, 20)).is_err()
-    assert (try set.fit_origins(40, 16, 19)).is_err()
-    assert (try set.fit_origins(20, 16, 20)).is_err()
+    let set = FrozenBestPerStratum { validation_end: 20, window: 4 }
+    assert set.fit_origins(40, 16..20)? == [16, 17, 18, 19]
+    assert (try set.fit_origins(40, 17..20)).is_err()
+    assert (try set.fit_origins(40, 16..19)).is_err()
+    assert (try set.fit_origins(20, 16..20)).is_err()
 }
 
 test "the errors follow the selected model on the origins of all the selected ones" {
@@ -100,22 +94,22 @@ test "a seed gives the same bags each time, and the ensemble takes them" {
     provide { std.tasks.PoolTasks } {
         let p = full([((i * 7) % 11).to_f32() for i in 0..20u64], 1)?
         let set = BootstrapEnsemble { learner: .Linear, lags: 2, estimators: 5, max_estimators: 40 }
-        let draws = set.draw(p, [14, 15], .Some(10), 3)?
+        let draws = set.draw(p, [14, 15], 3, max_history: .Some(10))?
         // 10 observations leave 8 rows.
         assert draws.len() == 40 * 8
-        assert draws == set.draw(p, [14, 15], .Some(10), 3)?
-        assert draws != set.draw(p, [14, 15], .Some(10), 4)?
-        let fitted = set.forecast(p, [14, 15], .Some(10), draws)?
+        assert draws == set.draw(p, [14, 15], 3, max_history: .Some(10))?
+        assert draws != set.draw(p, [14, 15], 4, max_history: .Some(10))?
+        let fitted = set.forecast(p, [14, 15], draws, max_history: .Some(10))?
         assert fitted.points.points[0].is_finite() && fitted.points.points[1].is_finite()
         let .Some(errors) = fitted.errors else { fail Invalid { reason: "the ensemble has no errors" } }
         assert errors.origins == [6, 7, 8, 9, 10, 11, 12, 13]
         let sum: f64 = 0.0
         for w in fitted.weights { sum += w }
         assert std.f64.abs(sum - 1.0) < 1e-12
-        assert (try set.draw(p, [14], .Some(0), 3)).is_err()
-        assert (try BootstrapEnsemble { max_estimators: 4, ..set }.draw(p, [14], .None, 3)).is_err()
+        assert (try set.draw(p, [14], 3, max_history: .Some(0))).is_err()
+        assert (try BootstrapEnsemble { max_estimators: 4, ..set }.draw(p, [14], 3)).is_err()
         // A history too short to fit draws nothing, and forecasts nothing.
-        assert set.draw(p, [2], .None, 3)?.is_empty()
-        assert set.forecast(p, [2], .None, [])?.points.points[0].is_nan()
+        assert set.draw(p, [2], 3)?.is_empty()
+        assert set.forecast(p, [2], [])?.points.points[0].is_nan()
     }
 }

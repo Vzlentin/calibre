@@ -58,21 +58,21 @@ priv fn dump_field(dir: str, name: str, b: calibre.Bounds, field: calibre.Field)
 
 /// Run both workloads and return the JSON report.
 priv fn run(move sales: Sales, out: Option<str>) -> str needs { std.tasks.Tasks, std.sys.Fs } fails { calibre.Invalid, std.sys.IoError } {
-    let Sales { series, attributes, values, days } = move sales
+    let Sales { series, attributes, values } = move sales
     let n = series.len()
     let origins = [FIRST_ORIGIN + o for o in 0..ORIGINS]
 
     let gate = Clock.start()
-    let panel = calibre.Panel.new(move series, days, move values, [s * days for s in 0..n + 1], Vec.filled<u64>(n, 0), .None)?
+    let panel = calibre.Panel.complete(move series, move values)?
     gate.lap("panel_s")
-    let hierarchy = calibre.Hierarchy.from_attributes(panel.series, attributes, levels(), true)?
+    let hierarchy = calibre.Hierarchy.from_attributes(panel.series, attributes, levels: levels())?
     gate.lap("hierarchy_s")
     let truth = hierarchy.aggregate(panel)?
     gate.lap("aggregate_s")
-    let naive = calibre.Model.SeasonalNaive { season: SEASON }
-    let base = naive.forecast(panel, origins, HORIZON)?
+    let naive = calibre.SeasonalNaive { season: SEASON }
+    let base = calibre.forecast(panel, naive, origins, HORIZON)?
     gate.lap("forecast_s")
-    let coherent = calibre.bottom_up(base, hierarchy)?
+    let coherent = calibre.reconcile(base, calibre.BottomUp {}, hierarchy)?
     gate.lap("reconcile_s")
     let level = Vec.filled<f64>(hierarchy.count(), LEVEL)
     let steps = calibre.replay(coherent, truth, .Step, level, .Absolute, .Split { window: WINDOW })?
@@ -87,13 +87,13 @@ priv fn run(move sales: Sales, out: Option<str>) -> str needs { std.tasks.Tasks,
     }
 
     let ensemble = Clock.start()
-    let average = calibre.Model.WindowAverage { window: WINDOW }
-    let models: Vec<calibre.Forecasts> = [average.forecast(panel, origins, HORIZON)?, naive.forecast(panel, origins, HORIZON)?]
+    let average = calibre.WindowAverage { window: WINDOW }
+    let models: Vec<calibre.Forecasts> = [calibre.forecast(panel, average, origins, HORIZON)?, calibre.forecast(panel, naive, origins, HORIZON)?]
     ensemble.lap("forecast_s")
-    let weights = calibre.ExpWeights { eta: 1.0, window: .Some(WINDOW), max_weight: 0.8 }
-    let mixed = weights.combine(models, panel, Vec.filled<u32>(n, 0))?
+    let weights = calibre.ExpWeights { eta: 1.0, window: WINDOW, max_weight: 0.8 }
+    let mixed = calibre.combine(models, weights, panel, Vec.filled<u32>(n, 0))?
     ensemble.lap("combine_s")
-    let whole = calibre.bottom_up(mixed, hierarchy)?
+    let whole = calibre.reconcile(mixed, calibre.BottomUp {}, hierarchy)?
     ensemble.lap("reconcile_s")
     let aci = calibre.replay(whole, truth, .Span { first: 1, last: 7 }, level, .Signed, .Adaptive { gamma: 0.05, window: WINDOW })?
     ensemble.lap("aci_span_s")

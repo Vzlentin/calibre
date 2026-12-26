@@ -5,7 +5,6 @@ priv struct Sales {
     series: Vec<str>
     attributes: Vec<calibre.Attribute>
     values: Vec<f32>
-    days: u64
 }
 
 priv const COLUMNS: [str; 5] = ["item_id", "dept_id", "cat_id", "store_id", "state_id"]
@@ -75,5 +74,5 @@ priv fn parse_sales(text: [u8], keep: u64) -> Sales fails { BadTable } {
         if at <= text.len() && text[at - 1] == '\r' { at += 1 }
         if at <= text.len() && text[at - 1] != '\n' { fail BadTable { line: line + 1 } }
     }
-    Sales { series: move series, attributes: move attributes, values: move values, days }
+    Sales { series: move series, attributes: move attributes, values: move values }
 }

@@ -436,7 +436,7 @@ test "the positions of a timeline that starts and ends near the limits of the ca
 /// True when `bootstrap_ci` takes these settings for 2 series of 3 periods.
 priv fn drawn(values: [f32], baseline: Option<Baseline>, resample: Resample, n_boot: u64, level: f64) -> bool {
     let random = std.tape.fresh(1)
-    (try bootstrap_ci(values, 3, baseline, .Mean, resample, n_boot, level, { size => random.pick(size) })).is_ok()
+    (try bootstrap_ci(values, 3, BootstrapOptions { baseline: baseline.clone(), resample: resample.clone(), n_boot, level }, { size => random.pick(size) })).is_ok()
 }
 
 test "an interval refuses settings that do not fit its values" {
@@ -448,7 +448,7 @@ test "an interval refuses settings that do not fit its values" {
     // The values must be 2 rows of 3 periods.
     assert !drawn(values.view_of()[..5], .None, .Series, 7, 0.9)
     let none: Vec<f32> = []
-    assert (try bootstrap_ci(none, 0, .None, .Mean, .Series, 7, 0.9, { _ => 0 })).is_err()
+    assert (try bootstrap_ci(none, 0, BootstrapOptions {}, { _ => 0 })).is_err()
 
     assert drawn(values, .Some(Baseline { values: values.clone() }), .Series, 7, 0.9)
     for size in [0u64, 3, 9] { assert !drawn(values, .Some(Baseline { values: Vec.filled<f32>(size, 1.0) }), .Series, 7, 0.9) }
@@ -459,9 +459,9 @@ test "an interval refuses settings that do not fit its values" {
     for block_size in [1u64, 3] { assert drawn(values, .None, .Time { block_size }, 7, 0.9) }
     for block_size in [0u64, 4] { assert !drawn(values, .None, .Time { block_size }, 7, 0.9) }
 
-    assert (try bootstrap_ci(values, 3, .None, .Mean, .Series, 7, 0.9, { _ => 1 })).is_ok()
+    assert (try bootstrap_ci(values, 3, BootstrapOptions {}, { _ => 1 })).is_ok()
     // There are 2 series, so the position 2 does not exist.
-    assert (try bootstrap_ci(values, 3, .None, .Mean, .Series, 7, 0.9, { _ => 2 })).is_err()
+    assert (try bootstrap_ci(values, 3, BootstrapOptions {}, { _ => 2 })).is_err()
 }
 
 /// The arguments of a closed loop. Each test changes some of them.

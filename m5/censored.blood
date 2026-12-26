@@ -12,13 +12,12 @@ priv struct Bench {
 
 /// Forecasts of 9 days, with a day without sales as a stockout.
 priv fn prepare(move sales: Sales) -> Bench needs { std.tasks.Tasks } fails { calibre.Invalid } {
-    let Sales { series, attributes, values, days } = move sales
-    let n = series.len()
+    let Sales { series, attributes, values } = move sales
     let stockouts = [x == 0.0 for x in values]
-    let panel = calibre.Panel.new(move series, days, move values, [s * days for s in 0..n + 1], Vec.filled<u64>(n, 0), .Some(move stockouts))?
-    let hierarchy = calibre.Hierarchy.from_attributes(panel.series, attributes, levels(), true)?
+    let panel = calibre.Panel.complete(move series, move values)?.with_censored(move stockouts)?
+    let hierarchy = calibre.Hierarchy.from_attributes(panel.series, attributes, levels: levels())?
     let truth = hierarchy.aggregate(panel)?
-    let forecasts = calibre.Model.WindowAverage { window: WINDOW }.forecast(truth, [FIRST_ORIGIN + o for o in 0..ORIGINS], 9)?
+    let forecasts = calibre.forecast(truth, calibre.WindowAverage { window: WINDOW }, [FIRST_ORIGIN + o for o in 0..ORIGINS], 9)?
     let level = Vec.filled<f64>(hierarchy.count(), LEVEL)
     Bench { hierarchy: move hierarchy, truth: move truth, forecasts: move forecasts, level: move level }
 }

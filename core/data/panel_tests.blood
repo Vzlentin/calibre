@@ -1,0 +1,54 @@
+namespace calibre
+
+/// `s0` has the periods 0 to 2, and `s1` the periods 1 to 4, on a calendar of 5.
+priv fn uneven() -> Panel fails { Invalid } { Panel.new(named(2), 5, [1.0, 2.0, 3.0, 10.0, 20.0, 30.0, 40.0], [0, 3, 7], [0, 1])? }
+
+test "a complete panel is the one that Panel.new makes of full series" {
+    let values: Vec<f32> = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]
+    let short = Panel.complete(named(2), values.clone())?
+    let long = Panel.new(named(2), 3, values.clone(), [0, 3, 6], [0, 0])?
+    assert short.series == long.series && short.periods == long.periods && short.data == long.data
+    assert short.indptr == long.indptr && short.starts == long.starts && short.censored.is_none() && long.censored.is_none()
+}
+
+test "a complete panel refuses a series without a value in every period" {
+    let five: Vec<f32> = [1.0, 2.0, 3.0, 4.0, 5.0]
+    assert (try Panel.complete(named(5), five.clone())).is_ok()
+    assert (try Panel.complete(named(2), five.clone())).is_err()
+    assert (try Panel.complete(named(6), five.clone())).is_err()
+    assert (try Panel.complete([], five.clone())).is_err()
+    assert (try Panel.complete(named(2), [])).is_err()
+    // The rules of `Panel.new` hold too.
+    assert (try Panel.complete(["a", "a"], [1.0, 2.0])).is_err()
+    assert (try Panel.complete(named(2), [1.0, std.f32.NAN])).is_err()
+}
+
+test "the values of a range are NaN outside the history of a series" {
+    let p = uneven()?
+    let some = p.values(1..4)
+    assert some.len() == 6
+    assert some.view_of()[0..2].eq([2.0f32, 3.0]) && some[2].is_nan()
+    assert some.view_of()[3..6].eq([10.0f32, 20.0, 30.0])
+    let first = p.values(0..1)
+    assert first.len() == 2 && first[0] == 1.0 && first[1].is_nan()
+    // The calendar stops at the period 4.
+    let last = p.values(4..6)
+    assert last.len() == 4 && last[0].is_nan() && last[1].is_nan() && last[2] == 40.0 && last[3].is_nan()
+    assert p.values(2..2).is_empty()
+}
+
+test "the last periods are all of them when the panel has fewer" {
+    let p = uneven()?
+    assert p.last_periods(2) == [3, 4]
+    assert p.last_periods(5) == [0, 1, 2, 3, 4]
+    assert p.last_periods(6) == [0, 1, 2, 3, 4]
+    assert p.last_periods(0).is_empty()
+}
+
+test "the flags of the censored values keep the panel, and need one per value" {
+    let flags: Vec<bool> = [false, true, false, false, false, false, true]
+    let p = uneven()?.with_censored(flags.clone())?
+    assert p.censored == .Some(move flags)
+    assert p.data == uneven()?.data && p.starts == [0, 1] && p.periods == 5
+    for size in [0u64, 6, 8] { assert (try uneven()?.with_censored(Vec.filled<bool>(size, true))).is_err() }
+}

@@ -1,0 +1,23 @@
+namespace cases
+
+/// The variance of a node is the number of its series, as in `calibre.WlsStruct`.
+@derive(Copy)
+priv struct BySize {}
+
+impl calibre.Reconciler for BySize {
+    fn spread(r: Self, tree: calibre.Hierarchy) -> calibre.Spread fails { calibre.Invalid } {
+        .Variances([tree.children(node).len().to_f64() for node in 0..tree.count()])
+    }
+}
+
+test "a user's reconciler reads the series of each group" {
+    provide { std.tasks.PoolTasks } {
+        let tree = calibre.Hierarchy.from_attributes(["a", "b", "c"], [calibre.Attribute { name: "kind", values: ["tea", "tea", "milk"] }])?
+        assert tree.nodes == ["a", "b", "c", "kind=tea", "total"]
+        assert tree.children(3).to_vec() == [0, 1]
+        let f = calibre.Forecasts { points: [3.0, 1.0, 7.0, 6.0, 30.0], count: 5, horizon: 1, origins: [4] }
+        let found = calibre.reconcile(f, BySize {}, tree)?.points
+        assert found == calibre.reconcile(f, calibre.WlsStruct {}, tree)?.points
+        assert found != calibre.reconcile(f, calibre.Ols {}, tree)?.points
+    }
+}

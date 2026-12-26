@@ -1,3 +1,16 @@
-/// Array core of calibre: panel, hierarchy, forecasts, reconciliation, conformal bounds.
-/// It reads no file, clock or environment.
+/// Forecasts, conformal bounds and stock orders for panels of time series.
+///
+/// Three verbs make the forecasts. Each one takes what it changes, then how, then what it reads:
+///
+///     forecast(sales, WindowAverage { window: 4 }, origins, 3)      the next 3 periods, at each origin
+///     combine(models, BestPerStratum {}, sales, strata)             one forecast from several
+///     reconcile(mixed, BottomUp {}, tree)                           groups that are the sums of their series
+///
+/// Letters for the shapes of the arrays:
+///
+///     M models   S series   N nodes, the series first   H steps   O origins   T periods
+///
+/// A period is a position on the calendar of the panel, from 0. An origin is the last period that a
+/// forecast has seen, and step 1 is the period after it. A node is a series, or a group of series that
+/// `Hierarchy` adds up. NaN is an unknown value. The library reads no file, clock or environment.
 Package { name: "calibre", caps: [], test_caps: [.Scheduler] }

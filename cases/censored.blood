@@ -3,6 +3,14 @@ namespace cases
 /// 0 keeps everything.
 priv fn window_of(n: u64) -> u64 { if n == 0 { std.u64.MAX } else { n } }
 
+/// The panel with its flags, when it has some.
+priv fn flagged(move p: calibre.Panel, move flags: Option<Vec<bool>>) -> calibre.Panel fails { calibre.Invalid } {
+    match move flags {
+        .None => p
+        .Some(marks) => p.with_censored(move marks)?
+    }
+}
+
 /// The stages of one case, with the fields in the order of `FIELDS` in `python/fuzz_censored.py`.
 pub fn put_censored(mut w: Words, mut out: std.bytes.Bytes) needs { std.tasks.Tasks } fails { calibre.Invalid } {
     let periods = w.count()
@@ -64,8 +72,8 @@ pub fn put_censored(mut w: Words, mut out: std.bytes.Bytes) needs { std.tasks.Ta
 
     let n = starts.len()
     let names = ["s${1000 + i}" for i in 0..n]
-    let panel = calibre.Panel.new(move names, periods, move sales, indptr_of(lengths), move starts, move censored)?
-    let nodes = calibre.Hierarchy.from_attributes(panel.series, [], [], true)?.aggregate(panel)?
+    let panel = flagged(calibre.Panel.new(move names, periods, move sales, indptr_of(lengths), move starts)?, move censored)?
+    let nodes = calibre.Hierarchy.from_attributes(panel.series, [])?.aggregate(panel)?
     put(mut out, nodes.data)
     let marks: Vec<f32> = if nodes.censored is .Some(xs) { [if x { 1.0 } else { 0.0 } for x in xs] } else { [] }
     put(mut out, marks)

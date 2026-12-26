@@ -1,0 +1,51 @@
+namespace calibre
+
+/// It writes the first step only, and nothing without a history.
+@derive(Copy)
+priv struct FirstStep {}
+
+impl Forecaster for FirstStep {
+    fn predict(m: Self, history: [f32], mut ahead: [f32]) { if history.len() > 0 { ahead[0] = history[history.len() - 1] } }
+}
+
+/// It writes nothing at the period 2.
+@derive(Copy)
+priv struct SkipsThree {}
+
+impl Forecaster for SkipsThree {
+    fn predict(m: Self, history: [f32], mut ahead: [f32]) { if history.len() != 3 { std.slice.fill(mut ahead, 7.0) } }
+}
+
+test "a step that predict does not write has no forecast, and not that of the last origin" {
+    provide { std.tasks.PoolTasks } {
+        let p = full([1.0, 4.0, 2.0, 8.0], 1)?
+        let first = forecast(p, FirstStep {}, [1, 2], 2)?.points
+        assert first[0] == 4.0 && first[1] == 2.0 && first[2].is_nan() && first[3].is_nan()
+        let skips = forecast(p, SkipsThree {}, [1, 2, 3], 1)?.points
+        assert skips[0] == 7.0 && skips[1].is_nan() && skips[2] == 7.0
+    }
+}
+
+test "the models of the library give the forecasts of their own predict" {
+    provide { std.tasks.PoolTasks } {
+        let values: Vec<f32> = [((i * 7) % 11).to_f32() for i in 0..20u64]
+        let p = full(values, 1)?
+        // Consecutive origins and origins with gaps take different paths.
+        for origins in [[14u64, 15u64, 16u64], [1u64, 9u64, 19u64]] {
+            let naive = SeasonalNaive { season: 4 }
+            let average = WindowAverage { window: 5, min_samples: .Some(2) }
+            let line = Ar1 { slope_limit: 0.9 }
+            let shared = [forecast(p, naive, origins, 6)?, forecast(p, average, origins, 6)?, forecast(p, line, origins, 6)?]
+            for o in 0..3u64 {
+                let history = values.view_of()[0..origins[o] + 1]
+                let ahead = [Vec.filled<f32>(6, 0.0) for _ in 0..3u64]
+                naive.predict(history, mut ahead[0])
+                average.predict(history, mut ahead[1])
+                line.predict(history, mut ahead[2])
+                for m in 0..3u64 {
+                    for h in 0..6u64 { assert shared[m].points[h * 3 + o].to_bits() == ahead[m][h].to_bits() }
+                }
+            }
+        }
+    }
+}

@@ -46,27 +46,29 @@ priv fn put_stages(mut w: Words, mut out: std.bytes.Bytes) needs { std.tasks.Tas
     let clash = w.count() == 1
     let holes = w.counts()
     let names = [if clash && i == 0 { "total" } else { "s${1000 + i}" } for i in 0..n]
-    let panel = calibre.Panel.new(move names, periods, move data, move indptr, move starts, .None)?
-    let hierarchy = calibre.Hierarchy.from_attributes(panel.series, attributes, crossings, total)?
+    let panel = calibre.Panel.new(move names, periods, move data, move indptr, move starts)?
+    // Without crossings, a hierarchy takes a level for each attribute, and the case has no level at all.
+    if crossings.is_empty() { attributes.clear() }
+    let hierarchy = calibre.Hierarchy.from_attributes(panel.series, attributes, levels: move crossings, total: total)?
     let truth = hierarchy.aggregate(panel)?
     put(mut out, truth.data)
     put(mut out, [s.to_f32() for s in truth.starts])
     put(mut out, [k.to_f32() for k in hierarchy.level])
     put(mut out, [b.to_f32() for b in std.bytes.of_str(std.text.join(hierarchy.nodes, "\n"))])
-    let models: Vec<calibre.Forecasts> = [calibre.Model.WindowAverage { window }.forecast(panel, origins, horizon)?]
+    let models: Vec<calibre.Forecasts> = [calibre.forecast(panel, calibre.WindowAverage { window }, origins, horizon)?]
     put(mut out, models[0].points)
     let seasonal: Vec<f32> = []
     for season in seasons {
-        let naive = calibre.Model.SeasonalNaive { season }.forecast(panel, origins, horizon)?
+        let naive = calibre.forecast(panel, calibre.SeasonalNaive { season }, origins, horizon)?
         seasonal.append_copy(naive.points)
         models.push(move naive)
     }
     put(mut out, seasonal)
     let size = n * horizon * origins.len()
     for cell in holes { models[cell / size].points[cell % size] = std.f32.NAN }
-    let mixed = calibre.ExpWeights { eta, window: .Some(memory), max_weight }.combine(models, panel, strata)?
+    let mixed = calibre.combine(models, calibre.ExpWeights { eta, window: memory, max_weight }, panel, strata)?
     put(mut out, mixed.points)
-    let nodes = calibre.bottom_up(mixed, hierarchy)?
+    let nodes = calibre.reconcile(mixed, calibre.BottomUp {}, hierarchy)?
     put(mut out, nodes.points)
     let span = calibre.Target.Span { first, last }
     for score in [calibre.Score.Signed, calibre.Score.Absolute] {

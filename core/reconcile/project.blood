@@ -7,26 +7,8 @@ priv const SIDES: u64 = 64
 priv const SAFE_PIVOT: f64 = 1e-6
 priv const PASSES: u64 = 4
 
-/// Least variance of a node, as in calibre.
+/// Least variance of a node, as in the Python calibre.
 priv const LEAST_VARIANCE: f64 = 1e-12
-
-/// How a reconciler weighs the errors of the nodes. Bottom-up is `bottom_up`.
-///
-/// `history` holds the one-step errors of every node, from `residual_window`.
-pub enum Reconciler {
-    /// Each node weighs the same.
-    Ols,
-    /// The variance of a node is the number of its series.
-    WlsStruct,
-    /// The variance of a node is the mean square of its known errors.
-    WlsVar { history: FitErrors },
-    /// The covariance of the errors, shrunk to its diagonal as Schafer and Strimmer do. It reads the
-    /// columns where every node has an error, and it needs two of them.
-    ///
-    /// It refuses some histories that are almost one single error up to scale, which the Python version
-    /// answers. The variances that decide the result are then too small for float64 next to that error.
-    MinTShrink { history: FitErrors },
-}
 
 /// Covariance `W = diag(own) + common common'` of the errors of `N` nodes.
 priv struct Covariance {
@@ -36,40 +18,22 @@ priv struct Covariance {
     columns: u64
 }
 
-/// A reconciler that is fitted on a hierarchy, for repeated use.
+/// The factorization that moves the forecasts of the nodes.
 ///
 /// Let `C` have the rows of `constraints`, so that `C x = 0` when `x` is coherent. The result is
 /// `y - W C' (C W C')^-1 C y`: the only matrix to factor has the size of the aggregates.
-pub struct Projection {
-    priv tree: view Hierarchy
-    priv w: Covariance
+priv struct Factored {
+    w: Covariance
     /// `-(C common)'` as tiles `[T, TILE]`, one after the other.
-    priv gaps: Vec<f64>
-    priv factor: Cholesky
+    gaps: Vec<f64>
+    factor: Cholesky
     /// `C` by row, then by node.
-    priv rows: Vec<Vec<Term>>
-    priv columns: Vec<Vec<Term>>
+    rows: Vec<Vec<Term>>
+    columns: Vec<Vec<Term>>
 }
 
-/// Coherent forecasts of every node, from the forecasts of every node.
-pub fn reconcile(f: Forecasts, h: Hierarchy, method: Reconciler) -> Forecasts needs { std.tasks.Tasks } fails { Invalid } {
-    method.fit(h)?.reconcile(f)?
-}
-
-pub fn Reconciler.fit(r: Reconciler, h: Hierarchy) -> Projection from { h } needs { std.tasks.Tasks } fails { Invalid } {
+priv fn factored(h: Hierarchy, move w: Covariance) -> Factored needs { std.tasks.Tasks } fails { Invalid } {
     let count = h.count()
-    let w = match r {
-        .Ols => diagonal_covariance(Vec.filled<f64>(count, 1.0))
-        .WlsStruct => diagonal_covariance([h.children(node).len().to_f64() for node in 0..count])
-        .WlsVar { history } => {
-            check_history(history, count)?
-            diagonal_covariance(mean_squares(history)?)
-        }
-        .MinTShrink { history } => {
-            check_history(history, count)?
-            shrunk_covariance(history)?
-        }
-    }
     let rows = constraints(h, w.own)
     let columns = transpose(rows, count)
     let m = new_tiles(rows.len())
@@ -91,44 +55,14 @@ pub fn Reconciler.fit(r: Reconciler, h: Hierarchy) -> Projection from { h } need
         }
     }
     let factor = factor_cholesky(move m)?
-    Projection { tree: h, w: move w, gaps: move gaps, factor: move factor, rows: move rows, columns: move columns }
-}
-
-/// Coherent forecasts of every node, from the forecasts of every node.
-pub fn Projection.reconcile(p: Projection, f: Forecasts) -> Forecasts needs { std.tasks.Tasks } fails { Invalid } {
-    check_points(f)?
-    if f.count != p.tree.count() { fail Invalid { reason: "the reconciler needs the forecasts of every node" } }
-    if !all_finite(f.points) { fail Invalid { reason: "the reconciler needs finite forecasts" } }
-    let size = f.horizon * f.origins.len()
-    let points = sum_bottoms(project(p, f.points, size), size, p.tree, false)
-    Forecasts { points: move points, count: f.count, horizon: f.horizon, origins: f.origins.clone() }
-}
-
-/// Node errors of the reconciled forecasts, from the errors of every node.
-///
-/// Coherent sales stay unchanged, so the same map applies to the errors. A step and origin where a
-/// node has no error has none for any node.
-pub fn Projection.reconcile_errors(p: Projection, e: FitErrors) -> FitErrors needs { std.tasks.Tasks } fails { Invalid } {
-    if e.count != p.tree.count() { fail Invalid { reason: "the reconciler needs the errors of every node" } }
-    let size = e.horizon * e.origins.len()
-    let known = Vec.filled<bool>(size, true)
-    for node in 0..e.count {
-        for i in 0..size { known[i] = known[i] && e.errors[node * size + i].is_finite() }
-    }
-    let errors = sum_bottoms(project(p, e.errors, size), size, p.tree, false)
-    for i in 0..errors.len() {
-        if !known[i % size] { errors[i] = std.f32.NAN }
-    }
-    keep_finite(mut errors)
-    FitErrors { errors: move errors, count: e.count, horizon: e.horizon, origins: e.origins.clone() }
+    Factored { w: move w, gaps: move gaps, factor: move factor, rows: move rows, columns: move columns }
 }
 
 /// Reconciled values `[B, size]` of the bottom series from the values `[N, size]` of the nodes.
-priv fn project(p: Projection, values: [f32], size: u64) -> Vec<f32> needs { std.tasks.Tasks } {
-    let bottoms = p.tree.bottoms
+priv fn project(h: Hierarchy, p: Factored, values: [f32], size: u64) -> Vec<f32> needs { std.tasks.Tasks } {
     let starts = [i * SIDES for i in 0..(size + SIDES - 1) / SIDES]
-    let parts = std.tasks.par_map_dynamic(starts, 1) { from => project_columns(p, values, size, from, std.num.min(SIDES, size - from)) }
-    let out = Vec.filled<f32>(bottoms * size, 0.0)
+    let parts = std.tasks.par_map_dynamic(starts, 1) { from => project_columns(h, p, values, size, from, std.num.min(SIDES, size - from)) }
+    let out = Vec.filled<f32>(h.bottoms * size, 0.0)
     std.tasks.par_for_chunks_mut(mut out, size) { s, mut row =>
         for i in 0..starts.len() {
             let width = std.num.min(SIDES, size - starts[i])
@@ -139,8 +73,7 @@ priv fn project(p: Projection, values: [f32], size: u64) -> Vec<f32> needs { std
 }
 
 /// `project` for the `width` columns from `from`.
-priv fn project_columns(p: Projection, values: [f32], size: u64, from: u64, width: u64) -> Vec<f32> {
-    let h = p.tree
+priv fn project_columns(h: Hierarchy, p: Factored, values: [f32], size: u64, from: u64, width: u64) -> Vec<f32> {
     let t = p.w.columns
     let tiles = p.factor.upper.rows.len()
     // The columns after `width` stay 0.
@@ -195,6 +128,40 @@ priv fn common_gaps(w: Covariance, rows: [Vec<Term>], tiles: u64) -> Vec<f64> {
         }
     }
     out
+}
+
+/// Values `[N, size]` of the nodes from those of the bottom series. With `skip`, a node leaves out
+/// the NaN values of its series.
+priv fn sum_bottoms(bottoms: [f32], size: u64, h: Hierarchy, skip: bool) -> Vec<f32> needs { std.tasks.Tasks } {
+    let nodes = Vec.filled<f32>(h.count() * size, 0.0)
+    std.tasks.par_for_chunks_mut(mut nodes, size) { node, mut out =>
+        if node < h.bottoms {
+            let _ = std.slice.copy_from(mut out, bottoms[node * size..(node + 1) * size])
+        } else if skip {
+            sum_known(bottoms, h.children(node), mut out)
+        } else {
+            let sum = Vec.filled<f64>(size, 0.0)
+            for s in h.children(node) { accumulate(mut sum, bottoms[s.to_u64() * size..(s.to_u64() + 1) * size]) }
+            for i in 0..size { out[i] = sum[i].to_f32() }
+        }
+    }
+    nodes
+}
+
+priv fn sum_known(bottoms: [f32], children: [u32], mut out: [f32]) {
+    let size = out.len()
+    for i in 0..size {
+        let sum: f64 = 0.0
+        let known = false
+        for s in children {
+            let x = bottoms[s.to_u64() * size + i]
+            if !x.is_nan() {
+                sum += x.to_f64()
+                known = true
+            }
+        }
+        out[i] = if known { sum.to_f32() } else { std.f32.NAN }
+    }
 }
 
 priv fn diagonal_covariance(move own: Vec<f64>) -> Covariance { Covariance { own: move own, common: [], columns: 0 } }

@@ -27,6 +27,16 @@ pub struct Baseline {
     pub relative: bool = false
 }
 
+/// What `bootstrap_ci` measures, and how it draws.
+pub struct BootstrapOptions {
+    pub statistic: Statistic = .Mean
+    pub resample: Resample = .Series
+    pub baseline: Option<Baseline> = .None
+    /// Number of draws.
+    pub n_boot: u64 = 2000
+    pub level: f64 = 0.95
+}
+
 /// A statistic and its percentile interval. The three are NaN without a valid cell, and when the
 /// baseline of a relative difference is 0.
 @derive(Copy)
@@ -87,23 +97,15 @@ priv fn unit_places(resample: Resample, rows: u64, periods: u64) -> (Vec<u64>, u
     }
 }
 
-/// Percentile interval at `level` of a statistic of `values [series, periods]`, from `n_boot`
-/// draws. For a vector, give 1 period per series, or 1 series to draw blocks of time.
+/// Percentile interval of a statistic of `values [S, periods]`. For a vector, give 1 period per series, or 1
+/// series to draw blocks of time.
 ///
 /// `draw` gives a position below its argument, as `{ size => rng.below(size) }`. Each draw asks
 /// for one position per unit, or for the first period of each block. The units are the series, or
 /// the groups in the order of their labels, with at least one valid cell. Periods without a valid
 /// cell stay, so that neighbours stay neighbours.
-pub fn bootstrap_ci(
-    values: [f32],
-    periods: u64,
-    baseline: Option<Baseline>,
-    statistic: Statistic,
-    resample: Resample,
-    n_boot: u64,
-    level: f64,
-    draw: u64 -> u64,
-) -> Interval fails { Invalid } {
+pub fn bootstrap_ci(values: [f32], periods: u64, options: BootstrapOptions, draw: u64 -> u64) -> Interval fails { Invalid } {
+    let BootstrapOptions { statistic, resample, baseline, n_boot, level } = options
     if periods == 0 || values.len() % periods != 0 { fail Invalid { reason: "the values need one value per series and period" } }
     if baseline is .Some(b) && b.values.len() != values.len() { fail Invalid { reason: "the baseline needs the shape of the values" } }
     if n_boot == 0 { fail Invalid { reason: "a bootstrap needs a draw" } }

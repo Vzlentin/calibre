@@ -176,7 +176,7 @@ priv fn observe(p: Panel, node: u64, origins: [u64], step: u64, mut out: [f32]) 
     let n = origins.len()
     let from = origins[0] + step
     let start = p.starts[node]
-    let row = p.row(node)
+    let row = row_of(p, node)
     if origins[n - 1] - origins[0] == n - 1 && from >= start && from - start + n <= row.len() {
         let _ = std.slice.copy_from(mut out, row[from - start..from - start + n])
     } else {
@@ -198,7 +198,7 @@ priv fn total(mut out: [f32], first: u64, last: u64, read: (u64, mut [f32]) -> (
 /// True when one of the steps `first..=last` after `origin` is censored.
 priv fn any_censored(p: Panel, node: u64, origin: u64, first: u64, last: u64) -> bool {
     for step in first..=last {
-        if p.is_censored(node, origin + step) { return true }
+        if is_censored_at(p, node, origin + step) { return true }
     }
     false
 }
@@ -361,7 +361,7 @@ priv fn target_points(f: Forecasts, target: Target, columns: u64) -> Vec<f32> ne
             let (first, last) = covered(target, node, c)
             if depth == 1 {
                 total(mut out[c * n..(c + 1) * n], first, last) { step, mut sums =>
-                    let _ = std.slice.copy_from(mut sums, f.block(node)[(step - 1) * n..step * n])
+                    let _ = std.slice.copy_from(mut sums, block_of(f, node)[(step - 1) * n..step * n])
                 }
                 continue
             }

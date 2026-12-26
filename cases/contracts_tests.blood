@@ -1,0 +1,445 @@
+// The contracts as a user of the library sees them. A program outside of `calibre` writes a model, a combiner and
+// a reconciler, and runs them with the verbs of the library.
+namespace cases
+
+const NAN: f32 = std.f32.NAN
+
+/// True when both have the same values, and NaN in the same places.
+priv fn same(a: [f32], b: [f32]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] && !(a[i].is_nan() && b[i].is_nan()) { return false }
+    }
+    true
+}
+
+/// `same`, within the rounding of a few operations in float32.
+priv fn near(a: [f32], b: [f32]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if !(std.f32.abs(a[i] - b[i]) <= 0.00001) && !(a[i].is_nan() && b[i].is_nan()) { return false }
+    }
+    true
+}
+
+/// One value for each series, step and origin.
+priv fn forecasts_of(points: [f32], count: u64, horizon: u64, origins: [u64]) -> calibre.Forecasts {
+    calibre.Forecasts { points: points.to_vec(), count, horizon, origins: origins.to_vec() }
+}
+
+// A model.
+
+/// The last value, plus the mean step of the history for each step ahead.
+@derive(Copy)
+priv struct Drift {}
+
+impl calibre.Forecaster for Drift {
+    fn predict(m: Self, history: [f32], mut ahead: [f32]) {
+        let n = history.len()
+        for h in 0..ahead.len() {
+            ahead[h] = if n < 2 { NAN } else { history[n - 1] + (h + 1).to_f32() * (history[n - 1] - history[0]) / (n - 1).to_f32() }
+        }
+    }
+}
+
+/// The same value at each step. It must not be negative.
+@derive(Copy)
+priv struct Level { value: f32 }
+
+impl calibre.Forecaster for Level {
+    fn predict(m: Self, history: [f32], mut ahead: [f32]) { std.slice.fill(mut ahead, m.value) }
+
+    fn check(m: Self) -> () fails { calibre.Invalid } { if m.value < 0.0 { fail calibre.Invalid { reason: "a level must not be negative" } } }
+}
+
+/// One series in the periods 0 to 4 and one in the periods 2 to 7. The values after the period `cut` are other ones.
+priv fn uneven(cut: u64) -> calibre.Panel fails { calibre.Invalid } {
+    let data: Vec<f32> = [1.0, 3.0, 2.0, 10.0, 9.0, 10.0, 12.0, 11.0, 16.0, 22.0, 99.0]
+    let starts: Vec<u64> = [0, 2]
+    for i in 0..data.len() {
+        let period = if i < 5 { i } else { starts[1] + i - 5 }
+        if period > cut { data[i] = 500.0 + 7.0 * (i * i).to_f32() }
+    }
+    calibre.Panel.new(["short", "late"], 8, move data, [0, 5, 11], move starts)?
+}
+
+test "a model that only writes predict forecasts each series from each origin" {
+    provide { std.tasks.PoolTasks } {
+        let f = calibre.forecast(uneven(7)?, Drift {}, [1, 3, 6], 2)?
+        assert f.count == 2 && f.horizon == 2 && f.origins == [1, 3, 6] && f.quantiles.is_empty()
+        assert same(f.points, [
+            // The steps are 2, 3 and 2. The origin 6 is after the last value.
+            5.0, 13.0, 11.0
+            7.0, 16.0, 13.0
+            // The second series has no value at the origin 1. Then its steps are 2 and 3.
+            NAN, 14.0, 25.0
+            NAN, 16.0, 28.0
+        ])
+    }
+}
+
+test "a later value moves no earlier forecast of a user's model" {
+    provide { std.tasks.PoolTasks } {
+        let whole = calibre.forecast(uneven(7)?, Drift {}, [1, 3, 6], 2)?.points
+        for (cut, unchanged) in [(1u64, 1u64), (3u64, 2u64), (6u64, 3u64)] {
+            let other = calibre.forecast(uneven(cut)?, Drift {}, [1, 3, 6], 2)?.points
+            for i in 0..whole.len() {
+                // No value of the late series is before the origin 1.
+                if whole[i].is_nan() { assert other[i].is_nan() } else { assert (whole[i] == other[i]) == (i % 3 < unchanged) }
+            }
+        }
+    }
+}
+
+test "max_history hides the old values from a user's model" {
+    provide { std.tasks.PoolTasks } {
+        // Only the last step counts: 2, 8 and -1, then 2 and 6.
+        let f = calibre.forecast(uneven(7)?, Drift {}, [1, 3, 6], 2, max_history: .Some(2))?
+        assert same(f.points, [
+            5.0, 18.0, 8.0
+            7.0, 26.0, 7.0
+            NAN, 14.0, 28.0
+            NAN, 16.0, 34.0
+        ])
+        assert calibre.forecast(uneven(7)?, Drift {}, [6], 1, max_history: .Some(1))?.points.all({ x => x.is_nan() })
+        assert (try calibre.forecast(uneven(7)?, Drift {}, [6], 1, max_history: .Some(0))).is_err()
+    }
+}
+
+test "a refusal in the check of a user's model is the answer of forecast" {
+    provide { std.tasks.PoolTasks } {
+        let sales = uneven(7)?
+        assert calibre.forecast(sales, Level { value: 4.0 }, [3], 1)?.points == [4.0, 4.0]
+        let .Err(refusal) = try calibre.forecast(sales, Level { value: -4.0 }, [3], 1) else { std.test.fail_msg("the negative level is accepted"); return }
+        assert refusal == calibre.Invalid { reason: "a level must not be negative" }
+    }
+}
+
+test "forecast refuses a horizon of 0, and origins that do not go up inside the calendar" {
+    provide { std.tasks.PoolTasks } {
+        let sales = uneven(7)?
+        assert (try calibre.forecast(sales, Drift {}, [3, 7], 1)).is_ok()
+        assert (try calibre.forecast(sales, Drift {}, [3, 7], 0)).is_err()
+        let bad: Vec<Vec<u64>> = [[], [7, 3], [3, 3], [3, 8]]
+        for i in 0..bad.len() {
+            if (try calibre.forecast(sales, Drift {}, bad[i], 1)).is_ok() { std.test.fail_msg("the bad origins $i are accepted") }
+        }
+    }
+}
+
+// A combiner.
+
+/// Each model weighs 1 over its loss, and 1 before its first error.
+@derive(Copy)
+priv struct InverseLoss {}
+
+impl calibre.Combiner for InverseLoss {
+    fn weigh(c: Self, losses: [f64], mut weights: [f64]) {
+        for i in 0..weights.len() { weights[i] = if losses[i].is_nan() { 1.0 } else { 1.0 / losses[i] } }
+    }
+}
+
+/// The weights of two models, whatever their losses.
+@derive(Copy)
+priv struct Fixed { first: f64, second: f64 }
+
+impl calibre.Combiner for Fixed {
+    fn weigh(c: Self, losses: [f64], mut weights: [f64]) {
+        weights[0] = c.first
+        weights[1] = c.second
+    }
+}
+
+test "a combiner that only writes weigh gives a weighted mean for each stratum" {
+    provide { std.tasks.PoolTasks } {
+        // Five periods. The last one is after every origin.
+        let truth = calibre.Panel.complete(["a", "b", "c"], [
+            10.0, 10.0, 10.0, 13.0, 90.0
+            20.0, 20.0, 20.0, 20.0, 90.0
+            30.0, 30.0, 30.0, 30.0, 90.0
+        ])?
+        let origins: Vec<u64> = [0, 1, 2, 3]
+        // Each model gives one value per series, for 2 steps and 4 origins.
+        let models = [forecasts_of([values[i / 8] for i in 0..24u64], 3, 2, origins) for values in [[14.0f32, 21.0, 33.0], [8.0f32, 18.0, 36.0]]]
+        let f = calibre.combine(models, InverseLoss {}, truth, [0, 1, 1])?
+        assert f.count == 3 && f.horizon == 2 && f.origins == origins
+        assert near(f.points, [
+            // The errors of `a` are 4, 4, 1 and 2, 2, 5. So the weights are 1 to 1, 1 to 2, and equal at the end.
+            11.0, 10.0, 10.0, 11.0
+            // The error of the second step is known one period later. Its means at the end are 2.5 and 3.5.
+            11.0, 11.0, 10.0, 11.5
+            // `b` and `c` share the errors: (1 + 3) / 2 and (2 + 6) / 2 give the weights 2 to 1.
+            19.5, 20.0, 20.0, 20.0
+            19.5, 19.5, 20.0, 20.0
+            34.5, 34.0, 34.0, 34.0
+            34.5, 34.5, 34.0, 34.0
+        ])
+    }
+}
+
+test "an infinite weight takes one model alone, weights of 0 take none, and a missing forecast leaves its weight" {
+    provide { std.tasks.PoolTasks } {
+        let truth = calibre.Panel.complete(["a"], [1.0, 1.0, 1.0, 1.0])?
+        let origins: Vec<u64> = [0, 1, 2, 3]
+        let models = [forecasts_of([8.0, NAN, 8.0, NAN], 1, 1, origins), forecasts_of([4.0, 4.0, NAN, NAN], 1, 1, origins)]
+        let inf = std.f64.INFINITY
+        // The weights, and the forecast at each origin.
+        let cases: Vec<(Fixed, Vec<f32>)> = [
+            (Fixed { first: 3.0, second: 1.0 }, [7.0, 4.0, 8.0, NAN]),
+            (Fixed { first: inf, second: 1.0 }, [8.0, NAN, 8.0, NAN]),
+            (Fixed { first: 1.0, second: inf }, [4.0, 4.0, NAN, NAN]),
+            (Fixed { first: 0.0, second: 0.0 }, [NAN, NAN, NAN, NAN]),
+            // The only model with a forecast has no weight.
+            (Fixed { first: 0.0, second: 2.0 }, [4.0, 4.0, NAN, NAN]),
+        ]
+        for i in 0..cases.len() {
+            if !same(calibre.combine(models, cases[i].0, truth, [0])?.points, cases[i].1) { std.test.fail_msg("the weights $i give another forecast") }
+        }
+    }
+}
+
+/// Two series over 12 periods. The values of the second one after the period `cut` are other ones.
+priv fn twelve(cut: u64) -> calibre.Panel fails { calibre.Invalid } {
+    let data: Vec<f32> = [((i * 7) % 11).to_f32() for i in 0..12u64]
+    for i in 0..12u64 { data.push(if i > cut { 300.0 + i.to_f32() } else { ((i * 5) % 13).to_f32() }) }
+    calibre.Panel.complete(["a", "b"], move data)?
+}
+
+test "the losses that a user's combiner gets at an origin hold no later value" {
+    provide { std.tasks.PoolTasks } {
+        let origins: Vec<u64> = [o for o in 1..11u64]
+        let n = origins.len()
+        let models = [forecasts_of(Vec.filled<f32>(2 * 2 * n, value), 2, 2, origins) for value in [2.5f32, 6.5]]
+        for strata in [[0u32, 1u32], [0u32, 0u32]] {
+            let whole = calibre.combine(models, InverseLoss {}, twelve(12)?, strata)?.points
+            for cut in 3..=8u64 {
+                let other = calibre.combine(models, InverseLoss {}, twelve(cut)?, strata)?.points
+                let reacts: Vec<bool> = [false, false]
+                for i in 0..whole.len() {
+                    if whole[i] != other[i] {
+                        assert origins[i % n] > cut
+                        reacts[i / (2 * n)] = true
+                    }
+                }
+                // The first series never changes, so only a shared stratum moves its weights.
+                assert reacts[1] && reacts[0] == (strata[1] == 0)
+            }
+        }
+    }
+}
+
+// A reconciler.
+
+/// The variances of the errors, as the user knows them.
+priv struct Trust { variances: Vec<f64> }
+
+impl calibre.Reconciler for Trust {
+    fn spread(r: Self, tree: calibre.Hierarchy) -> calibre.Spread fails { calibre.Invalid } {
+        if r.variances.len() != tree.count() { fail calibre.Invalid { reason: "trust needs a variance for each node" } }
+        .Variances(r.variances.clone())
+    }
+}
+
+/// Two series and their total.
+priv fn pair_and_total() -> calibre.Hierarchy fails { calibre.Invalid } { calibre.Hierarchy.from_attributes(["a", "b"], [])? }
+
+// The total is above its series by 8, then by 4. With the variances 1, 2 and 1, the nodes take 1/4, 2/4 and 1/4 of that.
+const APART: [f32; 6] = [10.0, 5.0, 20.0, 7.0, 38.0, 16.0]
+const JOINED: [f32; 6] = [12.0, 6.0, 24.0, 9.0, 36.0, 15.0]
+
+test "a reconciler that only gives variances moves each node by its share of the gap" {
+    provide { std.tasks.PoolTasks } {
+        let f = calibre.reconcile(forecasts_of(APART, 3, 1, [4, 6]), Trust { variances: [1.0, 2.0, 1.0] }, pair_and_total()?)?
+        assert f.count == 3 && f.horizon == 1 && f.origins == [4, 6]
+        assert near(f.points, JOINED)
+        for o in 0..2u64 { assert f.points[4 + o] == f.points[o] + f.points[2 + o] }
+    }
+}
+
+test "a user's reconciler is fitted once, for several forecasts and their errors" {
+    provide { std.tasks.PoolTasks } {
+        let tree = pair_and_total()?
+        let fitted = calibre.fit_reconciler(Trust { variances: [1.0, 2.0, 1.0] }, tree)?
+        assert near(fitted.reconcile(forecasts_of(APART, 3, 1, [4, 6]))?.points, JOINED)
+        // The gap is -4.
+        assert near(fitted.reconcile(forecasts_of([4.0, 4.0, 4.0], 3, 1, [7]))?.points, [3.0, 2.0, 5.0])
+        let errors = fitted.reconcile_errors(calibre.FitErrors.new(APART.to_vec(), 3, 1, [4, 6])?)?
+        assert near(errors.errors, JOINED) && errors.origins == [4, 6]
+    }
+}
+
+test "a refusal of a user's reconciler is the answer of reconcile" {
+    provide { std.tasks.PoolTasks } {
+        let tree = pair_and_total()?
+        let want = calibre.Invalid { reason: "trust needs a variance for each node" }
+        let short = Trust { variances: [1.0, 2.0] }
+        let .Err(once) = try calibre.reconcile(forecasts_of(APART, 3, 1, [4, 6]), short, tree) else { std.test.fail_msg("reconcile takes 2 variances"); return }
+        assert once == want
+        assert (try calibre.fit_reconciler(short, tree)).is_err()
+    }
+}
+
+// The methods of the library, with the same verbs.
+
+test "the models of the library run with forecast" {
+    provide { std.tasks.PoolTasks } {
+        let level = calibre.Panel.complete(["a"], [5.0, 1.0, 2.0, 6.0, 3.0])?
+        // The last two values, again and again. The origin 0 has seen only one.
+        assert same(calibre.forecast(level, calibre.SeasonalNaive { season: 2 }, [0, 1, 4], 3)?.points, [NAN, 5.0, 6.0, NAN, 1.0, 3.0, NAN, 5.0, 6.0])
+        assert same(calibre.forecast(level, calibre.WindowAverage { window: 2 }, [0, 1, 4], 2)?.points, [NAN, 3.0, 4.5, NAN, 3.0, 4.5])
+
+        // Each value is 4 plus half of the one before, so the line stays at 8 and the distance to it halves.
+        let halves = calibre.Panel.complete(["a"], [0.0, 4.0, 6.0, 7.0])?
+        assert near(calibre.forecast(halves, calibre.Ar1 { slope_limit: 0.9 }, [1, 3], 2)?.points, [NAN, 7.5, NAN, 7.75])
+
+        // Each value is 1 above that of the last season, and 7 values are the fewest for a season of 2.
+        let climb = calibre.Panel.complete(["a"], [1.0, 5.0, 2.0, 6.0, 3.0, 7.0, 4.0])?
+        assert near(calibre.forecast(climb, calibre.SeasonalArima { season: 2 }, [5, 6], 3)?.points, [NAN, 8.0, NAN, 5.0, NAN, 9.0])
+    }
+}
+
+test "the combiners of the library run with combine" {
+    provide { std.tasks.PoolTasks } {
+        // The first model misses the first series by 1 and the second one by 3. The second model does the reverse.
+        let truth = calibre.Panel.complete(["a", "b"], [2.0, 2.0, 2.0, 2.0, 4.0, 4.0, 4.0, 4.0])?
+        let models = [forecasts_of(Vec.filled<f32>(6, value), 2, 1, [0, 1, 2]) for value in [1.0f32, 5.0]]
+        let strata: Vec<u32> = [0, 1]
+
+        // The mean loss is 2, so the weights are 1 to exp(-1), and the better model has the share 1 / (1 + exp(-1)) = 0.7310586.
+        assert near(calibre.combine(models, calibre.ExpWeights {}, truth, strata)?.points, [3.0, 2.0757657, 2.0757657, 3.0, 3.9242343, 3.9242343])
+        assert near(calibre.combine(models, calibre.ExpWeights { max_weight: 0.6 }, truth, strata)?.points, [3.0, 2.6, 2.6, 3.0, 3.4, 3.4])
+        // The mean of the models, until the first error is known.
+        assert same(calibre.combine(models, calibre.BestPerStratum {}, truth, strata)?.points, [3.0, 1.0, 1.0, 3.0, 5.0, 5.0])
+
+        // The validation has the origins 0 and 1, and its choice holds for each origin.
+        let frozen = calibre.FrozenBestPerStratum { validation_end: 2, window: 2 }
+        assert same(calibre.combine(models, frozen, truth, strata)?.points, [1.0, 1.0, 1.0, 5.0, 5.0, 5.0])
+        assert frozen.select(models, truth, strata)? == [.Some(0), .Some(1)]
+        assert frozen.fit_origins(truth.periods, 0..2)? == [0, 1]
+        let second_only = calibre.FrozenBestPerStratum { validation_end: 2, window: 2, eligible: .Some([false, true, true, true]) }
+        assert same(calibre.combine(models, second_only, truth, strata)?.points, [5.0, 5.0, 5.0, 5.0, 5.0, 5.0])
+    }
+}
+
+test "the reconcilers of the library run with reconcile" {
+    provide { std.tasks.PoolTasks } {
+        // The total is above its series by 6.
+        let tree = pair_and_total()?
+        let f = forecasts_of([10.0, 20.0, 36.0], 3, 1, [9])
+        assert same(calibre.reconcile(f, calibre.BottomUp {}, tree)?.points, [10.0, 20.0, 30.0])
+        assert same(calibre.reconcile(forecasts_of([10.0, 20.0], 2, 1, [9]), calibre.BottomUp {}, tree)?.points, [10.0, 20.0, 30.0])
+        // Shares of 1/3 each, then of 1/4, 1/4 and 2/4.
+        assert near(calibre.reconcile(f, calibre.Ols {}, tree)?.points, [12.0, 22.0, 34.0])
+        assert near(calibre.reconcile(f, calibre.WlsStruct {}, tree)?.points, [11.5, 21.5, 33.0])
+
+        // The mean squares are 1, 4 and 1. No node moves with another one, so the shrunk covariance is the same diagonal.
+        let truth = tree.aggregate(calibre.Panel.complete(["a", "b"], [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])?)?
+        let past = forecasts_of([1.0, 1.0, -1.0, -1.0, 2.0, -2.0, 2.0, -2.0, 1.0, -1.0, -1.0, 1.0], 3, 1, [0, 1, 2, 3])
+        let errors = calibre.one_step_errors(past, truth, [0, 1, 2, 3])?
+        assert errors.errors == [-1.0, -1.0, 1.0, 1.0, -2.0, 2.0, -2.0, 2.0, -1.0, 1.0, 1.0, -1.0]
+        assert near(calibre.reconcile(f, calibre.WlsVar { errors: errors.clone() }, tree)?.points, [11.0, 24.0, 35.0])
+        assert near(calibre.reconcile(f, calibre.MinTShrink { errors: move errors }, tree)?.points, [11.0, 24.0, 35.0])
+    }
+}
+
+// The defaults.
+
+test "a hierarchy has a level for each attribute, and the total" {
+    let attributes: Vec<calibre.Attribute> = [
+        calibre.Attribute { name: "region", values: ["north", "north", "south", "south"] },
+        calibre.Attribute { name: "kind", values: ["tea", "milk", "tea", "milk"] },
+    ]
+    let series: Vec<str> = ["a", "b", "c", "d"]
+    let tree = calibre.Hierarchy.from_attributes(series, attributes)?
+    assert tree.nodes == ["a", "b", "c", "d", "region=north", "region=south", "kind=milk", "kind=tea", "total"]
+    assert tree.level == [0, 0, 0, 0, 1, 1, 2, 2, 3]
+    assert calibre.Hierarchy.from_attributes(series, attributes, total: false)?.nodes == ["a", "b", "c", "d", "region=north", "region=south", "kind=milk", "kind=tea"]
+    // One level that crosses both attributes repeats the series, so only the total is left.
+    assert calibre.Hierarchy.from_attributes(series, attributes, levels: [[0, 1]])?.nodes == ["a", "b", "c", "d", "total"]
+    provide { std.tasks.PoolTasks } {
+        assert tree.aggregate(calibre.Panel.complete(move series, [1.0, 2.0, 4.0, 8.0])?)?.data == [1.0, 2.0, 4.0, 8.0, 3.0, 12.0, 10.0, 5.0, 15.0]
+    }
+}
+
+test "a combiner without a window counts every known origin" {
+    provide { std.tasks.PoolTasks } {
+        // The first model misses by 121 once, then by 1. The second one always misses by 2. After 40 known origins
+        // the mean losses are 4 and 2, and over any shorter window the first model is the better one.
+        let truth = calibre.Panel.complete(["a"], Vec.filled<f32>(41, 0.0))?
+        let origins: Vec<u64> = [o for o in 0..41u64]
+        let first = Vec.filled<f32>(41, 1.0)
+        first[0] = 121.0
+        let models = [forecasts_of(first, 1, 1, origins), forecasts_of(Vec.filled<f32>(41, 2.0), 1, 1, origins)]
+        assert calibre.combine(models, calibre.BestPerStratum {}, truth, [0])?.points[40] == 2.0
+        assert calibre.combine(models, calibre.BestPerStratum { window: 39 }, truth, [0])?.points[40] == 1.0
+        // The mean loss is 3, so the weights are exp(-2/3) to 1.
+        assert near([calibre.combine(models, calibre.ExpWeights {}, truth, [0])?.points[40]], [1.6607564])
+        assert near([calibre.combine(models, calibre.ExpWeights { window: 39 }, truth, [0])?.points[40]], [1.3392436])
+    }
+}
+
+/// Every setting of `Booster`.
+priv fn written_out() -> calibre.Booster {
+    calibre.Booster { loss: .Squared, trees: 100, rate: 0.1, leaves: 31, depth: 0, min_leaf: 20, row_share: 1.0, column_share: 1.0, l2: 0.0, seed: 0 }
+}
+
+test "a booster without settings has the defaults of LightGBM" {
+    provide { std.tasks.PoolTasks } {
+        let random = std.rand.seeded(5)
+        let cells: Vec<f32> = [random.below(1000).to_f32() / 100.0 for _ in 0..3 * 900u64]
+        let y: Vec<f32> = [cells[3 * r] * cells[3 * r + 1] + 3.0 * cells[3 * r + 2] + random.below(5).to_f32() for r in 0..900u64]
+        let x = calibre.Table.from_rows(cells, 3)?
+        let plain = calibre.Booster {}.fit(x, y)?.predict(x)
+        assert plain == written_out().fit(x, y)?.predict(x)
+        // Each setting counts on this table. Else another default could pass.
+        let others: Vec<calibre.Booster> = [
+            calibre.Booster { loss: .Poisson, ..written_out() },
+            calibre.Booster { trees: 99, ..written_out() },
+            calibre.Booster { rate: 0.11, ..written_out() },
+            calibre.Booster { leaves: 30, ..written_out() },
+            calibre.Booster { depth: 6, ..written_out() },
+            calibre.Booster { min_leaf: 19, ..written_out() },
+            calibre.Booster { row_share: 0.9, ..written_out() },
+            calibre.Booster { column_share: 0.7, ..written_out() },
+            calibre.Booster { l2: 0.1, ..written_out() },
+        ]
+        for i in 0..others.len() {
+            if others[i].fit(x, y)?.predict(x) == plain { std.test.fail_msg("the setting $i changes nothing") }
+        }
+        // The seed only draws rows and columns.
+        let drawn = calibre.Booster { row_share: 0.5 }.fit(x, y)?.predict(x)
+        assert drawn == calibre.Booster { row_share: 0.5, ..written_out() }.fit(x, y)?.predict(x)
+        assert drawn != calibre.Booster { row_share: 0.5, seed: 1 }.fit(x, y)?.predict(x)
+    }
+}
+
+/// A regressor that always forecasts the number of rows of its fit.
+priv fn rows_of_fit(g: calibre.GlobalForecaster, sales: calibre.Panel, origins: [u64]) -> Vec<f32> needs { std.tasks.Tasks } fails { calibre.Invalid } {
+    g.forecast_with<f32>(sales, origins, 1, 1, { x, _ => .Ok([x.rows().to_f32()]) }, { rows, x => Vec.filled<f32>(x.rows(), rows) })?[0].points.clone()
+}
+
+test "a global model with a calendar and features alone keeps the rows that miss a lag, and fits at each origin" {
+    provide { std.tasks.PoolTasks } {
+        let sales = calibre.Panel.complete(["a", "b"], [1.0, -2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0])?
+        let calendar = calibre.Calendar.new([d for d in 0..7i64])
+        let g = calibre.GlobalForecaster { calendar: move calendar, features: calibre.Features { lags: [2] } }
+        // Each series has 4 values at the origin 3, and 5 at the origin 4.
+        assert rows_of_fit(g, sales, [3, 4])? == [8.0, 10.0, 8.0, 10.0]
+        // The first two values of a series have no lag of 2.
+        assert rows_of_fit(calibre.GlobalForecaster { drop_missing: true, ..g }, sales, [3, 4])? == [4.0, 6.0, 4.0, 6.0]
+    }
+}
+
+/// The three values and the three counts of an interval.
+priv fn numbers(r: calibre.Interval) -> (Vec<f64>, Vec<u64>) { ([r.estimate, r.lower, r.upper], [r.n, r.n_units, r.n_draws]) }
+
+test "bootstrap_ci without options draws 2,000 times the series, for the mean at 95%" {
+    let values: Vec<f32> = [((i * i * 7) % 31).to_f32() for i in 0..20u64]
+    let (first, second) = (std.rand.seeded(3), std.rand.seeded(3))
+    let (found, counts) = numbers(calibre.bootstrap_ci(values, 4, calibre.BootstrapOptions {}, { size => first.below(size) })?)
+    let all = calibre.BootstrapOptions { statistic: .Mean, resample: .Series, baseline: .None, n_boot: 2000, level: 0.95 }
+    let (wanted, _) = numbers(calibre.bootstrap_ci(values, 4, all, { size => second.below(size) })?)
+    assert found == wanted
+    assert counts == [20, 5, 2000]
+    assert found[1] < found[0] && found[0] < found[2]
+}

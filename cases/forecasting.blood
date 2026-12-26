@@ -53,7 +53,7 @@ priv fn read_models(mut w: Words) -> Vec<Regressor> fails { calibre.Invalid } {
         models.push(.Trees(calibre.Booster {
             loss: loss_of(losses[m], power[m].to_f64())?
             trees: trees[m], rate: rate[m].to_f64(), leaves: leaves[m], depth: depth[m], min_leaf: min_leaf[m]
-            rows: rows[m].to_f64(), columns: columns[m].to_f64(), l2: l2[m].to_f64(), seed
+            row_share: rows[m].to_f64(), column_share: columns[m].to_f64(), l2: l2[m].to_f64(), seed
         }))
     }
     models
@@ -100,26 +100,26 @@ priv fn panel_case(mut w: Words, mut out: std.bytes.Bytes) needs { std.tasks.Tas
     let dates = [date_feature(index)? for index in w.counts()]
     let covariates = w.reals()
     let scaled = w.count() == 1
-    let dropna = w.count() == 1
-    let count_targets = w.count() == 1
+    let drop_missing = w.count() == 1
+    let counts = w.count() == 1
     let labels = w.counts()
     let pools: Option<Vec<Option<u32>>> = if labels.is_empty() { .None } else { .Some([if k == 0 { .None } else { .Some(k.to_u32()) } for k in labels]) }
     let models = read_models(mut w)?
     let periods = days.len() - horizon
     let names = ["s${100000 + i}" for i in 0..n]
-    let now: Option<calibre.Panel> = if history.is_empty() { .None } else { .Some(calibre.Panel.new(names.clone(), periods, move history, indptr.clone(), starts.clone(), .None)?) }
-    let past = calibre.Panel.new(move names, periods, move data, move indptr, move starts, .None)?
-    let known = calibre.Known.new(move days, n, move covariates)?
-    let forecaster = calibre.GlobalForecaster.new(calibre.GlobalForecaster.Config {
+    let now: Option<calibre.Panel> = if history.is_empty() { .None } else { .Some(calibre.Panel.new(names.clone(), periods, move history, indptr.clone(), starts.clone())?) }
+    let past = calibre.Panel.new(move names, periods, move data, move indptr, move starts)?
+    let forecaster = calibre.GlobalForecaster {
+        calendar: calibre.Calendar.new(move days).with_covariates(move covariates)
         features: calibre.Features { lags: move lags, means: move means, dates: move dates, scaled }
-        refit_every, fit_periods, lookback, max_history, dropna, count_targets, pools: move pools
-    })?
+        refit_every, fit_periods, lookback, max_history, drop_missing, counts, pools: move pools
+    }
     let forecasts = if frozen {
-        let fit = forecaster.fit(past, known, origins[0], models.len(), { x, y => try train(models, x, y) })?
+        let fit = forecaster.fit_with(past, origins[0], models.len(), { x, y => try train(models, x, y) })?
         let seen = if now is .Some(p) { p } else { past }
-        forecaster.predict(fit, seen, known, origins, horizon, { m, x => predict(m, x) })?
+        forecaster.predict_with(fit, seen, origins, horizon, { m, x => predict(m, x) })?
     } else {
-        forecaster.forecast(past, known, origins, horizon, models.len(), { x, y => try train(models, x, y) }, { m, x => predict(m, x) })?
+        forecaster.forecast_with(past, origins, horizon, models.len(), { x, y => try train(models, x, y) }, { m, x => predict(m, x) })?
     }
     out.push_u32_le((models.len() * n * horizon * origins.len()).to_u32())
     for f in forecasts { for x in f.points { out.push_u32_le(x.to_bits()) } }
@@ -139,8 +139,8 @@ priv fn sarima_case(mut w: Words, mut out: std.bytes.Bytes) needs { std.tasks.Ta
     let horizon = w.count()
     let y = w.reals()
     let n = y.len()
-    let panel = calibre.Panel.new(["y"], n, move y, [0, n], [0], .None)?
-    put(mut out, calibre.Model.SeasonalArima { season }.forecast(panel, [n - 1], horizon)?.points)
+    let panel = calibre.Panel.complete(["y"], move y)?
+    put(mut out, calibre.forecast(panel, calibre.SeasonalArima { season }, [n - 1], horizon)?.points)
 }
 
 /// Run one case of `python/model_cases.py`.

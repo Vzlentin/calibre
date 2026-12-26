@@ -1,0 +1,17 @@
+namespace calibre
+
+/// Variances from outside of the library.
+priv struct Given { variances: Vec<f64> }
+
+impl Reconciler for Given {
+    fn spread(r: Self, tree: Hierarchy) -> Spread fails { Invalid } { .Variances(r.variances.clone()) }
+}
+
+test "a spread needs one variance per node, finite and above 0" {
+    provide { std.tasks.PoolTasks } {
+        // Two series and their total.
+        assert reconciles([1.0, 2.0, 4.0], Given { variances: [1.0, 2.0, 1e-9] })
+        for size in [0u64, 2, 4] { assert !reconciles([1.0, 2.0, 4.0], Given { variances: Vec.filled<f64>(size, 1.0) }) }
+        for bad in [0.0f64, -1.0, std.f64.INFINITY, std.f64.NAN] { assert !reconciles([1.0, 2.0, 4.0], Given { variances: [1.0, bad, 1.0] }) }
+    }
+}

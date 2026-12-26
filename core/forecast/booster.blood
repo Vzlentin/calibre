@@ -2,25 +2,26 @@ namespace calibre
 
 /// Gradient boosted trees on histograms, a regressor for `GlobalForecaster`. NaN is a missing value: each split learns its side.
 ///
-/// Trees grow leaf by leaf, the best split first. The same seed gives the same model, for any number of threads.
+/// Trees grow leaf by leaf, the best split first. The same seed gives the same model, for any number of threads. The
+/// defaults are those of LightGBM.
 pub struct Booster {
-    pub loss: Objective
-    pub trees: u64
+    pub loss: Objective = .Squared
+    pub trees: u64 = 100
     /// Share of the value of each tree that the model takes.
-    pub rate: f64
+    pub rate: f64 = 0.1
     /// Most leaves of a tree, 0 is no limit.
-    pub leaves: u64
+    pub leaves: u64 = 31
     /// Most splits above a leaf, 0 is no limit.
-    pub depth: u64
+    pub depth: u64 = 0
     /// Fewest rows of a leaf. With the Poisson and the Tweedie loss, a leaf has about that many.
-    pub min_leaf: u64
+    pub min_leaf: u64 = 20
     /// Share of the rows that each tree draws.
-    pub rows: f64
+    pub row_share: f64 = 1.0
     /// Share of the columns that each tree draws.
-    pub columns: f64
+    pub column_share: f64 = 1.0
     /// Penalty on the square of the leaf values.
-    pub l2: f64
-    pub seed: u64
+    pub l2: f64 = 0.0
+    pub seed: u64 = 0
 }
 
 /// The trees that `Booster.fit` trained.
@@ -45,7 +46,7 @@ priv fn Booster.check(b: Booster, x: Table, y: [f32]) fails { Invalid } {
     }
     if !valid { fail Invalid { reason: "a Tweedie power lies between 1 and 2, and a quantile level between 0 and 1" } }
     if b.trees == 0 || b.leaves == 1 || b.min_leaf == 0 { fail Invalid { reason: "a booster needs a tree, 2 leaves and a row in each leaf" } }
-    if !is_share(b.rows) || !is_share(b.columns) { fail Invalid { reason: "the share of the rows and of the columns must be above 0 and at most 1" } }
+    if !is_share(b.row_share) || !is_share(b.column_share) { fail Invalid { reason: "the share of the rows and of the columns must be above 0 and at most 1" } }
     if !is_positive(b.rate) || !(b.l2 >= 0.0) || !b.l2.is_finite() { fail Invalid { reason: "the rate must be above 0, and l2 at least 0" } }
     if y.is_empty() || x.rows != y.len() { fail Invalid { reason: "a fit needs a target for each row of the table" } }
     if !all_finite(y) { fail Invalid { reason: "targets must be finite" } }
@@ -75,8 +76,8 @@ pub fn Booster.fit(b: Booster, x: Table, y: [f32]) -> Boosted needs { std.tasks.
     let trees: Vec<Vec<Node>> = []
     for t in 0..(if binned.useful.is_empty() { 0 } else { b.trees }) {
         let seed = std.rand.splitmix_word(b.seed, t + 1)
-        let drawn = draw(binned.useful, b.columns, std.rand.splitmix_word(seed, 0))
-        let units = begin(mut blocks, b.loss, y, b.rows, std.rand.splitmix_word(seed, 1))
+        let drawn = draw(binned.useful, b.column_share, std.rand.splitmix_word(seed, 0))
+        let units = begin(mut blocks, b.loss, y, b.row_share, std.rand.splitmix_word(seed, 1))
         let (nodes, leaves) = grow(mut blocks, binned, drawn, units, shape)
         if leaves.len() == 1 { continue }
         let values: Vec<f64> = if b.loss is .Quantile { level } { residuals(blocks, y, level, leaves.len()) } else { [step_of(leaf, units, b.l2) for leaf in leaves] }

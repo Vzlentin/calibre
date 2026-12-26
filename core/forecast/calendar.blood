@@ -14,7 +14,7 @@ pub enum DateFeature {
 }
 
 /// Value of the feature on `day`, in days since 1970-01-01.
-pub fn DateFeature.of(f: DateFeature, day: i64) -> f32 {
+priv fn date_value(f: DateFeature, day: i64) -> f32 {
     let date = std.time.civil_from_days(day)
     match f {
         .Week => {
@@ -39,30 +39,31 @@ priv fn day_of_year(day: i64) -> i64 {
     day - std.time.days_from_civil(std.time.Date { month: 1, day: 1, ..date }) + 1
 }
 
-/// What is known of every period of a panel and of the horizon after it: dates and covariates.
-pub struct Known {
+/// The date of each period of a panel and of the horizon after it, and what is known ahead of time.
+pub struct Calendar {
     priv days: Vec<i64>
+    /// `[K, S, T]`, empty without covariates.
     priv covariates: Vec<f32>
-    priv series: u64
 }
 
-/// `days [T]` are days since 1970-01-01, and `covariates [K, S, T]` can be empty.
-pub fn Known.new(move days: Vec<i64>, series: u64, move covariates: Vec<f32>) -> Known fails { Invalid } {
-    let n = days.len()
-    if n == 0 || series == 0 { fail Invalid { reason: "a calendar needs a period and a series" } }
-    if days[0] < std.time.CIVIL_MIN_DAY + 7 || days[n - 1] > std.time.CIVIL_MAX_DAY - 7 { fail Invalid { reason: "a date is out of range" } }
-    if !is_increasing(days) { fail Invalid { reason: "dates must be strictly increasing" } }
-    if covariates.len() % (series * n) != 0 { fail Invalid { reason: "a covariate needs a value for each series and period" } }
-    if !all_finite(covariates) { fail Invalid { reason: "covariates must be finite" } }
-    Known { days: move days, covariates: move covariates, series }
+/// `days` are days since 1970-01-01, strictly increasing.
+pub fn Calendar.new(move days: Vec<i64>) -> Calendar { Calendar { days: move days, covariates: [] } }
+
+/// The same calendar, with covariates `[K, S, T]` such as a price or a holiday.
+pub fn Calendar.with_covariates(move c: Calendar, move covariates: Vec<f32>) -> Calendar { Calendar { covariates: move covariates, ..c } }
+
+/// Refuse a calendar that does not cover the panel.
+priv fn check_calendar(c: Calendar, p: Panel) fails { Invalid } {
+    let n = c.days.len()
+    if n < p.periods { fail Invalid { reason: "the calendar must cover the periods of the panel" } }
+    if c.days[0] < std.time.CIVIL_MIN_DAY + 7 || c.days[n - 1] > std.time.CIVIL_MAX_DAY - 7 { fail Invalid { reason: "a date is out of range" } }
+    if !is_increasing(c.days) { fail Invalid { reason: "dates must be strictly increasing" } }
+    if c.covariates.len() % (p.count() * n) != 0 { fail Invalid { reason: "a covariate needs a value for each series and period" } }
+    if !all_finite(c.covariates) { fail Invalid { reason: "covariates must be finite" } }
 }
 
-/// Number of covariates.
-pub fn Known.covariates(k: Known) -> u64 { k.covariates.len() / (k.series * k.days.len()) }
-
-/// Values `[T]` of covariate `c` for series `s`.
-pub fn Known.covariate(k: Known, c: u64, s: u64) -> [f32] {
-    let n = k.days.len()
-    let at = (c * k.series + s) * n
-    k.covariates.view_of()[at..at + n]
+/// Values `[T]` for series `s` of the covariate that starts at `from`.
+priv fn covariate_row(c: Calendar, from: u64, s: u64) -> [f32] {
+    let n = c.days.len()
+    c.covariates.view_of()[from + s * n..from + (s + 1) * n]
 }

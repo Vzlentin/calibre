@@ -1,20 +1,20 @@
 namespace calibre
 
-/// An input that breaks a rule of the array core.
+/// An input that breaks a rule of the library. A public function checks what comes in once, then trusts it.
 @derive(Eq, Show)
 pub struct Invalid { pub reason: str }
 
-/// Series histories of different lengths on one calendar, stored end to end.
+/// The histories of `S` series on one calendar of `T` periods, stored end to end.
 ///
-/// Series `s` is `data[indptr[s]..indptr[s + 1]]` and its first observation is at period
-/// `starts[s]`. `Panel.new` is the only way in, so every other function trusts the arrays.
+/// Series `s` is `data[indptr[s]..indptr[s + 1]]`, and its first value is at period `starts[s]`.
+/// `Panel.complete` and `Panel.new` are the only ways in, so every other function trusts the arrays.
 pub struct Panel {
     pub series: Vec<str>
     pub periods: u64
     pub data: Vec<f32>
     priv indptr: Vec<u64>
     pub starts: Vec<u64>
-    /// True where an observation is only a lower limit, as the sales of a stockout.
+    /// True where a value is only a lower limit, for example because a sensor was full. `.None` when none is.
     pub censored: Option<Vec<bool>>
 }
 
@@ -43,14 +43,16 @@ priv fn has_nan(xs: [f32]) -> bool { largest_bits(xs) > 0x7f80_0000 }
 /// True when no value of `xs` is NaN or infinite.
 priv fn all_finite(xs: [f32]) -> bool { largest_bits(xs) < 0x7f80_0000 }
 
-pub fn Panel.new(
-    move series: Vec<str>,
-    periods: u64,
-    move data: Vec<f32>,
-    move indptr: Vec<u64>,
-    move starts: Vec<u64>,
-    move censored: Option<Vec<bool>>,
-) -> Panel fails { Invalid } {
+/// Series that all have a value in every period: `data` is `[S, T]`, all of the first series first.
+pub fn Panel.complete(move series: Vec<str>, move data: Vec<f32>) -> Panel fails { Invalid } {
+    let count = series.len()
+    if count == 0 || data.len() % count != 0 { fail Invalid { reason: "each series needs a value in every period" } }
+    let periods = data.len() / count
+    Panel.new(move series, periods, move data, [s * periods for s in 0..count + 1], Vec.filled<u64>(count, 0))?
+}
+
+/// Series that start or end inside the calendar.
+pub fn Panel.new(move series: Vec<str>, periods: u64, move data: Vec<f32>, move indptr: Vec<u64>, move starts: Vec<u64>) -> Panel fails { Invalid } {
     let n = series.len()
     if n == 0 || periods == 0 { fail Invalid { reason: "a panel needs a series and a period" } }
     if indptr.len() != n + 1 || indptr[0] != 0 || indptr[n] != data.len() || starts.len() != n {
@@ -62,26 +64,45 @@ pub fn Panel.new(
     }
     if !is_unique(series) { fail Invalid { reason: "series ids must be unique" } }
     check_values(data)?
-    if censored is .Some(flags) && flags.len() != data.len() { fail Invalid { reason: "censoring flags must match the observations" } }
-    Panel { series: move series, periods, data: move data, indptr: move indptr, starts: move starts, censored: move censored }
+    Panel { series: move series, periods, data: move data, indptr: move indptr, starts: move starts, censored: .None }
+}
+
+/// The same panel, with a flag for each value of `data` that is only a lower limit.
+pub fn Panel.with_censored(move p: Panel, move flags: Vec<bool>) -> Panel fails { Invalid } {
+    if flags.len() != p.data.len() { fail Invalid { reason: "censoring flags must match the observations" } }
+    Panel { censored: .Some(move flags), ..p }
 }
 
 priv fn check_values(values: [f32]) fails { Invalid } {
     if !all_finite(values) { fail Invalid { reason: "panel values must be finite" } }
 }
 
+/// Number of series.
 pub fn Panel.count(p: Panel) -> u64 { p.series.len() }
 
-/// Observations of series `s`.
-pub fn Panel.row(p: Panel, s: u64) -> [f32] { p.data.view_of()[p.indptr[s]..p.indptr[s + 1]] }
+/// The last `n` periods, as origins to forecast from. A shorter calendar gives all of its periods.
+pub fn Panel.last_periods(p: Panel, n: u64) -> Vec<u64> { [t for t in std.u64.saturating_sub(p.periods, n)..p.periods] }
 
-/// Number of observations of series `s` up to and including the period `origin`.
-pub fn Panel.visible(p: Panel, s: u64, origin: u64) -> u64 {
-    let start = p.starts[s]
-    if origin < start { 0 } else { std.num.min(origin + 1 - start, p.indptr[s + 1] - p.indptr[s]) }
+/// Values `[S, len]` of a range of periods, NaN outside the history of a series.
+pub fn Panel.values(p: Panel, periods: std.Range) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(p.count() * std.u64.saturating_sub(periods.end, periods.cur))
+    for s in 0..p.count() {
+        for t in periods { out.push(p.at(s, t)) }
+    }
+    out
 }
 
-/// Value of a series at a period, NaN outside its observations.
+/// The history of series `s`.
+priv fn row_of(p: Panel, s: u64) -> [f32] { p.data.view_of()[p.indptr[s]..p.indptr[s + 1]] }
+
+/// How many of `length` values, the first one at period `start`, come up to and including the period `origin`.
+@inline
+priv fn visible(start: u64, length: u64, origin: u64) -> u64 { if origin < start { 0 } else { std.num.min(origin + 1 - start, length) } }
+
+/// Number of values of series `s` up to and including the period `origin`.
+priv fn visible_in(p: Panel, s: u64, origin: u64) -> u64 { visible(p.starts[s], p.indptr[s + 1] - p.indptr[s], origin) }
+
+/// Value of a series at a period, NaN outside its history.
 @inline
 pub fn Panel.at(p: Panel, s: u64, period: u64) -> f32 {
     let start = p.starts[s]
@@ -89,9 +110,9 @@ pub fn Panel.at(p: Panel, s: u64, period: u64) -> f32 {
     if period < start || period - start >= p.indptr[s + 1] - from { std.f32.NAN } else { p.data[from + period - start] }
 }
 
-/// True when the observation of a series at a period is censored.
+/// True when the value of a series at a period is only a lower limit.
 @inline
-pub fn Panel.is_censored(p: Panel, s: u64, period: u64) -> bool {
+priv fn is_censored_at(p: Panel, s: u64, period: u64) -> bool {
     let .Some(flags) = p.censored else { return false }
     let start = p.starts[s]
     let from = p.indptr[s]

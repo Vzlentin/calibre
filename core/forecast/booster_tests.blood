@@ -1,9 +1,7 @@
 namespace calibre
 
 /// One tree on squared loss, with every limit open.
-priv fn stump() -> Booster {
-    Booster { loss: .Squared, trees: 1, rate: 1.0, leaves: 0, depth: 0, min_leaf: 1, rows: 1.0, columns: 1.0, l2: 0.0, seed: 0 }
-}
+priv fn stump() -> Booster { Booster { trees: 1, rate: 1.0, leaves: 0, min_leaf: 1 } }
 
 /// Predictions for `new` after a fit on one column.
 priv fn learned(b: Booster, x: [f32], y: [f32], new: [f32]) -> Vec<f32> needs { std.tasks.Tasks } fails { Invalid } {
@@ -59,8 +57,8 @@ test "bad settings and targets of a booster are refused" {
         let refused: [Booster; 7] = [
             Booster { trees: 0, ..stump() },
             Booster { leaves: 1, ..stump() },
-            Booster { rows: 0.0, ..stump() },
-            Booster { columns: 1.5, ..stump() },
+            Booster { row_share: 0.0, ..stump() },
+            Booster { column_share: 1.5, ..stump() },
             Booster { rate: std.f64.NAN, ..stump() },
             Booster { loss: .Tweedie { power: 2.0 }, ..stump() },
             Booster { loss: .Quantile { level: 0.0 }, ..stump() },

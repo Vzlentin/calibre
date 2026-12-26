@@ -1,0 +1,16 @@
+namespace cases
+
+test "an ensemble takes the rows that it draws, and a seed always draws the same ones" {
+    provide { std.tasks.PoolTasks } {
+        // Each value is the one before plus 2, so a line fits every bag.
+        let sales = calibre.Panel.complete(["a"], [2.0 * i.to_f32() for i in 0..12u64])?
+        let set = calibre.BootstrapEnsemble { learner: .Linear, lags: 1, estimators: 5, max_estimators: 40 }
+        let rows = set.draw(sales, [8, 9], 3)?
+        assert rows == set.draw(sales, [8, 9], 3)? && rows != set.draw(sales, [8, 9], 4)?
+        let bagged = set.forecast(sales, [8, 9], rows)?
+        assert std.f32.abs(bagged.points.points[0] - 18.0) < 0.001 && std.f32.abs(bagged.points.points[1] - 20.0) < 0.001
+        // With `max_history`, a fit has fewer rows, so these ones do not fit it.
+        assert (try set.forecast(sales, [8, 9], rows, max_history: .Some(5))).is_err()
+        assert (try set.forecast(sales, [8, 9], set.draw(sales, [8, 9], 3, max_history: .Some(5))?, max_history: .Some(5))).is_ok()
+    }
+}

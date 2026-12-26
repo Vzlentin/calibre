@@ -3,25 +3,23 @@ namespace m5
 /// Time one reconciler on the seasonal naive forecasts of every node. `fit_s` covers the residuals
 /// of the last origins before the first one, and the factorization.
 priv fn run_reconcile(move sales: Sales, name: str) -> str needs { std.tasks.Tasks } fails { calibre.Invalid } {
-    let Sales { series, attributes, values, days } = move sales
-    let n = series.len()
-    let panel = calibre.Panel.new(move series, days, move values, [s * days for s in 0..n + 1], Vec.filled<u64>(n, 0), .None)?
-    let hierarchy = calibre.Hierarchy.from_attributes(panel.series, attributes, levels(), true)?
+    let Sales { series, attributes, values } = move sales
+    let panel = calibre.Panel.complete(move series, move values)?
+    let hierarchy = calibre.Hierarchy.from_attributes(panel.series, attributes, levels: levels())?
     let truth = hierarchy.aggregate(panel)?
-    let naive = calibre.Model.SeasonalNaive { season: SEASON }
-    let base = naive.forecast(truth, [FIRST_ORIGIN + o for o in 0..ORIGINS], HORIZON)?
+    let naive = calibre.SeasonalNaive { season: SEASON }
+    let base = calibre.forecast(truth, naive, [FIRST_ORIGIN + o for o in 0..ORIGINS], HORIZON)?
     let start = std.perf.now_ns()
     // The target of the last of these origins is the sale of `FIRST_ORIGIN`.
     let before = [FIRST_ORIGIN - ORIGINS + o for o in 0..ORIGINS]
-    let history = calibre.residual_window(naive.forecast(truth, before, 1)?, truth, before)?
-    let method: calibre.Reconciler = match name {
-        "ols" => .Ols
-        "wls_struct" => .WlsStruct
-        "wls_var" => .WlsVar { history: move history }
-        "mint_shrink" => .MinTShrink { history: move history }
+    let errors = calibre.one_step_errors(calibre.forecast(truth, naive, before, 1)?, truth, before)?
+    let fitted = match name {
+        "ols" => calibre.fit_reconciler(calibre.Ols {}, hierarchy)?
+        "wls_struct" => calibre.fit_reconciler(calibre.WlsStruct {}, hierarchy)?
+        "wls_var" => calibre.fit_reconciler(calibre.WlsVar { errors: move errors }, hierarchy)?
+        "mint_shrink" => calibre.fit_reconciler(calibre.MinTShrink { errors: move errors }, hierarchy)?
         _ => { fail calibre.Invalid { reason: "the reconciler is ols, wls_struct, wls_var or mint_shrink" } }
     }
-    let fitted = method.fit(hierarchy)?
     let fit = std.perf.now_ns()
     let nodes = fitted.reconcile(base)?
     let end = std.perf.now_ns()

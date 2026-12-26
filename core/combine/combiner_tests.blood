@@ -1,0 +1,47 @@
+namespace calibre
+
+/// Two models for one series that is always 1, with one step and the origins 0 to 2.
+priv fn duel(first: [f32], second: [f32]) -> Vec<Forecasts> {
+    [Forecasts { points: points.clone(), count: 1, horizon: 1, origins: [0, 1, 2] } for points in [first.to_vec(), second.to_vec()]]
+}
+
+test "before the first known loss, the best model counts an infinite forecast and the weights leave it out" {
+    provide { std.tasks.PoolTasks } {
+        let truth = full([1.0, 1.0, 1.0, 1.0], 1)?
+        let inf = std.f32.INFINITY
+        let models = duel([inf, 2.0, 2.0], [4.0, 4.0, 4.0])
+        assert combine(models, BestPerStratum {}, truth, [0])?.points[0] == inf
+        assert combine(models, ExpWeights {}, truth, [0])?.points[0] == 4.0
+        let gone = duel([std.f32.NAN, 2.0, 2.0], [4.0, 4.0, 4.0])
+        assert combine(gone, BestPerStratum {}, truth, [0])?.points[0] == 4.0
+        assert combine(gone, ExpWeights {}, truth, [0])?.points[0] == 4.0
+        let apart = duel([inf, 2.0, 2.0], [-inf, 4.0, 4.0])
+        for f in [combine(apart, BestPerStratum {}, truth, [0])?, combine(apart, ExpWeights {}, truth, [0])?] { assert f.points[0].is_nan() }
+    }
+}
+
+test "the choice of one model keeps -0.0, and a mean turns it into 0.0" {
+    provide { std.tasks.PoolTasks } {
+        let truth = full([1.0, 1.0, 1.0, 1.0], 1)?
+        let models = duel([-0.0, -0.0, -0.0], [9.0, 9.0, 9.0])
+        let minus = (-0.0f32).to_bits()
+        // The first model is the best one as soon as an error is known.
+        assert combine(models, BestPerStratum {}, truth, [0])?.points[2].to_bits() == minus
+        assert combine(models, FrozenBestPerStratum { validation_end: 2, window: 2 }, truth, [0])?.points[0].to_bits() == minus
+        let alone: Vec<Forecasts> = [models[0].clone()]
+        for f in [combine(alone, BestPerStratum {}, truth, [0])?, combine(alone, ExpWeights {}, truth, [0])?] { assert f.points[0].to_bits() == 0 }
+    }
+}
+
+test "a stratum without an error has no frozen model and no forecast, next to one that has" {
+    provide { std.tasks.PoolTasks } {
+        // The second series has no value in the validation, which has the target 1.
+        let truth = Panel.new(named(2), 4, [1.0, 1.0, 1.0, 1.0, 1.0, 1.0], [0, 4, 6], [0, 2])?
+        let models = [Forecasts { points: Vec.filled<f32>(6, value), count: 2, horizon: 1, origins: [0, 1, 2] } for value in [5.0f32, 2.0]]
+        let set = FrozenBestPerStratum { validation_end: 1, window: 1 }
+        assert set.select(models, truth, [0, 1])? == [.Some(1), .None]
+        let f = combine(models, set, truth, [0, 1])?
+        assert block_of(f, 0).to_vec() == [2.0, 2.0, 2.0]
+        for x in block_of(f, 1) { assert x.is_nan() }
+    }
+}

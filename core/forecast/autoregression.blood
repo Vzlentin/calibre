@@ -1,26 +1,5 @@
 namespace calibre
 
-/// Forecasts `[H, O]` of `Model.Ar1` for the series `s`.
-priv fn autoregression(p: Panel, s: u64, origins: [u64], slope_limit: f64, most: u64, mut block: [f32]) {
-    let n = origins.len()
-    let horizon = block.len() / n
-    for o in 0..n {
-        let seen = p.visible(s, origins[o])
-        let size = std.num.min(seen, most)
-        if size < 3 {
-            for h in 0..horizon { block[h * n + o] = std.f32.NAN }
-            continue
-        }
-        let row = p.row(s)[seen - size..seen]
-        let (level, slope) = fit_line(row, slope_limit)
-        let gap = row[size - 1].to_f64() - level
-        for h in 0..horizon {
-            gap *= slope
-            block[h * n + o] = (level + gap).to_f32()
-        }
-    }
-}
-
 /// The level where the line from each value to the next one stays, and its slope.
 priv fn fit_line(row: [f32], slope_limit: f64) -> (f64, f64) {
     let pairs = row.len() - 1
