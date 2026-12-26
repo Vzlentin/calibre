@@ -1,0 +1,165 @@
+namespace abuse
+
+/// The inputs of one try. An input has a usual value, and labels for its unusual ones.
+pub struct Dial {
+    priv turned: Map<str, str>
+    /// Draws the usual data.
+    pub salt: u64
+}
+
+/// Read `name=label` words. `salt=N` draws other usual data.
+pub fn Dial.from_words(words: [str]) -> Dial fails { Unknown, std.Malformed, std.Overflow } {
+    let d = Dial { turned: Map.new(), salt: 0 }
+    for word in words {
+        let parts = word.split("=")
+        if parts.len() != 2 { fail Unknown {} }
+        if parts[0] == "salt" { d.salt = std.num.parse_u64(parts[1])? } else { d.turned.insert(parts[0].clone(), parts[1].clone()) }
+    }
+    d
+}
+
+/// Say which label an input takes, and which ones there are. The script reads these lines.
+priv fn Dial.take(d: Dial, kind: str, name: str, labels: [str], usual: str) -> str needs { std.sys.Stdio } {
+    let label = d.turned.get_cloned(name) ?? usual.clone()
+    std.sys.Stdio.eprintln("$kind $name=$label of ${std.text.join(labels.to_vec(), " ")}")
+    label
+}
+
+/// The label of an input, or `usual`.
+pub fn Dial.turn(d: Dial, name: str, labels: [str]) -> str needs { std.sys.Stdio } { d.take("input", name, labels, "usual") }
+
+/// A setting whose labels are all good, such as the method. The script tries the inputs under each of them.
+pub fn Dial.choose(d: Dial, name: str, labels: [str]) -> str needs { std.sys.Stdio } { d.take("choice", name, labels, labels[0]) }
+
+/// A count, a size or a position. `past` is one more than `most`.
+pub fn Dial.count(d: Dial, name: str, usual: u64, most: u64) -> u64 needs { std.sys.Stdio } {
+    match d.turn(name, ["0", "1", "past", "1e9", "1e15", "max"]) {
+        "0" => 0
+        "1" => 1
+        "past" => most + 1
+        "1e9" => 1_000_000_000
+        "1e15" => 1_000_000_000_000_000
+        "max" => std.u64.MAX
+        _ => usual
+    }
+}
+
+/// A limit that can be absent.
+pub fn Dial.limit(d: Dial, name: str, usual: Option<u64>) -> Option<u64> needs { std.sys.Stdio } {
+    match d.turn(name, ["none", "0", "1", "2", "max"]) {
+        "none" => .None
+        "0" => .Some(0)
+        "1" => .Some(1)
+        "2" => .Some(2)
+        "max" => .Some(std.u64.MAX)
+        _ => usual
+    }
+}
+
+pub fn Dial.real(d: Dial, name: str, usual: f64) -> f64 needs { std.sys.Stdio } {
+    match d.turn(name, ["0", "1", "-1", "2", "below1", "tiny", "1e30", "1e300", "nan", "inf", "-inf"]) {
+        "0" => 0.0
+        "1" => 1.0
+        "-1" => -1.0
+        "2" => 2.0
+        "below1" => 0.9999999999999999
+        "tiny" => 1e-300
+        "1e30" => 1e30
+        "1e300" => 1e300
+        "nan" => std.f64.NAN
+        "inf" => std.f64.INFINITY
+        "-inf" => std.f64.NEG_INFINITY
+        _ => usual
+    }
+}
+
+/// The bad forms of an array of numbers. `high` has values near the limit of the type, all of one sign.
+const ARRAYS: [str; 15] = ["empty", "one", "short", "long", "reversed", "nan", "nans", "inf", "-inf", "equal", "zeros", "minus", "tiny", "high", "limits"]
+
+/// Numbers of float32, in one of these forms.
+pub fn Dial.reals(d: Dial, name: str, usual: [f32]) -> Vec<f32> needs { std.sys.Stdio } {
+    [x.to_f32() for x in d.bent(name, [x.to_f64() for x in usual], 3.0, 1e-44, 3e38)]
+}
+
+/// The same for float64, with the values near the limit of `f64`.
+pub fn Dial.shares(d: Dial, name: str, move usual: Vec<f64>) -> Vec<f64> needs { std.sys.Stdio } { d.bent(name, move usual, 1.0, 1e-300, 1e308) }
+
+/// `usual` in the form that the label names. `same`, `tiny` and `high` are the numbers of three of them.
+priv fn Dial.bent(d: Dial, name: str, move usual: Vec<f64>, same: f64, tiny: f64, high: f64) -> Vec<f64> needs { std.sys.Stdio } {
+    let label = d.turn(name, ARRAYS)
+    let xs = move usual
+    if xs.is_empty() { return xs }
+    let middle = xs.len() / 2
+    match label {
+        "empty" => xs.clear()
+        "one" => xs.truncate(1)
+        "short" => xs.truncate(xs.len() - 1)
+        "long" => xs.push(xs[0])
+        "reversed" => xs.reverse()
+        "nan" => xs[middle] = std.f64.NAN
+        "inf" => xs[middle] = std.f64.INFINITY
+        "-inf" => xs[middle] = std.f64.NEG_INFINITY
+        "nans" => for x in mut xs { x = std.f64.NAN }
+        "equal" => for x in mut xs { x = same }
+        "zeros" => for x in mut xs { x = 0.0 }
+        "minus" => for x in mut xs { x = -x - 1.0 }
+        "tiny" => for x in mut xs { x = x * tiny }
+        "high" => for x in mut xs { x = high }
+        "limits" => for i in 0..xs.len() { xs[i] = if i % 2 == 0 { high } else { -high } }
+        _ => {}
+    }
+    xs
+}
+
+/// Periods or offsets in increasing order.
+pub fn Dial.places(d: Dial, name: str, move usual: Vec<u64>, most: u64) -> Vec<u64> needs { std.sys.Stdio } {
+    let label = d.turn(name, ["empty", "one", "short", "long", "repeated", "reversed", "zeros", "past", "max"])
+    let xs = move usual
+    if xs.is_empty() { return xs }
+    let last = xs.len() - 1
+    match label {
+        "empty" => xs.clear()
+        "one" => xs.truncate(1)
+        "short" => xs.truncate(last)
+        "long" => xs.push(xs[last] + 1)
+        "repeated" => xs[last] = xs[last - std.num.min(last, 1)]
+        "reversed" => xs.reverse()
+        "zeros" => for x in mut xs { x = 0 }
+        "past" => xs[last] = most + 1
+        "max" => xs[last] = std.u64.MAX
+        _ => {}
+    }
+    xs
+}
+
+/// Labels of groups. `ids` are numbers of shops, as a user has them.
+pub fn Dial.tags(d: Dial, name: str, move usual: Vec<u32>) -> Vec<u32> needs { std.sys.Stdio } {
+    let label = d.turn(name, ["empty", "short", "long", "equal", "ids", "max"])
+    let xs = move usual
+    if xs.is_empty() { return xs }
+    let last = xs.len() - 1
+    match label {
+        "empty" => xs.clear()
+        "short" => xs.truncate(last)
+        "long" => xs.push(0)
+        "equal" => for x in mut xs { x = 0 }
+        "ids" => for i in 0..xs.len() { xs[i] = 90_000_000 + (i % 2).to_u32() }
+        "max" => xs[last] = std.u32.MAX
+        _ => {}
+    }
+    xs
+}
+
+pub fn Dial.flag(d: Dial, name: str, usual: bool) -> bool needs { std.sys.Stdio } {
+    if d.turn(name, ["flipped"]) == "flipped" { !usual } else { usual }
+}
+
+/// A position in an array of `count` values.
+pub fn Dial.position(d: Dial, name: str, count: u64) -> u64 needs { std.sys.Stdio } {
+    match d.turn(name, ["last", "past", "max"]) {
+        "last" => count - 1
+        "past" => count
+        "max" => std.u64.MAX
+        _ => 0
+    }
+}

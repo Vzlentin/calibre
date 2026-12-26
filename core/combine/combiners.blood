@@ -111,13 +111,15 @@ impl Combiner for BestPerStratum {
 ///
 /// The error of a series is that of the first step, divided by its mean change from one period to the next, so that
 /// every series of a stratum weighs the same. It counts the origins where every eligible model has a forecast.
-/// A stratum without an error has no forecast.
+/// A stratum without an error has no forecast. A series that the best model of its stratum does not forecast gets NaN, also when
+/// another model has a forecast.
 pub struct FrozenBestPerStratum {
     /// Last period of the validation. The choice reads no later value.
     pub validation_end: u64
     /// Number of origins in the validation.
     pub window: u64
-    /// Flags `[K, M]` of the models that each stratum can take. `.None` allows all of them.
+    /// The models that each stratum can take: a row for each label of `strata`, from 0, with a flag per model. `.None`
+    /// allows all of them.
     pub eligible: Option<Vec<bool>> = .None
 }
 
@@ -133,8 +135,9 @@ impl Combiner for FrozenBestPerStratum {
 pub fn FrozenBestPerStratum.select(c: FrozenBestPerStratum, models: [Forecasts], truth: Panel, strata: [u32]) -> Vec<Option<u64>> needs { std.tasks.Tasks } fails { Invalid } {
     check_models(models, truth, strata)?
     let m = models.len()
-    let alone = weigh_cells(c, validation_losses(models, truth, strata, c.validation_end, c.window, c.eligible)?, m).alone
-    [if alone[k.to_u64()] < m { .Some(alone[k.to_u64()]) } else { .None } for k in strata]
+    let numbered = number_strata(strata)
+    let alone = weigh_cells(c, validation_losses(models, truth, numbered, c.validation_end, c.window, c.eligible)?, m)?.alone
+    [if alone[k] < m { .Some(alone[k]) } else { .None } for k in numbered.of]
 }
 
 /// The origins of the validation, whose errors can fit a reconciler on a calendar of `periods`.
@@ -144,7 +147,7 @@ pub fn FrozenBestPerStratum.select(c: FrozenBestPerStratum, models: [Forecasts],
 pub fn FrozenBestPerStratum.fit_origins(c: FrozenBestPerStratum, periods: u64, calibration: std.Range) -> Vec<u64> fails { Invalid } {
     let origins = validation_origins(c.validation_end, c.window, periods)?
     if c.validation_end > calibration.end { fail Invalid { reason: "the validation must end before or at the first decision" } }
-    if origins[0] < calibration.cur { fail Invalid { reason: "the calibration must cover every validation origin" } }
+    if origins[0] < calibration.cur { fail Invalid { reason: "the validation starts at the origin ${origins[0]} and the calibration at ${calibration.cur}: raise calibration_origins, or lower window" } }
     origins
 }
 

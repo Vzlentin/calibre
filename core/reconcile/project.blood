@@ -166,8 +166,10 @@ priv fn sum_known(bottoms: [f32], children: [u32], mut out: [f32]) {
 
 priv fn diagonal_covariance(move own: Vec<f64>) -> Covariance { Covariance { own: move own, common: [], columns: 0 } }
 
-priv fn check_history(history: FitErrors, nodes: u64) fails { Invalid } {
-    if history.count != nodes || history.horizon != 1 { fail Invalid { reason: "the history must have the one-step errors of every node" } }
+/// Refuse a history that does not have the one-step errors of every node, in the order of the tree.
+priv fn check_history(history: FitErrors, tree: Hierarchy) fails { Invalid } {
+    check_nodes(history.series, tree, false, "errors")?
+    if history.horizon != 1 { fail Invalid { reason: "the history has errors of ${history.horizon} steps, and a reconciler reads those of 1: use one_step_errors" } }
 }
 
 /// Mean square of the known errors of each node.
@@ -214,7 +216,7 @@ priv fn shrunk_covariance(history: FitErrors) -> Covariance needs { std.tasks.Ta
     let shrinkage = shrinkage_of(errors, variances, t)
     let floor = variance_floor(variances)
     let own = [std.f64.max(v, floor) - (1.0 - shrinkage) * v for v in variances]
-    if is_singular(own, variances, errors) { fail Invalid { reason: "the covariance of the errors is singular" } }
+    if is_singular(own, variances, errors) { fail Invalid { reason: "the covariance of the errors is singular: give MinTShrink a longer history, or use WlsVar" } }
     let share = ((1.0 - shrinkage) / t.to_f64()).sqrt()
     if share == 0.0 { return diagonal_covariance(move own) }
     for x in mut errors { x *= share }

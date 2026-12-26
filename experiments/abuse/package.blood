@@ -1,0 +1,7 @@
+/// Calls each public function of the core with one bad input, or a mix of them, for `abuse.py`.
+Package {
+    name: "abuse"
+    entry: "abuse.main"
+    caps: [.Env, .Stdio, .Scheduler]
+    deps: [Dep { name: "calibre", caps: [] }]
+}

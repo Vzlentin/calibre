@@ -14,7 +14,7 @@ pub enum Censoring {
 pub enum Scale {
     Unit,
     /// `max(|forecast|, floor) ^ power`. Quantile forecasts count with the middle of the outer two,
-    /// and a seed with `floor ^ power`.
+    /// and a seed with `floor ^ power`. A scale that is infinite or 0 is refused.
     Forecast { power: f64, floor: f64 },
     /// Root mean square of the uncensored scores among the last `window` known origins, at least
     /// `floor`.
@@ -74,17 +74,19 @@ priv fn check_labels(labels: [u32], count: u64) fails { Invalid } {
     if labels.len() != count { fail Invalid { reason: "a pool needs one label per node" } }
 }
 
-/// Refuse a vector that does not hold one finite value above 0 per node.
-priv fn check_per_node(values: [f64], count: u64) fails { Invalid } {
-    if values.len() != count { fail Invalid { reason: "a setting per node needs one value per node" } }
-    for x in values {
-        if !is_positive(x) { fail Invalid { reason: "a weight must be finite and above 0" } }
+/// Refuse a setting that does not hold one finite value above 0 per node.
+priv fn check_per_node(name: str, values: [f64], count: u64) fails { Invalid } {
+    if values.len() != count { fail Invalid { reason: "$name has ${values.len()} values for $count nodes: give one per node" } }
+    for node in 0..count {
+        if !is_positive(values[node]) { fail Invalid { reason: "$name is ${values[node]} for the node $node: it must be finite and above 0" } }
     }
 }
 
 /// Refuse a law that does not fit `count` nodes or the score.
 priv fn check_law(law: Law, count: u64, score: Score) fails { Invalid } {
-    if law.censoring is .KaplanMeier && !is_monotone(score) { fail Invalid { reason: "a censored truth is no limit of this score" } }
+    if law.censoring is .KaplanMeier && !is_monotone(score) {
+        fail Invalid { reason: "a censored truth is no lower limit of the score ${score_name(score)}: use Signed or UpperQuantiles, or set censoring to AsObserved" }
+    }
     let valid = match law.scale {
         .Unit => true
         .Forecast { power, floor } => power.is_finite() && power >= 0.0 && is_positive(floor)
@@ -93,7 +95,7 @@ priv fn check_law(law: Law, count: u64, score: Score) fails { Invalid } {
     if !valid { fail Invalid { reason: "a scale needs a floor above 0, a power of at least 0 and a window of at least 1" } }
     if law.pool is .Some(pool) {
         check_labels(pool.groups, count)?
-        if !pool.weights.is_empty() { check_per_node(pool.weights, count)? }
+        if !pool.weights.is_empty() { check_per_node("weights", pool.weights, count)? }
     }
 }
 
@@ -107,7 +109,7 @@ priv fn check_loss(loss: Loss) fails { Invalid } {
 }
 
 priv fn check_risk(risk: f64) fails { Invalid } {
-    if !(risk > 0.0 && risk < 1.0) { fail Invalid { reason: "the target risk must be strictly between 0 and 1" } }
+    if !(risk > 0.0 && risk < 1.0) { fail Invalid { reason: "target_risk is $risk: it must be above 0 and below 1" } }
 }
 
 /// The law that a method reads, `.None` when it ranks the scores of each node alone.

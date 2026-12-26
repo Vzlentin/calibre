@@ -129,13 +129,14 @@ impl Calibrator<Steered> for OnlineRiskControl {
     fn learn(m: Self, mut now: Steered, seen: Outcome) { now.threshold += m.gamma * seen.error }
 
     fn check(m: Self, levels: [f64], score: Score, law: Option<Law>) -> () fails { Invalid } {
-        check_single(score)?
-        check_monotone(score)?
+        check_single("OnlineRiskControl", score, true)?
+        check_monotone("OnlineRiskControl", score)?
         check_step(m.gamma)?
         if !(m.loss is .Miss) && !(score is .Signed) { fail Invalid { reason: "a loss in units of the truth needs the signed score" } }
-        for level in levels {
+        if m.target_risk.is_some() { return }
+        for node in 0..levels.len() {
             // One minus a tiny level rounds to 1.
-            check_risk(m.target_risk ?? 1.0 - level)?
+            if 1.0 - levels[node] == 1.0 { fail Invalid { reason: "the level ${levels[node]} of the node $node gives a target risk of 1.0: raise the level, or set target_risk" } }
         }
     }
 

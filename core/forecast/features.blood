@@ -31,6 +31,39 @@ priv fn check_features(f: Features) fails { Invalid } {
     if !is_unique(f.lags) || !is_unique(f.means) || !is_unique(f.dates) { fail Invalid { reason: "features must be distinct" } }
 }
 
+/// Refuse a lag or a window whose past targets, with those of the calendar, no array can hold.
+priv fn check_reach(f: Features, series: u64, days: u64) fails { Invalid } {
+    let most = std.u64.MAX / series - days
+    for lag in f.lags { check_lag(lag, most)? }
+    for mean in f.means {
+        match mean {
+            .Rolling { lag, window } => {
+                check_lag(lag, most)?
+                if window > most - lag { fail Invalid { reason: "the window $window of a rolling mean is too large: lower it" } }
+            }
+            .Expanding { lag } => check_lag(lag, most)?
+        }
+    }
+}
+
+priv fn check_lag(lag: u64, most: u64) fails { Invalid } {
+    if lag > most { fail Invalid { reason: "the lag $lag is too large: lower it" } }
+}
+
+/// The features in the order of the columns, in words. `covariates` come first.
+priv fn feature_names(f: Features, covariates: u64) -> Vec<str> {
+    let names: Vec<str> = ["a covariate" for _ in 0..covariates]
+    for lag in f.lags { names.push("the lag $lag") }
+    for mean in f.means {
+        names.push(match mean {
+            .Rolling { lag, window } => "the mean of $window values from the lag $lag back"
+            .Expanding { lag } => "the mean of every value from the lag $lag back"
+        })
+    }
+    for date in f.dates { names.push("the $date") }
+    names
+}
+
 @derive(Copy)
 priv enum Column {
     /// The covariate that starts at `from` in those of the calendar.

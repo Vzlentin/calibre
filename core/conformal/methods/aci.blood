@@ -24,9 +24,9 @@ impl Calibrator<f64> for Aci {
     fn learn(m: Self, mut rate: f64, seen: Outcome) { rate -= m.gamma * seen.error }
 
     fn check(m: Self, levels: [f64], score: Score, law: Option<Law>) -> () fails { Invalid } {
-        check_single(score)?
+        check_single("Aci", score, law.is_some())?
         check_step(m.gamma)?
-        if law is .Some(_) { check_monotone(score)? }
+        if law is .Some(_) { check_monotone("Aci on a law", score)? }
     }
 
     @inline(always)

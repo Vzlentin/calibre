@@ -61,7 +61,7 @@ priv fn run(move sales: Sales, out: Option<str>) -> str needs { std.tasks.Tasks,
     let gate = Clock.start()
     let panel = calibre.Panel.complete(move series, move values)?
     gate.lap("panel_s")
-    let hierarchy = calibre.Hierarchy.from_attributes(panel.series, attributes, levels: levels())?
+    let hierarchy = calibre.Hierarchy.from_attributes(panel.series(), attributes, levels: levels())?
     gate.lap("hierarchy_s")
     let truth = hierarchy.aggregate(panel)?
     gate.lap("aggregate_s")
@@ -76,8 +76,8 @@ priv fn run(move sales: Sales, out: Option<str>) -> str needs { std.tasks.Tasks,
     let span = calibre.replay(coherent, split, truth, target: .Span { first: 1, last: 7 }, level: [LEVEL])?
     gate.lap("split_span_s")
     if out is .Some(dir) {
-        dump(dir, "truth", truth.data)?
-        dump(dir, "coherent", coherent.points)?
+        dump(dir, "truth", truth.data())?
+        dump(dir, "coherent", coherent.points())?
         dump_bounds(dir, "steps", steps)?
         dump_bounds(dir, "span", span)?
     }
@@ -94,7 +94,7 @@ priv fn run(move sales: Sales, out: Option<str>) -> str needs { std.tasks.Tasks,
     let aci = calibre.replay(whole, calibre.Aci { window: WINDOW }, truth, target: .Span { first: 1, last: 7 }, level: [LEVEL])?
     ensemble.lap("aci_span_s")
     if out is .Some(dir) {
-        dump(dir, "mixed", whole.points)?
+        dump(dir, "mixed", whole.points())?
         dump_bounds(dir, "aci", aci)?
     }
     "{\n  \"nodes\": ${hierarchy.count()},\n${gate.report("gate")},\n${ensemble.report("ensemble")}\n}\n"

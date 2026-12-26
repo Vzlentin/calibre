@@ -4,22 +4,37 @@ namespace calibre
 @derive(Eq, Show)
 pub struct Invalid { pub reason: str }
 
+/// Refuse a setting below the `least` value that makes sense.
+priv fn check_least(name: str, value: u64, least: u64) fails { Invalid } {
+    if value < least { fail Invalid { reason: "$name is $value: it must be at least $least" } }
+}
+
+/// The product of some sizes, `.None` when it is above `u64`.
+priv fn product_of(sizes: [u64]) -> Option<u64> {
+    let product: u64 = 1
+    for size in sizes {
+        if size > 0 && product > std.u64.MAX / size { return .None }
+        product *= size
+    }
+    .Some(product)
+}
+
 /// The histories of `S` series on one calendar of `T` periods. A series can start late and end early.
 ///
 /// `Panel.complete` and `Panel.new` are the only ways in, so every other function trusts the arrays.
 pub struct Panel {
-    /// Name of each series.
-    pub series: Vec<str>
+    /// Name of each series. No two are the same.
+    priv series: Vec<str>
     /// Number of periods `T`.
-    pub periods: u64
+    priv periods: u64
     /// The values of the first series, then those of the next one. They are finite.
-    pub data: Vec<f32>
+    priv data: Vec<f32>
     /// The history of series `s` is `data[indptr[s]..indptr[s + 1]]`.
     priv indptr: Vec<u64>
     /// Period of the first value of each series.
-    pub starts: Vec<u64>
+    priv starts: Vec<u64>
     /// True where a value is only a lower limit, for example because a sensor was full. `.None` when none is.
-    pub censored: Option<Vec<bool>>
+    priv censored: Option<Vec<bool>>
 }
 
 /// True when no value of `xs` comes twice.
@@ -60,15 +75,24 @@ pub fn Panel.complete(move series: Vec<str>, move data: Vec<f32>) -> Panel fails
 pub fn Panel.new(move series: Vec<str>, periods: u64, move data: Vec<f32>, move indptr: Vec<u64>, move starts: Vec<u64>) -> Panel fails { Invalid } {
     let n = series.len()
     if n == 0 || periods == 0 { fail Invalid { reason: "a panel needs a series and a period" } }
-    if indptr.len() != n + 1 || indptr[0] != 0 || indptr[n] != data.len() || starts.len() != n {
-        fail Invalid { reason: "indptr and starts must delimit every series" }
-    }
+    if indptr.len() != n + 1 { fail Invalid { reason: "indptr has ${indptr.len()} values and $n series need ${n + 1}: give the start of each series, then the number of values" } }
+    if indptr[0] != 0 { fail Invalid { reason: "indptr starts at ${indptr[0]}: it must start at 0" } }
+    if indptr[n] != data.len() { fail Invalid { reason: "indptr ends at ${indptr[n]} and data has ${data.len()} values: it must end at the number of values" } }
+    if starts.len() != n { fail Invalid { reason: "starts has ${starts.len()} values for $n series: give the first period of each series" } }
     for s in 0..n {
         if indptr[s + 1] <= indptr[s] { fail Invalid { reason: "each series needs an observation" } }
-        if starts[s] + (indptr[s + 1] - indptr[s]) > periods { fail Invalid { reason: "a series runs past the calendar" } }
+        let length = indptr[s + 1] - indptr[s]
+        if length > periods || starts[s] > periods - length {
+            fail Invalid { reason: "series ${series[s]} has $length values from the period ${starts[s]} on, and the calendar has $periods periods: raise periods, or correct starts" }
+        }
     }
     if !is_unique(series) { fail Invalid { reason: "series ids must be unique" } }
-    check_values(data)?
+    if !all_finite(data) {
+        let at: u64 = 0
+        while data[at].is_finite() { at += 1 }
+        let s = std.slice.partition_point(indptr) { from => from <= at } - 1
+        fail Invalid { reason: "the value of series ${series[s]} at the period ${starts[s] + at - indptr[s]} is ${data[at]}: it must be finite" }
+    }
     Panel { series: move series, periods, data: move data, indptr: move indptr, starts: move starts, censored: .None }
 }
 
@@ -78,18 +102,30 @@ pub fn Panel.with_censored(move p: Panel, move flags: Vec<bool>) -> Panel fails 
     Panel { censored: .Some(move flags), ..p }
 }
 
-priv fn check_values(values: [f32]) fails { Invalid } {
-    if !all_finite(values) { fail Invalid { reason: "panel values must be finite" } }
-}
+/// Name of each series.
+pub fn Panel.series(p: Panel) -> [str] { p.series }
 
 /// Number of series.
 pub fn Panel.count(p: Panel) -> u64 { p.series.len() }
 
+/// Number of periods `T` of the calendar.
+pub fn Panel.periods(p: Panel) -> u64 { p.periods }
+
+/// The values of the first series, then those of the next one.
+pub fn Panel.data(p: Panel) -> [f32] { p.data }
+
+/// Period of the first value of each series.
+pub fn Panel.starts(p: Panel) -> [u64] { p.starts }
+
+/// True where a value of `data` is only a lower limit. `.None` when the panel has no flags.
+pub fn Panel.censored(p: Panel) -> Option<[bool]> { if p.censored is .Some(flags) { .Some(flags.view_of()) } else { .None } }
+
 /// The last `n` periods, as origins to forecast from. A shorter calendar gives all of its periods.
 pub fn Panel.last_periods(p: Panel, n: u64) -> Vec<u64> { [t for t in std.u64.saturating_sub(p.periods, n)..p.periods] }
 
-/// Values `[S, T]` of a range of periods, NaN outside the history of a series.
-pub fn Panel.values(p: Panel, periods: std.Range) -> Vec<f32> {
+/// Values `[S, T]` of a range of periods of the calendar, NaN outside the history of a series.
+pub fn Panel.values(p: Panel, periods: std.Range) -> Vec<f32> fails { Invalid } {
+    if periods.end > p.periods { fail Invalid { reason: "the range ends at the period ${periods.end} and the calendar has ${p.periods} periods: end it there" } }
     let out = Vec.with_capacity<f32>(p.count() * std.u64.saturating_sub(periods.end, periods.cur))
     for s in 0..p.count() {
         for t in periods { out.push(value_at(p, s, t)) }

@@ -77,10 +77,10 @@ impl Calibrator<Experts> for DtAci {
 
     fn check(m: Self, levels: [f64], score: Score, law: Option<Law>) -> () fails { Invalid } {
         check_alone(law)?
-        check_single(score)?
+        check_single("DtAci", score)?
         if m.gammas.is_empty() { fail Invalid { reason: "the experts need at least one gamma" } }
         for gamma in m.gammas { check_step(gamma)? }
-        if m.interval < 2 { fail Invalid { reason: "the experts adapt over at least 2 origins" } }
+        check_least("interval", m.interval, 2)?
     }
 
     @inline(always)

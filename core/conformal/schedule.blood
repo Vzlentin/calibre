@@ -58,3 +58,14 @@ priv fn schedule_at(all: [Schedule], delay: u64) -> u64 {
     while all[at].delay != delay { at += 1 }
     at
 }
+
+/// True when a finite score of a seed is known at the first origin. `scores` has a row of `width` scores per node and
+/// column, and `delays` a row of columns per node, or one row for all.
+priv fn has_known_score(scores: [f32], width: u64, delays: [u64], calendar: [Schedule]) -> bool {
+    if width == 0 { return false }
+    for at in 0..scores.len() / width {
+        let known = calendar[schedule_at(calendar, delays[at % delays.len()])].known[0]
+        if std.slice.any(scores[at * width..at * width + known], { score => score.is_finite() }) { return true }
+    }
+    false
+}

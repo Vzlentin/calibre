@@ -51,6 +51,6 @@ priv fn tracks_from(m: QuantileTracker, known: Scores) -> Tracks {
     if known.known == 0 { return Tracks { upper: m.start, lower: m.start, started: true } }
     let seed = sorted_scores(known)
     let rank = conformal_rank(seed.len(), known.level)
-    if seed.is_empty() || rank > seed.len() { return Tracks { upper: m.start, lower: m.start, started: true } }
+    if rank == 0 || rank > seed.len() { return Tracks { upper: m.start, lower: m.start, started: true } }
     Tracks { upper: seed[rank - 1].to_f64(), lower: -seed[seed.len() - rank].to_f64(), started: true }
 }

@@ -59,27 +59,45 @@ priv fn BootstrapEnsemble.check(set: BootstrapEnsemble) fails { Invalid } {
     }
 }
 
+/// Most values that a fit sees.
+priv fn BootstrapEnsemble.history_limit(set: BootstrapEnsemble, options: ForecastOptions) -> u64 fails { Invalid } {
+    let most = history_limit(options)?
+    check_most("BootstrapEnsemble", most, std.u64.saturating_add(set.lags, 2), ", its lags and 2 more: raise max_history, or lower lags")?
+    most
+}
+
+/// Rows that `max_estimators` bags of `rows` rows draw.
+priv fn BootstrapEnsemble.draw_count(set: BootstrapEnsemble, rows: u64) -> u64 fails { Invalid } {
+    let .Some(count) = product_of([set.max_estimators, rows]) else { fail Invalid { reason: "max_estimators is ${set.max_estimators}, too large for bags of $rows rows: lower it" } }
+    count
+}
+
 /// Rows `[max_estimators, rows]` of the bags, drawn from a seed, for `BootstrapEnsemble.forecast`.
 pub fn BootstrapEnsemble.draw(set: BootstrapEnsemble, panel: Panel, origins: [u64], seed: u64, options: ForecastOptions = ForecastOptions {}) -> Vec<u64> fails { Invalid } {
     set.check()?
     check_origins(panel, origins)?
-    let rows = bag_rows(set, panel, origins[0], history_limit(options)?)
+    let rows = bag_rows(set, panel, origins[0], set.history_limit(options)?)
     let random = std.rand.seeded(seed)
-    [random.below(rows) for _ in 0..set.max_estimators * rows]
+    [random.below(rows) for _ in 0..set.draw_count(rows)?]
 }
 
 /// One-step forecasts at every origin, with the rows of `draw`.
+///
+/// A series that ended before an origin still gets a forecast there, from its last values, and its errors have the origins
+/// just before the first one.
+///
+/// A forecast above float32 is refused, and an error above it is NaN.
 pub fn BootstrapEnsemble.forecast(set: BootstrapEnsemble, panel: Panel, origins: [u64], draws: [u64], options: ForecastOptions = ForecastOptions {}) -> Bagged needs { std.tasks.Tasks } fails { Invalid } {
     set.check()?
     check_origins(panel, origins)?
-    let most = history_limit(options)?
+    let most = set.history_limit(options)?
     let rows = bag_rows(set, panel, origins[0], most)
-    if draws.len() != set.max_estimators * rows || !(draws.all { row => row < rows }) {
+    if draws.len() != set.draw_count(rows)? || !(draws.all { row => row < rows }) {
         fail Invalid { reason: "the draws must hold max_estimators bags of the rows of the fit" }
     }
     let n = origins.len()
     let count = panel.count()
-    let none = Forecasts { points: Vec.filled<f32>(count * n, std.f32.NAN), count, horizon: 1, origins: origins.to_vec() }
+    let none = Forecasts { series: panel.series.clone(), points: Vec.filled<f32>(count * n, std.f32.NAN), count, horizon: 1, origins: origins.to_vec() }
     if rows == 0 { return Bagged { points: move none, errors: .None, weights: [] } }
     let bags = open_bags(set, rows, draws)?
     let used = bags.out.len() / rows
@@ -103,11 +121,13 @@ pub fn BootstrapEnsemble.forecast(set: BootstrapEnsemble, panel: Panel, origins:
         for x in cells.view_of()[s * (n + rows)..s * (n + rows) + n] { points.push(x) }
         for x in cells.view_of()[s * (n + rows) + n..(s + 1) * (n + rows)] { errors.push(x) }
     }
+    check_overflow(points, panel, origins, 1)?
+    keep_finite(mut errors)
     // The last row predicts the first origin, one period after its own.
     let issued = [origins[0] - rows + r for r in 0..rows]
     Bagged {
         points: Forecasts { points: move points, ..none }
-        errors: .Some(FitErrors { errors: move errors, count, horizon: 1, origins: move issued })
+        errors: .Some(FitErrors { series: panel.series.clone(), errors: move errors, count, horizon: 1, origins: move issued })
         weights: move weights
     }
 }

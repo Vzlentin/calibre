@@ -143,7 +143,7 @@ priv fn scale_track(mut t: Track, mut survival: Survival, r: Trajectory, law: La
         match law.scale {
             .Unit => {}
             .Forecast { power, floor } => {
-                for j in 0..width { t.kappa[from + j] = std.f64.pow(std.f64.max(if j < when.seeds { 0.0 } else { forecast_size(cell_of(r, node, c, j - when.seeds)) }, floor), power) }
+                for j in 0..width { t.kappa[from + j] = scale_for(if j < when.seeds { 0.0 } else { forecast_size(cell_of(r, node, c, j - when.seeds)) }, power, floor) }
             }
             .Residual { window, floor } => residual_scales(when, window, floor, t.raw, t.flags, mut t.sums, mut t.kappa.slice_mut(from, from + width))
         }
@@ -161,6 +161,31 @@ priv fn scale_track(mut t: Track, mut survival: Survival, r: Trajectory, law: La
     if moved {
         clear_survival(mut survival)
         t.seen = 0
+    }
+}
+
+/// Scale of a forecast of this size.
+@inline
+priv fn scale_for(size: f64, power: f64, floor: f64) -> f64 { std.f64.pow(std.f64.max(size, floor), power) }
+
+/// Refuse a `Scale.Forecast` that is infinite or 0 for one of the forecasts `points [N, C, O]`, or for a seed. `names` has
+/// the series, or nothing when they have no name. A cell has `depth` values.
+priv fn check_scale(law: Option<Law>, points: [f32], depth: u64, columns: u64, origins: [u64], names: [str], seeded: bool) fails { Invalid } {
+    let .Some(shared) = law else { return }
+    let .Forecast { power, floor } = shared.scale else { return }
+    let lowest = scale_for(0.0, power, floor)
+    if seeded && !is_positive(lowest) { fail Invalid { reason: "the floor $floor gives the seed a scale of $lowest with a power of $power: lower power" } }
+    for at in 0..points.len() / depth {
+        let cell = points[at * depth..(at + 1) * depth]
+        let scale = scale_for(forecast_size(cell), power, floor)
+        // A cell without a forecast has no score.
+        if is_positive(scale) || has_nan(cell) { continue }
+        let node = at / origins.len() / columns
+        let o = at % origins.len()
+        // Without names, the origins can be those of a closed loop, which renumbers them.
+        let whose = if names.is_empty() { "node $node at the origin number $o" } else { "series ${names[node]} at the origin ${origins[o]}" }
+        let shown = if depth == 1 { "${cell[0]}" } else { "${cell[0]} to ${cell[depth - 1]}" }
+        fail Invalid { reason: "the forecast $shown of $whose gives a scale of $scale with a power of $power: lower power" }
     }
 }
 

@@ -9,8 +9,8 @@ pub struct ReplayOptions {
     pub score: Score = .Signed
     /// Pools of nodes, scaled scores and censored values. `.None` leaves each node alone.
     pub law: Option<Law> = .None
-    /// Errors of the same forecasts from before the first origin. They start the history of the scores. They
-    /// have no bound, so a method never learns from them.
+    /// Errors of the same forecasts from before the first origin, for the same series in the same order. They start the
+    /// history of the scores. They have no bound, so a method never learns from them.
     pub seed: Option<FitErrors> = .None
 }
 
@@ -27,12 +27,14 @@ pub fn replay<S, M: Calibrator<S>>(forecasts: Forecasts, method: M, truth: Panel
     let delays = delays_of(how.target, forecasts.count, columns)
     let setup = check_method(method, levels, how.score, how.law, delays, columns)?
     let past = read_seed(how.seed, setup, forecasts, truth, how.target, columns, how.score)?
-    let calendar = schedules(move delays, forecasts.origins, past.origins, setup.pending)
+    let calendar = schedules(delays.clone(), forecasts.origins, past.origins, setup.pending)
+    method.check_start(levels, has_known_score(past.scores, past.origins.len(), delays, calendar))?
     if setup.reads_truths && calendar.any({ when => when.seeds > 0 }) { fail Invalid { reason: "this method needs the truths, and a seed has none" } }
 
     // The forecasts of a step are already in the order of the columns.
     let in_place = how.target is .Step && forecasts.quantiles.is_empty()
     let points: Vec<f32> = if in_place { [] } else { target_points(forecasts, how.target, columns) }
+    check_scale(how.law, if in_place { forecasts.points } else { points }, depth_of(forecasts.quantiles), columns, forecasts.origins, forecasts.series, !past.scores.is_empty())?
     let work = Work {
         forecasts, truth, target: how.target, score: how.score, levels, columns, points: if in_place { forecasts.points } else { points }
         seeds: past.scores, seed_width: past.origins.len(), calendar
@@ -182,21 +184,16 @@ priv fn each_level(level: [f64], count: u64) -> Vec<f64> fails { Invalid } {
 }
 
 priv fn check_level(level: f64) fails { Invalid } {
-    if !(level > 0.0 && level < 1.0) { fail Invalid { reason: "a level must be strictly between 0 and 1" } }
+    if !(level > 0.0 && level < 1.0) { fail Invalid { reason: "the level is $level: it must be above 0 and below 1" } }
 }
 
 /// Refuse forecasts and truths that do not fit each other, the target or the score. Returns the number of columns.
 priv fn check_inputs(f: Forecasts, truth: Panel, target: Target, score: Score) -> u64 fails { Invalid } {
     check_origins(truth, f.origins)?
-    if truth.count() != f.count { fail Invalid { reason: "forecasts and truth must have the same nodes" } }
-    check_forecasts(f, score)?
-    check_target(target, f)?
-}
-
-/// Refuse forecasts that do not fit the score, or without a value per node, step, origin and quantile.
-priv fn check_forecasts(f: Forecasts, score: Score) fails { Invalid } {
+    check_series(f, truth.series, "truth")?
+    check_last_target(f)?
     check_quantiles(f.quantiles, score)?
-    if f.points.len() != f.count * f.horizon * f.origins.len() * depth_of(f.quantiles) { fail Invalid { reason: "forecasts need a value per node, step, origin and quantile" } }
+    check_target(target, f)?
 }
 
 /// Refuse a method, levels, a score, a law and delays that do not fit each other. `delays` has a row of
@@ -210,7 +207,10 @@ priv fn check_method<S, M: Calibrator<S>>(m: M, levels: [f64], score: Score, law
     if law is .Some(shared) { check_law(shared, levels.len(), score)? }
     if setup.candidates > 0 {
         for at in columns..delays.len() {
-            if delays[at] != delays[at - columns] { fail Invalid { reason: "one plan needs the same delay for every node of a column" } }
+            if delays[at] != delays[at - columns] {
+                let node = at / columns
+                fail Invalid { reason: "the target of the node $node ends ${delays[at]} periods after its origin and that of the node ${node - 1} ends ${delays[at - columns]}: Bci needs the same last step for every node" }
+            }
         }
     }
     setup
@@ -231,7 +231,8 @@ priv fn read_seed(seed: Option<FitErrors>, setup: Setup, f: Forecasts, truth: Pa
 /// Refuse a seed that does not fit the forecasts or the score.
 priv fn check_seed(seed: FitErrors, f: Forecasts, score: Score) fails { Invalid } {
     if reads_quantiles(score) { fail Invalid { reason: "the errors of a seed need a score on point forecasts" } }
-    if seed.count != f.count || seed.horizon != f.horizon { fail Invalid { reason: "a seed needs an error per node, step and origin" } }
+    check_series(f, seed.series, "seed")?
+    if seed.horizon != f.horizon { fail Invalid { reason: "the seed has ${seed.horizon} steps and the forecasts have ${f.horizon}: give them the same steps" } }
 }
 
 /// Refuse a pending seed that is not before the first origin.

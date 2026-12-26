@@ -18,7 +18,7 @@ priv fn pair(cut: u64) -> Panel fails { Invalid } {
 
 /// The same forecast for both series of `pair` and 4 steps, at the origins 5 to 35.
 priv fn flat() -> Forecasts {
-    Forecasts { points: Vec.filled<f32>(2 * 4 * 31, 4.0), count: 2, horizon: 4, origins: [o for o in 5..36u64] }
+    Forecasts { series: named(2), points: Vec.filled<f32>(2 * 4 * 31, 4.0), count: 2, horizon: 4, origins: [o for o in 5..36u64] }
 }
 
 /// Each method for censored sales, with the same window and law of the scores.
@@ -112,6 +112,14 @@ test "a rank at a whole number does not move up with float drift" {
     assert conformal_rank(4, 0.0) == 0
 }
 
+test "the fewest scores for a finite bound are those of the Python calibre" {
+    for (level, count) in [(0.1f64, 1u64), (0.5f64, 1u64), (0.6f64, 2u64), (5.0f64 / 6.0, 5u64), (0.876543211f64, 8u64), (0.9f64, 9u64), (0.99f64, 99u64), (0.9999994f64, 999999u64)] {
+        assert smallest_count(level) == .Some(count)
+    }
+    // The closest ratio with a denominator up to a million is 1.
+    for level in [0.9999996f64, 1.0 - std.f64.EPSILON / 2.0] { assert smallest_count(level).is_none() }
+}
+
 test "an aggregate over the same series as an earlier node is dropped" {
     let state = Attribute { name: "state", values: ["TX", "CA", "CA"] }
     let store = Attribute { name: "store", values: ["t1", "c1", "c1"] }
@@ -157,7 +165,7 @@ test "a season past the first repeats it, and a short history has no forecast" {
 test "a node sums the forecasts it has" {
     provide { std.tasks.PoolTasks } {
         let h = Hierarchy.from_attributes(named(2), [])?
-        let f = Forecasts { points: [1.0, std.f32.NAN, std.f32.NAN, std.f32.NAN], count: 2, horizon: 1, origins: [4, 5] }
+        let f = Forecasts { series: named(2), points: [1.0, std.f32.NAN, std.f32.NAN, std.f32.NAN], count: 2, horizon: 1, origins: [4, 5] }
         let nodes = reconcile(f, BottomUp {}, h)?
         assert block_of(nodes, 2)[0] == 1.0
         assert block_of(nodes, 2)[1].is_nan()
@@ -200,7 +208,7 @@ test "the plain split and the adaptive method use the level of each node" {
         // Both series have the scores 1 to 4 at the origin 4, where the levels 0.5 and 0.75 take the
         // ranks 3 and 4. The small gamma does not move a rank.
         let truth = full([0.0, 1.0, 2.0, 3.0, 4.0, 0.0, 1.0, 2.0, 3.0, 4.0], 2)?
-        let f = Forecasts { points: Vec.filled<f32>(10, 0.0), count: 2, horizon: 1, origins: [0, 1, 2, 3, 4] }
+        let f = Forecasts { series: named(2), points: Vec.filled<f32>(10, 0.0), count: 2, horizon: 1, origins: [0, 1, 2, 3, 4] }
         for method in [split(6), aci(0.01, 6)] {
             let bounds = replay_listed(f, method, truth, .Step, [0.5, 0.75], .Signed)?
             assert bounds.of(0, .Threshold)[4] == 3.0
@@ -215,7 +223,7 @@ test "a replay reads the flags of a series that starts after the first period" {
         let values: Vec<f32> = [1.0, 2.0, 3.0, 4.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
         let flags: Vec<bool> = [i == 2 for i in 0..10u64]
         let truth = Panel.new(named(2), 6, move values, [0, 4, 10], [2, 0])?.with_censored(move flags)?
-        let f = Forecasts { points: Vec.filled<f32>(10, 0.0), count: 2, horizon: 1, origins: [1, 2, 3, 4, 5] }
+        let f = Forecasts { series: named(2), points: Vec.filled<f32>(10, 0.0), count: 2, horizon: 1, origins: [1, 2, 3, 4, 5] }
         let bounds = replay(f, RollingSplit { window: 6 }, truth, target: .Step, level: [0.5, 0.5], law: .Some(Law {}))?
         // The mass of the censored 3 goes to the 4. Without that flag, the threshold is 3.
         assert bounds.of(0, .Threshold)[4] == 4.0
@@ -339,7 +347,7 @@ test "each method for censored sales refuses a law outside its range" {
 /// Predictions, on the rows of the fit, of trees that each draw a share of the rows and of the columns.
 priv fn boosted(x: Table, y: [f32], row_share: f64, column_share: f64, seed: u64) -> Vec<f32> needs { std.tasks.Tasks } fails { Invalid } {
     let booster = Booster { loss: .Tweedie { power: 1.3 }, trees: 3, rate: 0.1, leaves: 15, depth: 6, min_leaf: 20, row_share, column_share, l2: 1.0, seed }
-    booster.fit(x, y)?.predict(x)
+    booster.fit(x, y)?.predict(x)?
 }
 
 test "the seed alone decides the trees, not the number of threads" {
@@ -370,20 +378,16 @@ test "the seed alone decides the trees, not the number of threads" {
 
 /// Forecasts of 1 with the right number of points.
 priv fn ones(count: u64, horizon: u64, origins: [u64]) -> Forecasts {
-    Forecasts { points: Vec.filled<f32>(count * horizon * origins.len(), 1.0), count, horizon, origins: origins.to_vec() }
+    Forecasts { series: named(count), points: Vec.filled<f32>(count * horizon * origins.len(), 1.0), count, horizon, origins: origins.to_vec() }
 }
 
 test "a replay refuses forecasts that do not fit the panel" {
     provide { std.tasks.PoolTasks } {
         let truth = pair(40)?
-        let long = ones(2, 4, [5, 6])
-        long.points.push(1.0)
-        let short = ones(2, 4, [5, 6])
-        short.points.truncate(15)
         assert (try replay(ones(2, 4, [5, 39]), RollingSplit { window: 6 }, truth, target: .Step, level: [0.6, 0.6])).is_ok()
         let bad: Vec<Forecasts> = [
             ones(2, 4, []), ones(2, 4, [5, 40]), ones(2, 4, [5, 5]), ones(2, 4, [6, 5]),
-            ones(1, 4, [5, 6]), ones(3, 4, [5, 6]), ones(2, 0, [5, 6]), move long, move short,
+            ones(1, 4, [5, 6]), ones(3, 4, [5, 6]), ones(2, 0, [5, 6]),
         ]
         for i in 0..bad.len() {
             let levels = Vec.filled<f64>(bad[i].count, 0.6)

@@ -44,7 +44,7 @@ test "six Mondays give the orders of one backtest, and no Monday orders twice" {
         let bounds = calibre.replay(forecasts, calibre.ConformalPid {}, sales, target: policy.target(), level: [COSTS.critical_ratio()?])?
         let stepper = calibre.PolicyStepper.new(move policy, forecasts, bounds, FIRST_MONDAY..FIRST_MONDAY + MONDAYS)?
         let start = calibre.InventoryState.new(ON_HAND.to_vec(), IN_TRANSIT.to_vec())?
-        let backtest = calibre.rollout(start, mut stepper, sales.values(FIRST_MONDAY + 1..weeks), COSTS)?
+        let backtest = calibre.rollout(start, mut stepper, sales.values(FIRST_MONDAY + 1..weeks)?, COSTS)?
         // Without a stockout and orders that move, the weeks below prove little.
         assert backtest.total_shortage_cost() > 0.0
         for s in 0..PRODUCTS { assert backtest.orders[s * backtest.periods] != backtest.orders[s * backtest.periods + 1] }

@@ -1,0 +1,364 @@
+namespace abuse
+
+priv fn names_of(d: Dial, name: str) -> Vec<str> needs { std.sys.Stdio } {
+    match d.turn(name, ["empty", "short", "repeated", "blank", "total"]) {
+        "empty" => []
+        "short" => ["a", "b"]
+        "repeated" => ["a", "b", "a"]
+        "blank" => ["", "b", "c"]
+        "total" => ["a", "b", "total"]
+        _ => usual_names()
+    }
+}
+
+priv fn panel_new(name: str, d: Dial) -> str needs { std.sys.Stdio } fails { calibre.Invalid } {
+    let series = names_of(d, "series")
+    if name == "Panel.complete" {
+        let data = d.reals("data", sales(d, 3 * PERIODS))
+        if d.turn("arrays", ["empty"]) == "empty" { series.clear(); data.clear() }
+        return panel_fault(calibre.Panel.complete(move series, move data)?)
+    }
+    let periods = d.count("periods", PERIODS, PERIODS)
+    // The other series keep their values, or the first one is refused for its length.
+    let second: u64 = if d.turn("second-series", ["no-data"]) == "no-data" { 0 } else { 40 }
+    let data = d.reals("data", sales(d, 75 + second))
+    let indptr = d.places("indptr", [0, 40, 40 + second, 75 + second], 115)
+    let starts = d.places("starts", [0, 0, 5], PERIODS)
+    // The other offsets stay right, or the first one is not what is refused.
+    if d.turn("first-offset", ["1"]) == "1" && indptr.len() > 0 { indptr[0] = 1 }
+    // One empty array is refused for its length.
+    if d.turn("arrays", ["empty"]) == "empty" { series.clear(); data.clear(); indptr = [0]; starts.clear() }
+    panel_fault(calibre.Panel.new(move series, periods, move data, move indptr, move starts)?)
+}
+
+priv fn panel_flagged(d: Dial) -> str needs { std.sys.Stdio } fails { calibre.Invalid } {
+    let p = panel_of(d, "panel")?
+    let size = p.data().len()
+    let flags = match d.turn("flags", ["empty", "short", "long", "all"]) {
+        "empty" => []
+        "short" => Vec.filled<bool>(size - 1, false)
+        "long" => Vec.filled<bool>(size + 1, false)
+        "all" => Vec.filled<bool>(size, true)
+        _ => [i % 5 == 0 for i in 0..size]
+    }
+    let out = calibre.Panel.with_censored(move p, flags.clone())?
+    if out.censored() is .Some(held) && held == flags.view_of() && held.len() == out.data().len() { "" } else { "not one flag for each value" }
+}
+
+/// The functions that read a panel.
+priv fn panel_read(name: str, d: Dial) -> str needs { std.sys.Stdio } fails { calibre.Invalid } {
+    let p = panel_of(d, "panel")?
+    match name {
+        "Panel.count" => if p.count() == p.starts().len() { "" } else { "not the number of series" }
+        "Panel.periods" => if p.periods() == PERIODS { "" } else { "not the number of periods" }
+        "Panel.data" => if all_finite(p.data()) { "" } else { "a value that is not finite" }
+        "Panel.series" => if p.series().len() == p.count() && !repeats(p.series()) { "" } else { "not one name for each series" }
+        "Panel.starts" => if p.starts().all({ start => start < PERIODS }) { "" } else { "a start after the calendar" }
+        "Panel.censored" => if p.censored() is .Some(flags) && flags.len() != p.data().len() { "not one flag for each value" } else { "" }
+        "Panel.last_periods" => {
+            let n = d.count("n", 10, PERIODS)
+            let last = p.last_periods(n)
+            if last.len() == std.num.min(n, PERIODS) && last.all({ t => t < PERIODS }) { "" } else { "not the last periods of the calendar" }
+        }
+        _ => {
+            let from = d.count("from", 10, PERIODS)
+            let to = d.count("to", 20, PERIODS)
+            let found = p.values(from..to)?
+            if found.len() == p.count() * std.u64.saturating_sub(to, from) { "" } else { "not one value for each series and period" }
+        }
+    }
+}
+
+/// `count` attributes of `n` series with `n / 2` values each: every pair of series shares all of them.
+priv fn wide_attributes(n: u64, count: u64) -> Vec<calibre.Attribute> {
+    [calibre.Attribute { name: "a$a", values: ["v${i / 2}" for i in 0..n] } for a in 0..count]
+}
+
+priv fn tree_new(d: Dial) -> str needs { std.sys.Stdio } fails { calibre.Invalid } {
+    let series = names_of(d, "series")
+    let attributes = attributes_of(3)
+    let levels: Vec<Vec<u64>> = [[0], [1], [0, 1]]
+    match d.turn("attributes", ["none", "short", "constant", "unique", "blank", "slash", "wide", "wider", "widest"]) {
+        "none" => attributes.clear()
+        "short" => { let _ = attributes[0].values.try_pop() }
+        "constant" => attributes[0].values = ["x", "x", "x"]
+        "unique" => attributes[0].values = ["x", "y", "z"]
+        "blank" => attributes[0].values = ["", "", "y"]
+        // The two attributes give the same label to other series.
+        "slash" => { attributes[0].name = "kind"; attributes[0].values = ["l", "l", "y"] }
+        // Four attributes of 300 values.
+        "wide" => { attributes = wide_attributes(600, 4); levels = [[0, 1, 2, 3]] }
+        // The two series of a pair are in two regions, and share four attributes of 256 values.
+        "wider" => {
+            attributes = [calibre.Attribute { name: "region", values: ["r${i % 2}" for i in 0..512u64] }]
+            attributes.append_move(wide_attributes(512, 4))
+            levels = [[0, 1, 2, 3, 4]]
+        }
+        "widest" => { attributes = wide_attributes(600, 9); levels = [[0, 1, 2, 3, 4, 5, 6, 7, 8]] }
+        _ => {}
+    }
+    if attributes.len() > 2 { series = ["s$i" for i in 0..attributes[0].values.len()] }
+    match d.turn("levels", ["none", "empty", "unknown", "repeated", "twice"]) {
+        "none" => levels.clear()
+        "empty" => levels.push([])
+        "unknown" => levels.push([9])
+        "repeated" => levels.push([0])
+        "twice" => levels.push([0, 0])
+        _ => {}
+    }
+    // No series alone is refused for the length of the attributes.
+    if d.turn("arrays", ["empty"]) == "empty" { series.clear(); attributes.clear(); levels.clear() }
+    let h = calibre.Hierarchy.from_attributes(series, attributes, levels: levels.clone(), total: d.flag("total", true))?
+    if series.is_empty() { return "a hierarchy has no bottom series" }
+    if levels.any({ columns => columns.is_empty() }) { return "a level without an attribute is taken" }
+    if repeats(h.nodes()) { return "two nodes have one label" }
+    // Without levels, each attribute is one.
+    if levels.is_empty() { levels = [[a] for a in 0..attributes.len()] }
+    label_fault(h, series.len(), attributes, levels)
+}
+
+/// Each aggregate but the total needs a level where all its series have the values of its label.
+priv fn label_fault(h: calibre.Hierarchy, bottoms: u64, attributes: [calibre.Attribute], levels: [Vec<u64>]) -> str {
+    for node in bottoms..h.count() {
+        if h.nodes()[node] == "total" { continue }
+        let known = false
+        for columns in levels {
+            let same = true
+            for s in h.children(node) {
+                let parts: Vec<str> = ["${attributes[c].name}=${attributes[c].values[s.to_u64()]}" for c in columns]
+                same = same && std.text.join(parts, "/") == h.nodes()[node]
+            }
+            known = known || same
+        }
+        if !known { return "a node sums series that do not have the values of its label" }
+    }
+    ""
+}
+
+/// A tree of the groups that a user names himself.
+priv fn tree_given(d: Dial) -> str needs { std.sys.Stdio } fails { calibre.Invalid } {
+    let series = names_of(d, "series")
+    let groups: Vec<calibre.Group> = [calibre.Group { name: "hot", level: 1, series: [1, 0] }, calibre.Group { name: "all", level: 2, series: [0, 1] }]
+    match d.turn("groups", ["none", "no-series", "outside", "max", "repeated", "same-name", "name-of-series", "level-max"]) {
+        "none" => groups.clear()
+        "no-series" => groups[0].series.clear()
+        "outside" => groups[0].series.push(3)
+        "max" => groups[0].series.push(std.u32.MAX)
+        "repeated" => groups[0].series.push(1)
+        "same-name" => groups[1].name = "hot"
+        "name-of-series" => groups[1].name = "b"
+        "level-max" => groups[1].level = std.u32.MAX
+        _ => {}
+    }
+    let h = calibre.Hierarchy.new(series, groups)?
+    if h.count() != series.len() + groups.len() { return "not a node for each series and group" }
+    if repeats(h.nodes()) { return "two nodes have one label" }
+    for g in 0..groups.len() {
+        let sums = h.children(series.len() + g)
+        if sums.len() != groups[g].series.len() || !increasing<u32>(sums) { return "a group sums other series than its own" }
+        for s in sums { if !groups[g].series.contains(s) || s.to_u64() >= series.len() { return "a group sums other series than its own" } }
+    }
+    ""
+}
+
+priv fn tree_read(name: str, d: Dial) -> str needs { std.sys.Stdio, std.tasks.Tasks } fails { calibre.Invalid } {
+    if name == "Hierarchy.aggregate" { return aggregated(d)? }
+    let h = tree_of(d, usual_names())?
+    match name {
+        "Hierarchy.count" => if h.count() == h.nodes().len() { "" } else { "not the number of nodes" }
+        "Hierarchy.nodes" => if repeats(h.nodes()) { "two nodes have one label" } else { "" }
+        "Hierarchy.level" => if h.level().len() == h.count() { "" } else { "not a level for each node" }
+        _ => if h.children(d.position("node", h.count())).is_empty() { "a node sums no series" } else { "" }
+    }
+}
+
+priv fn aggregated(d: Dial) -> str needs { std.sys.Stdio, std.tasks.Tasks } fails { calibre.Invalid } {
+    if d.turn("calendar", ["seconds"]) == "seconds" {
+        // One period per second since 1970, for sales of one day in 2023.
+        let day = calibre.Panel.new(["a", "b"], 1_700_086_400, Vec.filled<f32>(172_800, 1.0), [0, 86_400, 172_800], [1_700_000_000, 1_700_000_000])?
+        let all = calibre.Hierarchy.from_attributes(day.series(), [])?.aggregate(day)?
+        return if all.count() == 3 && all.data()[2 * 86_400] == 2.0 { "" } else { "a node is not the sum of its series" }
+    }
+    let p = panel_of(d, "panel")?
+    let h = tree_of(d, p.series())?
+    let given = truth_of(d, p)?
+    let all = h.aggregate(given)?
+    let why = rows_fault(given, p)
+    if !why.is_empty() { return why }
+    if all.series() != h.nodes() || !all_finite(all.data()) { return "a node has no history" }
+    sum_fault(grid_of(all, PERIODS), h, p.count())
+}
+
+/// Each node is the sum of its series, which are the first `bottoms` nodes. A sum of float32 values has a rounding error.
+priv fn sum_fault(xs: [f32], h: calibre.Hierarchy, bottoms: u64) -> str {
+    let size = xs.len() / h.count()
+    if size * h.count() != xs.len() { return "not one value for each node" }
+    for node in bottoms..h.count() {
+        for i in 0..size {
+            let sum: f64 = 0.0
+            let whole: f64 = 0.0
+            for s in h.children(node) {
+                let x = xs[s.to_u64() * size + i].to_f64()
+                if x.is_nan() { continue }
+                sum += x
+                whole += std.f64.abs(x)
+            }
+            let x = xs[node * size + i].to_f64()
+            if x.is_infinite() && whole.is_finite() { return "finite series give a node that is infinite" }
+            if x.is_finite() && std.f64.abs(x - sum) > 1e-5 * whole + 1e-30 { return "a node is not the sum of its series" }
+        }
+    }
+    ""
+}
+
+/// The origins and the steps of a forecast.
+priv struct Ahead { origins: Vec<u64>, horizon: u64, limit: Option<u64> }
+
+/// A model that a user can write: the number of values that it sees for the first step, and nothing for the other ones.
+@derive(Copy)
+priv struct Counting {}
+
+impl calibre.Forecaster for Counting {
+    fn predict(m: Self, history: [f32], mut ahead: [f32]) { ahead[0] = history.len().to_f32() }
+}
+
+priv fn model_forecast(d: Dial) -> str needs { std.sys.Stdio, std.tasks.Tasks } fails { calibre.Invalid } {
+    let kind = d.choose("model", ["SeasonalNaive", "WindowAverage", "Ar1", "SeasonalArima", "Counting"])
+    let p = panel_of(d, "panel")?
+    let ahead = Ahead { origins: d.places("origins", usual_origins(), PERIODS - 1), horizon: d.count("horizon", STEPS, 90), limit: d.limit("max_history", .Some(30)) }
+    match kind {
+        "SeasonalNaive" => {
+            let season = d.count("season", 7, PERIODS)
+            let (f, why) = forecast_with(calibre.SeasonalNaive { season }, p, ahead)?
+            if why.is_empty() { naive_fault(p, f, season) } else { why }
+        }
+        "WindowAverage" => forecast_with(calibre.WindowAverage { window: d.count("window", 5, PERIODS), min_samples: d.limit("min_samples", .None) }, p, ahead)?.1
+        "Ar1" => {
+            let (f, why) = forecast_with(calibre.Ar1 { slope_limit: d.real("slope_limit", 0.9) }, p, ahead)?
+            if why.is_empty() { ended_series_fault(p, f) } else { why }
+        }
+        "SeasonalArima" => {
+            let (f, why) = forecast_with(calibre.SeasonalArima { season: d.count("season", 7, PERIODS) }, p, ahead)?
+            if why.is_empty() { ended_series_fault(p, f) } else { why }
+        }
+        _ => {
+            let (f, why) = forecast_with(Counting {}, p, ahead)?
+            if why.is_empty() { counting_fault(p, f, ahead.limit) } else { why }
+        }
+    }
+}
+
+/// The forecasts of any model, and a promise of `forecast` that they break.
+priv fn forecast_with<M: calibre.Forecaster>(model: M, p: calibre.Panel, ahead: Ahead) -> (calibre.Forecasts, str) needs { std.tasks.Tasks } fails { calibre.Invalid } {
+    let f = calibre.forecast(p, model, ahead.origins, ahead.horizon, max_history: ahead.limit)?
+    let why = forecasts_fault(f)
+    if why.is_empty() && f.points().any({ x => x.is_infinite() }) { why = "a finite history gives an infinite forecast" }
+    if why.is_empty() && ahead.limit.is_some() && f.points().all({ x => x.is_nan() }) && calibre.forecast(p, model, ahead.origins, ahead.horizon)?.points().any({ x => x.is_finite() }) {
+        why = "max_history is below what the model needs, so there is no forecast"
+    }
+    (move f, move why)
+}
+
+const ENDED: str = "a series that ended before the origin has a forecast as if it ended at the origin"
+
+/// A series that ended before an origin has no forecast there.
+priv fn ended_series_fault(p: calibre.Panel, f: calibre.Forecasts) -> str {
+    let grid = grid_of(p, PERIODS)
+    let n = f.origins().len()
+    for at in 0..f.points().len() {
+        let s = at / n / f.horizon()
+        if !f.points()[at].is_nan() && value_of(grid, s, f.origins()[at % n]).is_nan() { return ENDED }
+    }
+    ""
+}
+
+/// Each step has the value one season before, or as many seasons as it takes to come from the past.
+priv fn naive_fault(p: calibre.Panel, f: calibre.Forecasts, season: u64) -> str {
+    let why = ended_series_fault(p, f)
+    if !why.is_empty() { return why }
+    let grid = grid_of(p, PERIODS)
+    let n = f.origins().len()
+    for at in 0..f.points().len() {
+        let x = f.points()[at]
+        if x.is_nan() { continue }
+        let h = at / n % f.horizon()
+        let back = (h / season + 1) * season
+        let target = f.origins()[at % n] + h + 1
+        if back > target || x != value_of(grid, at / n / f.horizon(), target - back) { return "not the value one season before" }
+    }
+    ""
+}
+
+/// The first step has the number of values up to the origin, and the model writes no other step.
+priv fn counting_fault(p: calibre.Panel, f: calibre.Forecasts, limit: Option<u64>) -> str {
+    let grid = grid_of(p, PERIODS)
+    let n = f.origins().len()
+    for at in 0..f.points().len() {
+        let x = f.points()[at]
+        if at / n % f.horizon() > 0 {
+            if x.is_nan() { continue }
+            return "a step without a forecast of the model has one"
+        }
+        let seen = std.num.min(seen_by(grid, at / n / f.horizon(), f.origins()[at % n]), limit ?? std.u64.MAX)
+        if x != seen.to_f32() { return "a model does not see the values up to the origin" }
+    }
+    ""
+}
+
+priv fn bags_of(d: Dial) -> calibre.BootstrapEnsemble needs { std.sys.Stdio } {
+    calibre.BootstrapEnsemble {
+        learner: if d.choose("learner", ["Mean", "Linear"]) == "Mean" { .Mean } else { .Linear }
+        lags: d.count("lags", 3, FIRST)
+        estimators: d.count("estimators", 5, 100)
+        max_estimators: d.count("max_estimators", 60, 100)
+    }
+}
+
+/// Where an ensemble takes a series that ended as one that goes on to the first origin.
+priv fn ended_bags_fault(p: calibre.Panel, out: calibre.Bagged) -> str {
+    let grid = grid_of(p, PERIODS)
+    let forecast = !ended_series_fault(p, out.points).is_empty()
+    let misdated = false
+    let .Some(e) = out.errors else { return if forecast { ENDED } else { "" } }
+    let rows = e.origins().len()
+    for s in 0..p.count() {
+        if e.errors()[s * rows..(s + 1) * rows].all({ x => x.is_nan() }) { continue }
+        // The last row predicts the last sale that the first origin sees, from the period before it.
+        let end = p.starts()[s] + seen_by(grid, s, out.points.origins()[0])
+        for r in 0..rows { misdated = misdated || e.origins()[r] + 1 + rows != end + r }
+    }
+    if forecast && misdated { return "$ENDED, and errors with later origins than its rows" }
+    if forecast { return ENDED }
+    if misdated { "the errors have other origins than their rows" } else { "" }
+}
+
+priv fn bags(name: str, d: Dial) -> str needs { std.sys.Stdio, std.tasks.Tasks } fails { calibre.Invalid } {
+    let set = bags_of(d)
+    // The ensemble fits the longest history only. A `GlobalForecaster` rightly has no forecast for a panel that ended, so `panel_of` does not have it.
+    let longest = d.turn("longest", ["ended", "climbing"])
+    let p = match longest {
+        "ended" => calibre.Panel.new(["a"], PERIODS, sales(d, 19), [0, 19], [0])?
+        // In a line up to 3.4e38 at the first origin, so the next value on the line is above float32.
+        "climbing" => calibre.Panel.complete(["a"], [std.num.min(t, FIRST).to_f32() * 1.7e37 for t in 0..PERIODS])?
+        _ => panel_of(d, "panel")?
+    }
+    let origins = d.places("origins", usual_origins(), PERIODS - 1)
+    let limit = d.limit("max_history", .None)
+    let draws = set.draw(p, origins, d.salt, max_history: limit)?
+    if name == "BootstrapEnsemble.draw" { return "" }
+    match d.turn("draws", ["empty", "short", "outside", "equal"]) {
+        "empty" => draws.clear()
+        "short" => { let _ = draws.try_pop() }
+        "outside" => if draws.len() > 0 { draws[0] = 999 }
+        "equal" => for x in mut draws { x = 0 }
+        _ => {}
+    }
+    let out = set.forecast(p, origins, draws, max_history: limit)?
+    if limit.is_some() && out.errors.is_none() && set.draw(p, origins, d.salt)?.len() > 0 {
+        return "max_history is below what the model needs, so there is no forecast"
+    }
+    if out.points.points().any({ x => x.is_infinite() }) { return "a finite history gives an infinite forecast" }
+    if out.errors is .Some(e) && !error_fault(e).is_empty() { return error_fault(e) }
+    if longest != "ended" && out.errors.is_some() && out.points.points().all({ x => x.is_nan() }) { return "a fit has no forecast" }
+    ended_bags_fault(p, out)
+}

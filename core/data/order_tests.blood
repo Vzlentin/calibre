@@ -3,7 +3,7 @@ namespace calibre
 /// True when saved forecasts with these origins and quantiles can be read again.
 priv fn comes_back(origins: [u64], quantiles: [f64]) -> bool {
     let points = Vec.filled<f32>(origins.len() * std.num.max(quantiles.len(), 1), 1.0)
-    let f = Forecasts { points: move points, count: 1, horizon: 1, origins: origins.to_vec(), quantiles: quantiles.to_vec() }
+    let f = Forecasts { series: named(1), points: move points, count: 1, horizon: 1, origins: origins.to_vec(), quantiles: quantiles.to_vec() }
     (try Forecasts.from_bytes(f.to_bytes())).is_ok()
 }
 

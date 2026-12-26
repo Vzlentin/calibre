@@ -1,0 +1,353 @@
+namespace abuse
+
+priv fn forecasts_new(d: Dial) -> str needs { std.sys.Stdio } fails { calibre.Invalid } {
+    let series = names_of(d, "series")
+    let by_quantile = d.flag("by-quantile", false)
+    let points = d.reals("points", sales(d, if by_quantile { 48 } else { 24 }))
+    let horizon = d.count("horizon", 2, 24)
+    let origins = d.places("origins", [5, 6, 7, 8], PERIODS)
+    let quantiles: Vec<f64> = if by_quantile { d.shares("quantiles", [0.1, 0.9]) } else { [] }
+    // One empty array is refused for the number of points.
+    match d.turn("arrays", ["no-series", "no-origins", "no-steps"]) {
+        "no-series" => { series.clear(); points.clear() }
+        "no-origins" => { origins.clear(); points.clear() }
+        "no-steps" => { horizon = 0; points.clear() }
+        _ => {}
+    }
+    forecasts_fault(calibre.Forecasts.new(move series, move points, horizon, move origins, move quantiles)?)
+}
+
+/// The same values, where NaN is the same as NaN.
+priv fn alike(a: [f32], b: [f32]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i].to_bits() != b[i].to_bits() && !(a[i].is_nan() && b[i].is_nan()) { return false }
+    }
+    true
+}
+
+/// The functions that read forecasts, save them, and add later ones.
+priv fn forecasts_read(name: str, d: Dial) -> str needs { std.sys.Stdio } fails { calibre.Invalid } {
+    let f = forecasts_of(d, "forecasts", usual_names())?
+    let why = forecasts_fault(f)
+    if !why.is_empty() { return why }
+    match name {
+        "Forecasts.append" => appended(d, f)?
+        "Forecasts.to_bytes" | "Forecasts.from_bytes" => saved(name, d, f)?
+        // The fault of the shape reads each of the other functions.
+        _ => ""
+    }
+}
+
+priv fn appended(d: Dial, first: calibre.Forecasts) -> str needs { std.sys.Stdio } fails { calibre.Invalid } {
+    let label = d.turn("later", ["other-order", "row-short", "one-step-more", "overlap", "same-origins", "quantiles"])
+    let names = usual_names()
+    match label {
+        "other-order" => names.reverse()
+        "row-short" => { let _ = names.try_pop() }
+        _ => {}
+    }
+    let horizon = if label == "one-step-more" { STEPS + 1 } else { STEPS }
+    let start = match label {
+        "overlap" => LAST
+        "same-origins" => FIRST
+        _ => LAST + 1
+    }
+    let quantiles: Vec<f64> = if label == "quantiles" { [0.1, 0.9] } else { [] }
+    let points = Vec.filled<f32>(names.len() * horizon * 3 * std.num.max(quantiles.len(), 1), 7.0)
+    let later = calibre.Forecasts.new(move names, move points, horizon, [start, start + 1, start + 2], move quantiles)?
+    let whole = first.clone()
+    whole.append(later)?
+    let why = forecasts_fault(whole)
+    if !why.is_empty() { return why }
+    if whole.series() != first.series() || later.series() != first.series() { return "forecasts of other series are added" }
+    let depth = std.num.max(first.quantiles().len(), 1)
+    let old = first.origins().len() * depth
+    let row = whole.origins().len() * depth
+    for i in 0..first.count() * first.horizon() {
+        if !alike(whole.points()[i * row..i * row + old], first.points()[i * old..(i + 1) * old]) { return "the first forecasts change" }
+        if !whole.points()[i * row + old..(i + 1) * row].all({ x => x == 7.0 }) { return "the later forecasts change" }
+    }
+    ""
+}
+
+priv fn saved(name: str, d: Dial, f: calibre.Forecasts) -> str needs { std.sys.Stdio } fails { calibre.Invalid } {
+    let bytes = f.to_bytes()
+    let label = if name == "Forecasts.from_bytes" { d.turn("bytes", ["empty", "short", "long", "header", "version", "size-max", "any-turned"]) } else { "usual" }
+    match label {
+        "empty" => bytes.clear()
+        "short" => { let _ = bytes.try_pop() }
+        "long" => bytes.push(0)
+        "header" => bytes[0] = 0
+        "version" => bytes[7] = 1
+        "size-max" => for i in 8..16u64 { bytes[i] = 255 }
+        // Another byte with each salt.
+        "any-turned" => {
+            let random = std.rand.seeded(d.salt)
+            let at = random.below(bytes.len())
+            bytes[at] = 255 - bytes[at]
+        }
+        _ => {}
+    }
+    let read = calibre.Forecasts.from_bytes(bytes)?
+    let why = forecasts_fault(read)
+    if !why.is_empty() || label == "any-turned" { return why }
+    let same = read.series() == f.series() && read.horizon() == f.horizon() && read.origins() == f.origins() && read.quantiles() == f.quantiles() && alike(read.points(), f.points())
+    if same { "" } else { "saved forecasts change" }
+}
+
+/// Forecasts of two models. The first one has the bad form. The second one has its own points at the same steps and
+/// origins: a second model with the usual shape gets each bad shape refused as a mismatch, and an equal one hides a wrong choice.
+priv fn models_of(d: Dial, series: [str]) -> Vec<calibre.Forecasts> needs { std.sys.Stdio } fails { calibre.Invalid } {
+    let first = forecasts_of(d, "forecasts", series)?
+    let label = d.turn("second", ["one-step-more", "row-more", "origin-more", "other-origins", "other-order"])
+    let horizon = if label == "one-step-more" { first.horizon() + 1 } else { first.horizon() }
+    let names = first.series().to_vec()
+    if label == "row-more" { names.push("more") }
+    if label == "other-order" { names.reverse() }
+    let origins = first.origins().to_vec()
+    match label {
+        "origin-more" => { origins.reverse(); origins.push(FIRST - 1); origins.reverse() }
+        // One period earlier: the last origin can be the largest number.
+        "other-origins" => for o in mut origins { o -= 1 }
+        _ => {}
+    }
+    let points: Vec<f32> = [4.0 + (i % 5).to_f32() for i in 0..names.len() * horizon * origins.len()]
+    let second = calibre.Forecasts.new(move names, move points, horizon, move origins)?
+    let out = [first, second]
+    match d.turn("models", ["none", "one"]) {
+        "none" => out.clear()
+        "one" => out.truncate(1)
+        _ => {}
+    }
+    out
+}
+
+/// A combination lies between the models that have a forecast.
+priv fn mix_fault(f: calibre.Forecasts, models: [calibre.Forecasts]) -> str {
+    for i in 0..f.points().len() {
+        let low = std.f32.INFINITY
+        let high = std.f32.NEG_INFINITY
+        for m in models {
+            let y = m.points()[i]
+            if y.is_nan() { continue }
+            low = std.f32.min(low, y)
+            high = std.f32.max(high, y)
+        }
+        let x = f.points()[i]
+        if x.is_nan() {
+            if low.is_finite() && high.is_finite() { return "models with a forecast give none" }
+            continue
+        }
+        let slack = 1e-5 * (std.f32.abs(low) + std.f32.abs(high) + 1.0)
+        if x < low - slack || x > high + slack { return "a combination outside of the models" }
+    }
+    ""
+}
+
+/// A combiner that a user can write: the first model has this weight, and the other ones 1.
+@derive(Copy)
+priv struct Weighing { first: f64 }
+
+impl calibre.Combiner for Weighing {
+    fn weigh(c: Self, losses: [f64], mut weights: [f64]) {
+        for i in 0..weights.len() { weights[i] = if i == 0 { c.first } else { 1.0 } }
+    }
+}
+
+priv fn combined(d: Dial) -> str needs { std.sys.Stdio, std.tasks.Tasks } fails { calibre.Invalid } {
+    let kind = d.choose("combiner", ["ExpWeights", "BestPerStratum", "FrozenBestPerStratum", "Weighing"])
+    if kind == "FrozenBestPerStratum" { return frozen("combine", d)? }
+    let p = panel_of(d, "truth")?
+    let models = models_of(d, p.series())?
+    let truth = truth_of(d, p)?
+    let strata = d.tags("strata", [(s % 2).to_u32() for s in 0..p.count()])
+    if kind == "Weighing" {
+        let first = d.real("weight", 2.0)
+        let f = calibre.combine(models, Weighing { first }, truth, strata)?
+        let why = rows_fault(truth, p)
+        if !why.is_empty() { return why }
+        if first == std.f64.INFINITY { return if alike(f.points(), models[0].points()) { "" } else { "an infinite weight does not take its model alone" } }
+        // Weights of 0 give no forecast by contract.
+        return if first.is_nan() || first < 0.0 || (first == 0.0 && models.len() == 1) { "" } else { mix_fault(f, models) }
+    }
+    let loss: calibre.ModelLoss = if d.choose("loss", ["Mae", "Rmse"]) == "Mae" { .Mae } else { .Rmse }
+    let window = d.limit("window", .None) ?? std.u64.MAX
+    let f = if kind == "ExpWeights" {
+        calibre.combine(models, calibre.ExpWeights { eta: d.real("eta", 1.0), window, max_weight: d.real("max_weight", 0.8), loss }, truth, strata)?
+    } else {
+        calibre.combine(models, calibre.BestPerStratum { window, loss }, truth, strata)?
+    }
+    let why = rows_fault(truth, p)
+    if why.is_empty() { mix_fault(f, models) } else { why }
+}
+
+priv fn frozen(name: str, d: Dial) -> str needs { std.sys.Stdio, std.tasks.Tasks } fails { calibre.Invalid } {
+    let eligible: Option<Vec<bool>> = match d.turn("eligible", ["empty", "short", "long", "nobody", "first"]) {
+        "empty" => .Some([])
+        "short" => .Some([true, true, true])
+        "long" => .Some([true, true, true, true, true])
+        "nobody" => .Some([true, true, false, false])
+        "first" => .Some([true, false, true, false])
+        _ => .None
+    }
+    let set = calibre.FrozenBestPerStratum { validation_end: d.count("validation_end", 30, PERIODS - 1), window: d.count("window", 6, 30), eligible: move eligible }
+    if name == "FrozenBestPerStratum.fit_origins" {
+        let origins = set.fit_origins(d.count("periods", PERIODS, PERIODS), d.count("first", 10, 24)..d.count("decision", 32, PERIODS))?
+        return if origins.len() == set.window { "" } else { "not one origin for each period of the window" }
+    }
+    let p = panel_of(d, "truth")?
+    let models = models_of(d, p.series())?
+    let truth = truth_of(d, p)?
+    let strata = d.tags("strata", [(s % 2).to_u32() for s in 0..p.count()])
+    let chosen = set.select(models, truth, strata)?
+    let why = rows_fault(truth, p)
+    if !why.is_empty() { return why }
+    if chosen.len() != p.count() { return "not one model for each series" }
+    if name == "FrozenBestPerStratum.select" { return "" }
+    let f = calibre.combine(models, set, truth, strata)?
+    let size = f.points().len() / f.count()
+    for i in 0..f.points().len() {
+        // A stratum without an error has no model, and no forecast by contract.
+        let .Some(m) = chosen[i / size] else { continue }
+        let x = f.points()[i]
+        if !alike([x], [models[m].points()[i]]) { return "a forecast that the chosen model does not have" }
+        if x.is_nan() && models.any({ y => !y.points()[i].is_nan() }) { return "models with a forecast give none" }
+    }
+    ""
+}
+
+/// A reconciler that a user can write.
+@derive(Copy)
+priv struct Spreading { label: view str }
+
+impl calibre.Reconciler for Spreading {
+    fn spread(r: Self, tree: calibre.Hierarchy) -> calibre.Spread fails { calibre.Invalid } {
+        let of: Vec<f64> = [1.0 + node.to_f64() for node in 0..tree.count()]
+        match r.label {
+            "series-only" => return .SeriesOnly
+            "short" => { let _ = of.try_pop() }
+            "long" => of.push(1.0)
+            "zero" => of[0] = 0.0
+            "minus" => of[0] = -1.0
+            "nan" => of[0] = std.f64.NAN
+            "inf" => of[0] = std.f64.INFINITY
+            "tiny" => for v in mut of { v = 1e-30 }
+            "high" => for v in mut of { v = 1e30 }
+            _ => {}
+        }
+        .Variances { of: move of }
+    }
+}
+
+priv fn projected(name: str, d: Dial) -> str needs { std.sys.Stdio, std.tasks.Tasks } fails { calibre.Invalid } {
+    if name == "fit_reconciler" && d.choose("case", ["short", "long"]) == "long" { return long_history(d)? }
+    let series = usual_names()
+    let h = tree_of(d, series)?
+    match d.choose("method", ["BottomUp", "Ols", "WlsStruct", "WlsVar", "MinTShrink", "Spreading"]) {
+        "BottomUp" => project_with(name, d, calibre.BottomUp {}, h, true)?
+        "Ols" => project_with(name, d, calibre.Ols {}, h, false)?
+        "WlsStruct" => project_with(name, d, calibre.WlsStruct {}, h, false)?
+        "WlsVar" => project_with(name, d, calibre.WlsVar { errors: errors_of(d, "history", h.nodes())? }, h, false)?
+        "MinTShrink" => project_with(name, d, calibre.MinTShrink { errors: errors_of(d, "history", h.nodes())? }, h, false)?
+        _ => {
+            let label = d.turn("spread", ["series-only", "short", "long", "zero", "minus", "nan", "inf", "tiny", "high"])
+            project_with(name, d, Spreading { label }, h, label == "series-only")?
+        }
+    }
+}
+
+/// Run a reconciler. One that only reads the series takes forecasts that are missing or infinite.
+priv fn project_with<R: calibre.Reconciler>(name: str, d: Dial, r: R, h: calibre.Hierarchy, series_only: bool) -> str needs { std.sys.Stdio, std.tasks.Tasks } fails { calibre.Invalid } {
+    let fitted = calibre.fit_reconciler(r, h)?
+    if name == "fit_reconciler" { return "" }
+    let bottoms: u64 = 3
+    let alone = d.flag("series-alone", false)
+    if name == "Projection.reconcile_errors" {
+        let e = fitted.reconcile_errors(errors_of(d, "errors", if alone { h.nodes()[0..bottoms] } else { h.nodes() })?)?
+        let why = error_fault(e)
+        return if why.is_empty() { sum_fault(e.errors(), h, bottoms) } else { why }
+    }
+    let names = h.nodes().to_vec()
+    if alone { names.truncate(bottoms) }
+    match d.turn("names", ["reversed", "other"]) {
+        "reversed" => names.reverse()
+        "other" => names[0] = "other"
+        _ => {}
+    }
+    let f = forecasts_of(d, "forecasts", names)?
+    let out = if name == "reconcile" { calibre.reconcile(f, r, h)? } else { fitted.reconcile(f)? }
+    if out.series() != h.nodes() || names[0] != h.nodes()[0] { return "forecasts of other nodes are taken" }
+    if !series_only && !all_finite(out.points()) { return "finite forecasts give a node that is not finite" }
+    sum_fault(out.points(), h, bottoms)
+}
+
+/// A history of `columns` origins for a total of 20 series.
+priv fn long_history(d: Dial) -> str needs { std.sys.Stdio, std.tasks.Tasks } fails { calibre.Invalid } {
+    let columns: u64 = if d.turn("origins", ["year-of-hours"]) == "year-of-hours" { 8760 } else { 100 }
+    let series: Vec<str> = ["s$i" for i in 0..20u64]
+    let h = calibre.Hierarchy.from_attributes(series, [])?
+    let random = std.rand.seeded(d.salt)
+    let errors: Vec<f32> = [random.normal_f32() for _ in 0..21 * columns]
+    let _ = calibre.fit_reconciler(calibre.MinTShrink { errors: calibre.FitErrors.new(h.nodes().to_vec(), move errors, 1, [o for o in 0..columns])? }, h)?
+    ""
+}
+
+priv fn errors_new(d: Dial) -> str needs { std.sys.Stdio } fails { calibre.Invalid } {
+    let errors = d.reals("errors", sales(d, 24))
+    let series = names_of(d, "series")
+    let horizon = d.count("horizon", 2, 24)
+    let origins = d.places("origins", [1, 2, 3, 4], 40)
+    // One empty array is refused for its length.
+    if d.turn("arrays", ["empty"]) == "empty" { errors.clear(); origins.clear() }
+    let count = series.len()
+    let twice = repeats(series)
+    let e = calibre.FitErrors.new(move series, move errors, horizon, move origins)?
+    if twice { return "errors of two series with one name are taken" }
+    if e.errors().is_empty() || e.errors().len() != count * horizon * e.origins().len() { return "errors without a value for each series, step and origin are taken" }
+    if !increasing<u64>(e.origins()) { return "errors with origins that are not in strict order are taken" }
+    error_fault(e)
+}
+
+/// The two functions that read errors.
+priv fn errors_read(name: str, d: Dial) -> str needs { std.sys.Stdio } fails { calibre.Invalid } {
+    let e = errors_of(d, "errors", usual_names())?
+    if name == "FitErrors.errors" { return error_fault(e) }
+    if increasing<u64>(e.origins()) && e.errors().len() % e.origins().len() == 0 { "" } else { "not the origins of the errors" }
+}
+
+priv fn errors_measured(d: Dial) -> str needs { std.sys.Stdio, std.tasks.Tasks } fails { calibre.Invalid } {
+    let p = panel_of(d, "truth")?
+    let origins = d.places("origins", [22, 23, 24, 25], PERIODS - 1)
+    let f = forecasts_of(d, "forecasts", p.series())?
+    // The last period of the calendar is an origin of the forecasts too, or it is refused as one that they miss.
+    if d.turn("target", ["outside"]) == "outside" {
+        f = calibre.Forecasts.new(p.series().to_vec(), Vec.filled<f32>(p.count(), 1.0), 1, [PERIODS - 1])?
+        origins = [PERIODS - 1]
+    }
+    let truth = truth_of(d, p)?
+    let e = calibre.one_step_errors(f, truth, origins)?
+    let why = rows_fault(truth, p)
+    if !why.is_empty() { return why }
+    if e.errors().len() == p.count() * origins.len() && e.origins() == origins.view_of() { error_fault(e) } else { "not one error for each series and origin" }
+}
+
+priv fn errors_selected(d: Dial) -> str needs { std.sys.Stdio } fails { calibre.Invalid } {
+    let first = errors_of(d, "first", usual_names())?
+    let second = errors_of(d, "second", usual_names())?
+    let errors: Vec<Option<calibre.FitErrors>> = [.Some(first), .Some(second)]
+    match d.turn("errors", ["empty", "missing"]) {
+        "empty" => errors.clear()
+        "missing" => errors[1] = .None
+        _ => {}
+    }
+    let selected: Vec<Option<u64>> = [.Some(0), .Some(1), .None]
+    match d.turn("selected", ["empty", "short", "nobody", "outside"]) {
+        "empty" => selected.clear()
+        "short" => selected.truncate(2)
+        "nobody" => selected = [.None, .None, .None]
+        "outside" => selected[0] = .Some(std.u64.MAX)
+        _ => {}
+    }
+    if calibre.selected_errors(errors, selected)? is .Some(e) { error_fault(e) } else { "" }
+}

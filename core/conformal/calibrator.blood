@@ -38,7 +38,11 @@ pub trait Calibrator<S> {
     priv fn is_saturated(m: Self, now: S) -> bool { false }
 
     /// Refuse settings, levels, a score or a law that the method cannot take. There is one level per node.
-    fn check(m: Self, levels: [f64], score: Score, law: Option<Law>) -> () fails { Invalid } { check_single(score)? }
+    fn check(m: Self, levels: [f64], score: Score, law: Option<Law>) -> () fails { Invalid } { check_single("this method", score)? }
+
+    /// Refuse a run where no node can ever get a finite bound. `seeded` is true when a finite score of a seed is known
+    /// at the first origin.
+    fn check_start(m: Self, levels: [f64], seeded: bool) -> () fails { Invalid } {}
 
     /// What the library must know of the method.
     fn setup(m: Self) -> Setup { Setup {} }
@@ -131,7 +135,7 @@ pub struct Scores {
 }
 
 /// The conformal quantile of the ranked scores: a new score is at most this with probability `level`. It is
-/// infinite when the scores are too few for the level, and always without a score.
+/// infinite when the scores are too few for the level, and always without a score or at a level of NaN.
 @inline(always)
 pub fn Scores.quantile(s: Scores, level: f64) -> f64 {
     match s.ranking {
@@ -378,9 +382,9 @@ priv fn cell_at(t: Targets, o: u64) -> [f32] {
     t.cells[o * depth..(o + 1) * depth]
 }
 
-/// Refuse a pair of thresholds.
-priv fn check_single(score: Score) fails { Invalid } {
-    if score is .Asymmetric { fail Invalid { reason: "this method moves one threshold, not a pair" } }
+/// Refuse a pair of thresholds. A method that is `monotone` needs a score that increases with the truth.
+priv fn check_single(method: str, score: Score, monotone: bool = false) fails { Invalid } {
+    if score is .Asymmetric { fail Invalid { reason: "$method moves one threshold, and the score Asymmetric has two: use ${if monotone { "Signed" } else { "Signed or Absolute" }}" } }
 }
 
 /// Refuse a law.
@@ -397,6 +401,6 @@ priv fn check_step(gamma: f64) fails { Invalid } {
 }
 
 /// Refuse a score that can fall when the truth grows.
-priv fn check_monotone(score: Score) fails { Invalid } {
-    if !is_monotone(score) { fail Invalid { reason: "this method needs a score that increases with the truth" } }
+priv fn check_monotone(method: str, score: Score) fails { Invalid } {
+    if !is_monotone(score) { fail Invalid { reason: "$method needs a score that increases with the truth, and ${score_name(score)} does not: use Signed or UpperQuantiles" } }
 }

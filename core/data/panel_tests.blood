@@ -25,16 +25,17 @@ test "a complete panel refuses a series without a value in every period" {
 
 test "the values of a range are NaN outside the history of a series" {
     let p = uneven()?
-    let some = p.values(1..4)
+    let some = p.values(1..4)?
     assert some.len() == 6
     assert some.view_of()[0..2].eq([2.0f32, 3.0]) && some[2].is_nan()
     assert some.view_of()[3..6].eq([10.0f32, 20.0, 30.0])
-    let first = p.values(0..1)
+    let first = p.values(0..1)?
     assert first.len() == 2 && first[0] == 1.0 && first[1].is_nan()
+    let last = p.values(4..5)?
+    assert last.len() == 2 && last[0].is_nan() && last[1] == 40.0
+    assert p.values(2..2)?.is_empty()
     // The calendar stops at the period 4.
-    let last = p.values(4..6)
-    assert last.len() == 4 && last[0].is_nan() && last[1].is_nan() && last[2] == 40.0 && last[3].is_nan()
-    assert p.values(2..2).is_empty()
+    assert (try p.values(4..6)).is_err() && (try p.values(0..std.u64.MAX)).is_err()
 }
 
 test "the last periods are all of them when the panel has fewer" {

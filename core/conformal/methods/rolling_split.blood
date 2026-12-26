@@ -35,7 +35,7 @@ impl Calibrator<Rank> for RollingSplit {
     fn check(m: Self, levels: [f64], score: Score, law: Option<Law>) -> () fails { Invalid } {
         let models = law is .Some(given) && given.censoring is .KaplanMeier
         if m.cap && !models { fail Invalid { reason: "a rolling split only has a cap on a Kaplan-Meier law" } }
-        if models { check_single(score)? }
+        if models { check_single("RollingSplit on a Kaplan-Meier law", score, true)? }
         if law is .Some(given) && !models {
             let plain = given.pool is .Some(pool) && pool.weights.is_empty() && given.scale is .Unit
             if !plain { fail Invalid { reason: "without a model of the censored scores, a rolling split takes a pool without weights or scale" } }

@@ -5,7 +5,7 @@ priv fn stump() -> Booster { Booster { trees: 1, rate: 1.0, leaves: 0, min_leaf:
 
 /// Predictions for `new` after a fit on one column.
 priv fn learned(b: Booster, x: [f32], y: [f32], new: [f32]) -> Vec<f32> needs { std.tasks.Tasks } fails { Invalid } {
-    b.fit(Table.from_rows(x, 1)?, y)?.predict(Table.from_rows(new, 1)?)
+    b.fit(Table.from_rows(x, 1)?, y)?.predict(Table.from_rows(new, 1)?)?
 }
 
 test "a missing value goes to the side that lowers the loss" {

@@ -11,6 +11,19 @@ pub enum Objective {
     Quantile { level: f64 },
 }
 
+/// True for a loss whose scores are logarithms.
+priv fn is_log(loss: Objective) -> bool { loss is .Poisson | .Tweedie { .. } }
+
+/// The name of a loss, as the user writes it.
+priv fn loss_name(loss: Objective) -> str {
+    match loss {
+        .Squared => "Squared"
+        .Poisson => "Poisson"
+        .Tweedie { .. } => "Tweedie"
+        .Quantile { .. } => "Quantile"
+    }
+}
+
 /// Poisson curvature is taken this much higher on the log scale, to keep steps small. The value is that of LightGBM and XGBoost.
 priv const POISSON_MARGIN: f64 = 0.7
 

@@ -10,11 +10,11 @@ priv fn traced(origins: [u64], quantiles: [f64]) -> Forecasts {
             }
         }
     }
-    Forecasts { points: move points, count: 2, horizon: 2, origins: origins.to_vec(), quantiles: quantiles.to_vec() }
+    Forecasts { series: named(2), points: move points, count: 2, horizon: 2, origins: origins.to_vec(), quantiles: quantiles.to_vec() }
 }
 
 priv fn same_bits(a: Forecasts, b: Forecasts) -> bool {
-    if a.count != b.count || a.horizon != b.horizon || a.origins != b.origins { return false }
+    if a.series != b.series || a.count != b.count || a.horizon != b.horizon || a.origins != b.origins { return false }
     if a.points.len() != b.points.len() || a.quantiles.len() != b.quantiles.len() { return false }
     for i in 0..a.points.len() { if a.points[i].to_bits() != b.points[i].to_bits() { return false } }
     for i in 0..a.quantiles.len() { if a.quantiles[i].to_bits() != b.quantiles[i].to_bits() { return false } }
@@ -40,28 +40,57 @@ test "quantile forecasts grow with their quantiles" {
     assert same_bits(made, traced([3, 5, 6, 9], levels))
 }
 
-test "append refuses an origin that is not later, or another shape, and changes nothing" {
+/// Why a call refuses its input.
+priv fn why<T>(result: Result<T, Invalid>) -> str {
+    match result {
+        .Ok(_) => "no refusal"
+        .Err(e) => e.reason.clone()
+    }
+}
+
+test "append refuses an origin that is not later, or other forecasts, and changes nothing" {
     let made = traced([3, 5], [0.1, 0.9])
     let next = traced([6], [0.1, 0.9])
-    let bad: Vec<Forecasts> = [
-        traced([5], [0.1, 0.9]),
-        traced([4], [0.1, 0.9]),
-        traced([5, 6], [0.1, 0.9]),
-        traced([], [0.1, 0.9]),
-        traced([6], []),
-        traced([6], [0.1, 0.8]),
-        // As many values as `next`, for another number of series and steps.
-        Forecasts { count: 4, horizon: 1, ..next.clone() },
-        Forecasts { count: 1, horizon: 4, ..next.clone() },
-        // One value is missing.
-        Forecasts { points: next.points.slice(0, 7), ..next.clone() },
+    let later = "which already has forecasts: append later origins only"
+    let same = "give them the same series in the same order"
+    let bad: Vec<(Forecasts, str)> = [
+        (traced([5], [0.1, 0.9]), "the origin 5 is not after the origin 5, $later"),
+        (traced([4], [0.1, 0.9]), "the origin 4 is not after the origin 5, $later"),
+        (traced([5, 6], [0.1, 0.9]), "the origin 5 is not after the origin 5, $later"),
+        (traced([6], []), "the later forecasts have the quantiles [] and the first ones have [0.1, 0.9]: give them the same quantiles"),
+        (traced([6], [0.1, 0.8]), "the later forecasts have the quantiles [0.1, 0.8] and the first ones have [0.1, 0.9]: give them the same quantiles"),
+        // As many values as `next`, for other series and steps.
+        (Forecasts.new(["s1", "s0"], next.points.clone(), 2, [6], [0.1, 0.9])?, "series 0 is s1 in the later forecasts and s0 in the first ones: $same"),
+        (Forecasts.new(named(4), next.points.clone(), 1, [6], [0.1, 0.9])?, "the later forecasts have 4 series and the first ones have 2: $same"),
+        (Forecasts.new(named(2), next.points.slice(0, 4), 1, [6], [0.1, 0.9])?, "the later forecasts have 1 steps and the first ones have 2: give them the same steps"),
     ]
     for i in 0..bad.len() {
-        if (try made.append(bad[i])).is_ok() { std.test.fail_msg("the bad forecasts $i are accepted") }
+        std.test.assert_eq_str("the refusal $i", why(try made.append(bad[i].0)), bad[i].1)
         assert same_bits(made, traced([3, 5], [0.1, 0.9]))
     }
     made.append(next)?
     assert same_bits(made, traced([3, 5, 6], [0.1, 0.9]))
+}
+
+test "forecasts of another tool are refused with the problem, its place and what to change" {
+    let points: Vec<f32> = [1.0, 2.0, 3.0, 4.0]
+    let given = Forecasts.new(named(2), points.clone(), 1, [3, 5])?
+    assert given.series() == ["s0", "s1"] && given.points() == points && given.count() == 2 && given.horizon() == 1
+    assert given.origins() == [3, 5] && given.quantiles().is_empty()
+    assert Forecasts.new(named(1), points.clone(), 1, [3, 5], [0.1, 0.9])?.quantiles() == [0.1, 0.9]
+
+    assert why(try Forecasts.new([], [], 1, [3])) == "the forecasts have no series: give at least 1"
+    assert why(try Forecasts.new(named(2), [], 0, [3])) == "the forecasts have no step: give at least 1"
+    assert why(try Forecasts.new(named(2), [], 1, [])) == "the forecasts have no origin: give at least 1"
+    assert why(try Forecasts.new(["a", "b", "a", "b"], points.clone(), 1, [3])) == "the series 0 and 2 are both named a: give each series its own name"
+    assert why(try Forecasts.new(named(2), points.slice(0, 3), 1, [3, 5])) == "the forecasts have 3 values and need 2 x 1 x 2, for series x steps x origins"
+    // The product of these sizes is 0 in 64 bits.
+    assert why(try Forecasts.new(named(2), [], 1 << 63, [3])) == "the forecasts have 0 values and need 2 x 9223372036854775808 x 1, for series x steps x origins"
+    assert why(try Forecasts.new(named(2), points.clone(), 1, [5, 3])) == "the origins of the forecasts must increase, and 3 comes after 5: sort them with their points"
+    assert why(try Forecasts.new(named(1), points.clone(), 1, [3, 5], [0.9, 0.1])) == "the quantiles of the forecasts must increase, and 0.1 comes after 0.9: sort them with their points"
+    for (level, shown) in [(0.0f64, "0.0"), (1.0f64, "1.0"), (std.f64.NAN, "NaN")] {
+        assert why(try Forecasts.new(named(1), points.clone(), 1, [3, 5], [0.1, level])) == "the quantile 1 of the forecasts is $shown: it must be above 0 and below 1"
+    }
 }
 
 /// Values that a text or a comparison can lose: two kinds of NaN, -0.0, an infinity, and the smallest value.
@@ -73,7 +102,7 @@ priv fn delicate() -> Forecasts {
 }
 
 test "saved forecasts come back with every bit" {
-    for f in [delicate(), traced([0], []), Forecasts { points: [std.f32.NAN], count: 1, horizon: 1, origins: [1 << 40] }] {
+    for f in [delicate(), traced([0], []), Forecasts { series: named(1), points: [std.f32.NAN], count: 1, horizon: 1, origins: [1 << 40] }] {
         assert same_bits(Forecasts.from_bytes(f.to_bytes())?, f)
     }
 }
@@ -94,18 +123,25 @@ test "bytes that are cut, or are not saved forecasts, are refused" {
     assert (try Forecasts.from_bytes(Vec.filled<u8>(bytes.len(), 0))).is_err()
 }
 
+test "the forecasts of another version are refused, and must be made again" {
+    let bytes = delicate().to_bytes()
+    bytes[MAGIC.len()] = 1
+    assert why(try Forecasts.from_bytes(bytes)) == "another version of calibre wrote these forecasts, in the layout 1, and this one reads the layout 2: make the forecasts again"
+}
+
 test "saved forecasts whose shape does not match their values are refused" {
     // 2 series, 2 steps, 3 origins and 2 quantiles: 24 values.
     let f = traced([3, 5, 9], [0.1, 0.9])
     assert (try Forecasts.from_bytes(f.to_bytes())).is_ok()
     let bad: Vec<Forecasts> = [
-        Forecasts { count: 3, ..f.clone() },
         Forecasts { horizon: 1, ..f.clone() },
         Forecasts { origins: [3, 5], ..f.clone() },
         Forecasts { quantiles: [], ..f.clone() },
         Forecasts { points: f.points.slice(0, 23), ..f.clone() },
         // The size of this shape is past the largest u64.
-        Forecasts { count: 1 << 63, ..f.clone() },
+        Forecasts { horizon: 1 << 63, ..f.clone() },
+        // Two series with one name.
+        Forecasts { series: ["a", "a"], ..f.clone() },
     ]
     for i in 0..bad.len() {
         if (try Forecasts.from_bytes(bad[i].to_bytes())).is_ok() { std.test.fail_msg("the bad shape $i is accepted") }

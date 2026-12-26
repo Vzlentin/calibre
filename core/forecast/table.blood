@@ -26,4 +26,4 @@ pub fn Table.rows(t: Table) -> u64 { t.rows }
 pub fn Table.columns(t: Table) -> u64 { t.columns }
 
 /// The value of each row in column `c`.
-pub fn Table.column(t: Table, c: u64) -> [f32] { t.values.view_of()[c * t.rows..(c + 1) * t.rows] }
+pub fn Table.column(t: Table, c: u64) -> [f32] requires c < t.columns { t.values.view_of()[c * t.rows..(c + 1) * t.rows] }

@@ -1,0 +1,179 @@
+// Series that must be the same ones in two places, and the trees and panels that a user makes himself.
+namespace cases
+
+/// A forecast of 1 for each of these series, at the origin 0.
+priv fn one_each(series: [str]) -> calibre.Forecasts fails { calibre.Invalid } {
+    calibre.Forecasts.new(series.to_vec(), Vec.filled<f32>(series.len(), 1.0), 1, [0])?
+}
+
+test "models of other series are refused, also when each one fits a truth" {
+    provide { std.tasks.PoolTasks } {
+        let models = [one_each(["a", "b", "c"])?, one_each(["a", "c", "b"])?]
+        let sales = calibre.Panel.complete(["a", "b", "c"], [1.0, 2.0, 3.0])?
+        refused(try calibre.combine(models, calibre.ExpWeights {}, sales, [0, 0, 0]), "series 1 is c in model 1 and b in model 0: give each model the same series in the same order")
+    }
+}
+
+test "a reconciler refuses forecasts of other nodes, or in another order" {
+    provide { std.tasks.PoolTasks } {
+        let tree = pair_and_total()?
+        let same = "give the forecasts of the nodes in the order of the tree"
+        let turned = one_each(["b", "a", "total"])?
+        refused(try calibre.reconcile(turned, calibre.BottomUp {}, tree), "node 0 is b in the forecasts and a in the tree: $same")
+        refused(try calibre.reconcile(turned, calibre.Ols {}, tree), "node 0 is b in the forecasts and a in the tree: $same")
+        // Bottom-up also takes the series alone.
+        assert calibre.reconcile(one_each(["a", "b"])?, calibre.BottomUp {}, tree)?.points() == [1.0, 1.0, 2.0]
+        refused(try calibre.reconcile(one_each(["b", "a"])?, calibre.BottomUp {}, tree), "node 0 is b in the forecasts and a in the tree: $same")
+        refused(try calibre.reconcile(one_each(["a", "b"])?, calibre.Ols {}, tree), "the forecasts have 2 nodes and the tree has 3: $same")
+        refused(try calibre.reconcile(one_each(["a"])?, calibre.BottomUp {}, tree), "the forecasts have 1 nodes and the tree has 3: $same")
+    }
+}
+
+test "a stratum without a row of eligible models is named" {
+    provide { std.tasks.PoolTasks } {
+        let sales = calibre.Panel.complete(["a", "b"], Vec.filled<f32>(8, 1.0))?
+        let models = [calibre.forecast(sales, calibre.SeasonalNaive { season: 1 }, [0, 1, 2], 1)?]
+        let set = calibre.FrozenBestPerStratum { validation_end: 2, window: 1, eligible: .Some([true, true]) }
+        assert (try calibre.combine(models, set, sales, [1, 0])).is_ok()
+        refused(try calibre.combine(models, set, sales, [0, 7]), "eligible has 2 rows of flags, and a series is in the stratum 7: give each label from 0 a row")
+    }
+}
+
+/// One error of `horizon` steps for each of these series, at the origin 0.
+priv fn one_error_each(series: [str], horizon: u64) -> calibre.FitErrors fails { calibre.Invalid } {
+    calibre.FitErrors.new(series.to_vec(), [i.to_f32() for i in 0..series.len() * horizon], horizon, [0])?
+}
+
+/// The refusals of a seed by the two functions that take one, for forecasts of the series `a` and `b`.
+priv fn each_seeded(seed: calibre.FitErrors) -> Vec<str> needs { std.tasks.Tasks } fails { calibre.Invalid } {
+    let sales = two(Vec.filled<f32>(8, 1.0))?
+    let f = calibre.forecast(sales, calibre.SeasonalNaive { season: 1 }, [1, 2], 1)?
+    let split = calibre.RollingSplit { window: 3 }
+    let stock = calibre.InventoryState.new([1.0, 1.0], [])?
+    [
+        reason_of(try calibre.replay(f, split, sales, target: .Step, level: [0.5], seed: .Some(seed.clone())))
+        reason_of(try calibre.rollout_closed_loop(stock, calibre.OrderUpTo { lead_time: 0 }, f, split, [1.0, 1.0, 1.0, 1.0], COSTS, level: [0.5], seed: .Some(seed.clone())))
+    ]
+}
+
+test "past errors of other series, or in another order, never give a series the bound of another one" {
+    provide { std.tasks.PoolTasks } {
+        let same = "give them the same series in the same order"
+        assert each_seeded(one_error_each(["a", "b"], 1)?)? == Vec.filled<str>(2, "no refusal")
+        assert each_seeded(one_error_each(["b", "a"], 1)?)? == Vec.filled<str>(2, "series 0 is a in the forecasts and b in the seed: $same")
+        assert each_seeded(one_error_each(["a", "b", "c"], 1)?)? == Vec.filled<str>(2, "the seed has 3 series and the forecasts have 2: $same")
+        assert each_seeded(one_error_each(["a", "b"], 2)?)? == Vec.filled<str>(2, "the seed has 2 steps and the forecasts have 1: give them the same steps")
+        refused(try calibre.FitErrors.new(["a", "a"], [1.0, 2.0], 1, [0]), "the series 0 and 1 are both named a: give each series its own name")
+    }
+}
+
+test "a reconciler refuses errors of other nodes, or in another order" {
+    provide { std.tasks.PoolTasks } {
+        let tree = pair_and_total()?
+        let same = "give the errors of the nodes in the order of the tree"
+        let turned = one_error_each(["b", "a", "total"], 1)?
+        let swapped = "node 0 is b in the errors and a in the tree: $same"
+        let short = "the errors have 2 nodes and the tree has 3: $same"
+        refused(try calibre.fit_reconciler(calibre.WlsVar { errors: turned.clone() }, tree), swapped)
+        refused(try calibre.fit_reconciler(calibre.MinTShrink { errors: turned.clone() }, tree), swapped)
+        refused(try calibre.fit_reconciler(calibre.WlsVar { errors: one_error_each(["a", "b"], 1)? }, tree), short)
+        refused(try calibre.fit_reconciler(calibre.WlsVar { errors: one_error_each(tree.nodes(), 2)? }, tree), "the history has errors of 2 steps, and a reconciler reads those of 1: use one_step_errors")
+
+        let summed = calibre.fit_reconciler(calibre.BottomUp {}, tree)?
+        let moved = calibre.fit_reconciler(calibre.Ols {}, tree)?
+        refused(try summed.reconcile_errors(turned), swapped)
+        refused(try moved.reconcile_errors(turned), swapped)
+        refused(try summed.reconcile_errors(one_error_each(["b", "a"], 1)?), swapped)
+        refused(try moved.reconcile_errors(one_error_each(["a", "b"], 1)?), short)
+        // Bottom-up also takes the series alone, and its errors are those of every node.
+        let errors = summed.reconcile_errors(one_error_each(["a", "b"], 1)?)?
+        assert errors.errors() == [0.0, 1.0, 1.0]
+        assert (try calibre.fit_reconciler(calibre.WlsVar { errors: move errors }, tree)).is_ok()
+    }
+}
+
+test "the errors of the selected models are those of the same series" {
+    let choice: Vec<Option<u64>> = [.Some(1), .Some(2)]
+    let of = one_error_each(["a", "b"], 1)?
+    assert calibre.selected_errors([.None, .Some(of.clone()), .Some(of.clone())], choice)?.is_some()
+    refused(try { calibre.selected_errors([.None, .Some(of.clone()), .Some(one_error_each(["b", "a"], 1)?)], choice)? }, "series 0 is b in the errors of model 2 and a in those of model 1: give each model the same series in the same order")
+    refused(try { calibre.selected_errors([.None, .Some(of.clone()), .Some(one_error_each(["a", "b"], 3)?)], choice)? }, "the errors of model 2 have 3 steps and those of model 1 have 1: give each model the same steps")
+    refused(try calibre.selected_errors([.None, .Some(of.clone())], [.Some(1), .None, .None]), "the errors of model 1 have 2 series and selected has 3 entries: give one entry per series")
+}
+
+/// Three series, two groups that overlap, and their total. The positions of a group come in any order.
+priv fn overlapping() -> Vec<calibre.Group> {
+    [
+        calibre.Group { name: "hot", level: 1, series: [1, 0] }
+        calibre.Group { name: "cold", level: 1, series: [1, 2] }
+        calibre.Group { name: "all", level: 2, series: [2, 0, 1] }
+    ]
+}
+
+test "a tree that does not come from attributes sums the series of its groups" {
+    provide { std.tasks.PoolTasks } {
+        let series: Vec<str> = ["tea", "milk", "ice"]
+        let tree = calibre.Hierarchy.new(series, overlapping())?
+        assert tree.count() == 6 && tree.nodes() == ["tea", "milk", "ice", "hot", "cold", "all"] && tree.level() == [0, 0, 0, 1, 1, 2]
+        assert tree.children(0) == [0] && tree.children(3) == [0, 1] && tree.children(5) == [0, 1, 2]
+        assert tree.aggregate(calibre.Panel.complete(move series, [1.0, 2.0, 4.0])?)?.data() == [1.0, 2.0, 4.0, 3.0, 6.0, 7.0]
+        assert calibre.Hierarchy.new(["tea"], [])?.nodes() == ["tea"]
+    }
+}
+
+test "a tree with a wrong group is refused, with its name and what is wrong" {
+    let series: Vec<str> = ["tea", "milk", "ice"]
+    assert (try calibre.Hierarchy.new(series, overlapping())).is_ok()
+    refused(try calibre.Hierarchy.new([], []), "a hierarchy needs a bottom series")
+    let bad: Vec<(str, Vec<u32>, str)> = [
+        ("sour", [], "the group sour sums no series: give it at least 1, or leave it out"),
+        ("sour", [0, 3], "the group sour has the series 3, and the last one is 2: give the positions of the series"),
+        ("sour", [2, 0, 2], "the group sour has the series 2 twice: give each series once"),
+        ("hot", [0, 2], "the nodes 3 and 6 are both named hot: give each node its own name"),
+        ("milk", [0, 2], "the nodes 1 and 6 are both named milk: give each node its own name"),
+    ]
+    for (name, members, want) in bad {
+        let groups = overlapping()
+        groups.push(calibre.Group { name: name.clone(), level: 1, series: members.clone() })
+        refused(try calibre.Hierarchy.new(series, groups), want)
+    }
+}
+
+test "a fit without a training row still forecasts 0 for counts that are all 0, and nothing without a history" {
+    provide { std.tasks.PoolTasks } {
+        // The only fit is at the origin 1, where the two values that it sees are too few for the lag. At the origin 3, both are 0.
+        let g = calibre.GlobalForecaster { counts: true, max_history: .Some(2), refit_every: 9, ..reading([2]) }
+        assert same(rows_seen(g, lone([3.0, 0.0, 0.0, 0.0])?, [1, 3])?, [NAN, 0.0])
+        // The series starts after both origins.
+        let late = calibre.Panel.new(["a"], 5, [1.0, 2.0], [0, 2], [3])?
+        assert same(rows_seen(reading([2]), late, [0, 1])?, [NAN, NAN])
+        assert (try fitted(reading([2]), late, 1)).is_ok()
+    }
+}
+
+/// A user's method that only runs after a seed.
+@derive(Copy)
+priv struct Warm {}
+
+impl calibre.Calibrator<()> for Warm {
+    fn initial_state(m: Self, alpha: f64) -> () {}
+    fn threshold(m: Self, mut now: (), known: calibre.Scores) -> f64 { 1.0 }
+    fn check_start(m: Self, levels: [f64], seeded: bool) -> () fails { calibre.Invalid } {
+        if !seeded { fail calibre.Invalid { reason: "warm needs a seed for ${levels.len()} nodes" } }
+    }
+}
+
+test "a user's method can refuse a run without a seed, in a replay and one origin at a time" {
+    provide { std.tasks.PoolTasks } {
+        let sales = two(Vec.filled<f32>(8, 1.0))?
+        let f = calibre.forecast(sales, calibre.SeasonalNaive { season: 1 }, [1, 2], 1)?
+        let want = "warm needs a seed for 2 nodes"
+        // The targets of the origins 0 and 1 are the periods 1 and 2, and the first forecast origin is 1.
+        let early = calibre.FitErrors.new(["a", "b"], [NAN, 1.0], 1, [0])?
+        let late = calibre.FitErrors.new(["a", "b"], [NAN, 1.0], 1, [1])?
+        assert (try calibre.replay(f, Warm {}, sales, target: .Step, level: [0.5], seed: .Some(move early))).is_ok()
+        refused(try calibre.replay(f, Warm {}, sales, target: .Step, level: [0.5], seed: .Some(move late)), want)
+        refused(try calibre.replay(f, Warm {}, sales, target: .Step, level: [0.5]), want)
+        refused(try calibre.CalibratorStepper.new(next_periods(2, [7, 8]), Warm {}, [0.5], .Signed), want)
+    }
+}

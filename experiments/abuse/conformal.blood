@@ -1,0 +1,433 @@
+namespace abuse
+
+priv fn score_of(d: Dial, usual: calibre.Score) -> calibre.Score needs { std.sys.Stdio } {
+    match d.turn("score", ["Signed", "Absolute", "Asymmetric", "Cqr", "UpperQuantiles", "NestedQuantiles"]) {
+        "Signed" => .Signed
+        "Absolute" => .Absolute
+        "Asymmetric" => .Asymmetric
+        "Cqr" => .Cqr
+        "UpperQuantiles" => .UpperQuantiles
+        "NestedQuantiles" => .NestedQuantiles
+        _ => usual
+    }
+}
+
+/// The shortest interval has two sides.
+priv fn usual_score(kind: str) -> calibre.Score { if kind == "EnbPi" || kind == "Spci" { .Asymmetric } else { .Signed } }
+
+priv fn on_quantiles(score: calibre.Score) -> bool { score is .Cqr | .UpperQuantiles | .NestedQuantiles }
+
+/// The methods. `-pool` and `-law` run one next to a law that it takes, and `Asking` is the method of a user.
+const METHODS: [str; 15] = ["RollingSplit", "RollingSplit-pool", "RollingSplit-law", "NexCp", "EnbPi", "Spci", "Aci", "Aci-law", "DtAci", "ConformalPid", "QuantileTracker", "RiskControl", "OnlineRiskControl", "Bci", "Asking"]
+/// Some of them, for the closed loop.
+const LOOPED: [str; 4] = ["Aci", "RollingSplit-law", "ConformalPid", "Bci"]
+
+priv fn loss_of(d: Dial) -> calibre.Loss needs { std.sys.Stdio } {
+    match d.turn("loss", ["Exponential", "Linear"]) {
+        "Exponential" => .Exponential { rate: d.real("loss-rate", 0.5) }
+        "Linear" => .Linear { scale: d.real("loss-scale", 3.0) }
+        _ => .Miss
+    }
+}
+
+/// The law of a method that takes one. The other ones refuse it.
+priv fn law_of(d: Dial, kind: str, count: u64) -> Option<calibre.Law> needs { std.sys.Stdio } {
+    if kind == "RollingSplit-pool" { return .Some(calibre.Law { pool: .Some(calibre.Pool { groups: d.tags("groups", [(i % 2).to_u32() for i in 0..count]) }), censoring: .AsObserved }) }
+    let takes_one = kind.ends_with("-law") || kind == "OnlineRiskControl" || kind == "Bci" || kind == "Asking"
+    if d.flag("law", takes_one) != takes_one { return if takes_one { .None } else { .Some(calibre.Law {}) } }
+    if !takes_one { return .None }
+    let scale: calibre.Scale = match d.turn("scale", ["Forecast", "Forecast-steep", "Residual", "Residual-0"]) {
+        "Forecast" => .Forecast { power: d.real("power", 0.5), floor: d.real("forecast-floor", 1.0) }
+        "Forecast-steep" => .Forecast { power: 1000.0, floor: 0.1 }
+        "Residual" => .Residual { window: 6, floor: d.real("residual-floor", 0.5) }
+        "Residual-0" => .Residual { window: 0, floor: 0.5 }
+        _ => .Unit
+    }
+    let pool: Option<calibre.Pool> = .None
+    if d.flag("pool", false) {
+        let groups = d.tags("groups", [(i % 2).to_u32() for i in 0..count])
+        let weights = d.shares("weights", [1.0 + i.to_f64() for i in 0..count])
+        pool = .Some(calibre.Pool { groups: move groups, weights: move weights, state: if d.flag("node-state", false) { .Node } else { .Pool } })
+    }
+    .Some(calibre.Law { scale, pool: move pool, censoring: if d.flag("as-observed", false) { .AsObserved } else { .KaplanMeier } })
+}
+
+priv fn pid_of(d: Dial) -> calibre.ConformalPid needs { std.sys.Stdio } {
+    let scorecast: Option<calibre.Scorecast> = match d.turn("scorecast", ["SeasonalNaive", "WindowAverage", "Ar1", "season-0", "no-window", "long-history", "short-history", "max"]) {
+        "SeasonalNaive" => .Some(calibre.Scorecast { model: .SeasonalNaive { season: 3 } })
+        "WindowAverage" => .Some(calibre.Scorecast { model: .WindowAverage { window: 3 } })
+        "Ar1" => .Some(calibre.Scorecast { model: .Ar1 { slope_limit: d.real("slope_limit", 0.9) } })
+        "season-0" => .Some(calibre.Scorecast { model: .SeasonalNaive { season: 0 } })
+        "no-window" => .Some(calibre.Scorecast { model: .Ar1 { slope_limit: 0.9 }, window: 0 })
+        // The window has at most 5 scores, and the model waits for 30: the bounds come from the mean.
+        "long-history" => .Some(calibre.Scorecast { model: .SeasonalNaive { season: 30 }, window: 5, min_history: 30 })
+        "short-history" => .Some(calibre.Scorecast { model: .SeasonalNaive { season: 30 }, min_history: 3 })
+        "max" => .Some(calibre.Scorecast { model: .WindowAverage { window: std.u64.MAX }, window: std.u64.MAX, min_history: std.u64.MAX })
+        _ => .None
+    }
+    calibre.ConformalPid {
+        lr: d.real("lr", 0.05), ki: d.real("ki", 0.5), c_sat: d.real("c_sat", 5.0), window: d.count("window", 11, 16)
+        rolling_scale: d.flag("rolling_scale", false), empirical_start: d.flag("empirical_start", false), scorecast, pending: d.flag("pending", false)
+    }
+}
+
+priv fn spci_of(d: Dial) -> calibre.Spci needs { std.sys.Stdio } {
+    let rows: calibre.TreeRows = match d.turn("tree-rows", ["Every", "Given-short", "Given-long", "Given-outside"]) {
+        "Every" => .Every
+        "Given-short" => .Given { rows: [0, 1, 0] }
+        "Given-long" => .Given { rows: Vec.filled<u32>(4 * (3 + 4 + 5 + 6 + 7 + 8) + 1, 0) }
+        "Given-outside" => .Given { rows: Vec.filled<u32>(4 * (3 + 4 + 5 + 6 + 7 + 8), 99) }
+        _ => .Drawn { seed: 3 }
+    }
+    calibre.Spci {
+        window: d.count("window", 10, 16), lags: d.count("lags", 2, 10), min_train: d.count("min_train", 3, 10), grid: d.count("grid", 5, 100)
+        trees: d.count("trees", 4, 100), depth: d.limit("depth", .Some(3)), min_leaf: d.count("min_leaf", 1, 10), rows: move rows
+    }
+}
+
+/// A method that a user can write: the quantile at a level of his own, and settings that the library reads.
+@derive(Copy)
+priv struct Asking { level: f64, window: calibre.Window, capped: bool, loss: calibre.Loss, target_risk: Option<f64>, by_rank: bool }
+
+impl calibre.Calibrator<()> for Asking {
+    fn initial_state(m: Self, alpha: f64) -> () {}
+    fn threshold(m: Self, mut now: (), known: calibre.Scores) -> f64 { known.quantile(m.level) }
+    fn setup(m: Self) -> calibre.Setup { calibre.Setup { window: m.window, capped: m.capped, loss: m.loss, target_risk: m.target_risk, by_rank: m.by_rank } }
+}
+
+priv fn asking_of(d: Dial) -> Asking needs { std.sys.Stdio } {
+    let window: calibre.Window = match d.turn("ranked", ["All", "Origins", "Scores-0", "Origins-0", "Scores-max"]) {
+        "All" => .All
+        "Origins" => .Origins { last: 11 }
+        "Scores-0" => .Scores { last: 0 }
+        "Origins-0" => .Origins { last: 0 }
+        "Scores-max" => .Scores { last: std.u64.MAX }
+        _ => .Scores { last: 11 }
+    }
+    let target_risk: Option<f64> = if d.flag("own-target", false) { .Some(d.real("target_risk", 0.1)) } else { .None }
+    Asking { level: d.real("asked", 0.7), window, capped: d.flag("cap", false), loss: loss_of(d), target_risk, by_rank: d.flag("by_rank", false) }
+}
+
+/// What the checks of the bounds have to know of a method.
+@derive(Copy)
+priv struct Nature {
+    /// Weight of a score relative to the one after it, in a conformal quantile of the last `window` scores at a fixed level.
+    /// `.None` for a method that also gives a finite bound with fewer scores than the level needs.
+    decay: Option<f64> = .None
+    window: u64 = 0
+    /// The controller cannot reach `-inf` with a finite scale. A smaller `c_sat` saturates, and larger gains overflow.
+    is_steady: bool = false
+}
+
+/// Run a method on `count` nodes, with settings that fit them.
+priv fn calibrated(name: str, d: Dial) -> str needs { std.sys.Stdio, std.tasks.Tasks } fails { calibre.Invalid } {
+    let kind = if name == "Scores.quantile" { "Asking" } else if name == "rollout_closed_loop" { d.choose("method", LOOPED) } else { d.choose("method", METHODS) }
+    let p = if name == "replay" { panel_of(d, "truth")? } else { plain_panel(d)? }
+    let law = law_of(d, kind, p.count())
+    let run = Run { name: name.clone(), kind: kind.clone(), panel: move p, law: move law }
+    let plain = Nature {}
+    match kind {
+        "RollingSplit" | "RollingSplit-pool" | "RollingSplit-law" => {
+            let m = calibre.RollingSplit { window: d.count("window", 11, 16), cap: d.flag("cap", false) }
+            let nature = Nature { decay: if m.cap { .None } else { .Some(1.0) }, window: m.window }
+            calibrate_with(d, m, run, nature)?
+        }
+        "NexCp" => {
+            let m = calibre.NexCp { rho: d.real("rho", 0.97), window: d.count("window", 11, 16) }
+            let nature = Nature { decay: .Some(m.rho), window: m.window }
+            calibrate_with(d, m, run, nature)?
+        }
+        "EnbPi" => calibrate_with(d, calibre.EnbPi { window: d.count("window", 11, 16), grid: d.count("grid", 5, 100) }, run, plain)?
+        "Spci" => calibrate_with(d, spci_of(d), run, plain)?
+        "Aci" | "Aci-law" => calibrate_with(d, calibre.Aci { gamma: d.real("gamma", 0.05), window: d.count("window", 11, 16), cap: d.flag("cap", false) }, run, plain)?
+        "DtAci" => calibrate_with(d, calibre.DtAci { gammas: d.shares("gammas", [0.01, 0.05]), interval: d.count("interval", 10, 100), window: d.count("window", 11, 16), cap: d.flag("cap", false) }, run, plain)?
+        "ConformalPid" => {
+            let m = pid_of(d)
+            let nature = Nature { is_steady: m.lr <= 0.05 && m.ki <= 0.5 && m.c_sat >= 5.0 }
+            calibrate_with(d, move m, run, nature)?
+        }
+        "QuantileTracker" => calibrate_with(d, calibre.QuantileTracker { lr: d.real("lr", 0.5), start: d.real("start", 2.0) }, run, plain)?
+        "RiskControl" => {
+            let per_node = d.flag("per_node", false)
+            let upper = d.shares("upper", [0.0, 0.5, 0.9, 5.0, 30.0])
+            // An infinite candidate before the last one is refused for its order.
+            if d.turn("widest", ["inf"]) == "inf" { let _ = upper.try_pop(); upper.push(std.f64.INFINITY) }
+            let lower: Vec<f64> = if d.flag("lower", false) { d.shares("lower-values", [-x for x in upper]) } else { [] }
+            calibrate_with(d, calibre.RiskControl { loss: loss_of(d), grid: calibre.Grid { upper: move upper, lower: move lower, per_node } }, run, plain)?
+        }
+        "OnlineRiskControl" => {
+            let target_risk: Option<f64> = if d.flag("own-target", false) { .Some(d.real("target_risk", 0.1)) } else { .None }
+            calibrate_with(d, calibre.OnlineRiskControl { loss: loss_of(d), gamma: d.real("gamma", 0.05), window: d.count("window", 11, 16), target_risk }, run, plain)?
+        }
+        "Bci" => {
+            let m = calibre.Bci {
+                gamma: d.real("gamma", 0.5), window: d.count("window", 11, 16), lookahead: d.count("lookahead", 2, 16), grid: d.count("grid", 9, 100)
+                lambda_init: d.real("lambda_init", 1.0), lambda_max: d.real("lambda_max", 20.0)
+                cost_weights: d.shares("cost_weights", Vec.filled<f64>(run.panel.count(), 1.0))
+            }
+            calibrate_with(d, move m, run, plain)?
+        }
+        _ => calibrate_with(d, asking_of(d), run, plain)?
+    }
+}
+
+/// The function that a try calls, and what it gives next to the method.
+priv struct Run { name: str, kind: str, panel: calibre.Panel, law: Option<calibre.Law> }
+
+priv fn calibrate_with<S, M: calibre.Calibrator<S>>(d: Dial, move m: M, run: Run, nature: Nature) -> str needs { std.sys.Stdio, std.tasks.Tasks } fails { calibre.Invalid } {
+    if run.name == "rollout_closed_loop" { return looped(d, move m, run)? }
+    if run.name.starts_with("CalibratorStepper.") { return stepped(d, move m, run, nature)? }
+    replayed(d, m, run, nature)?
+}
+
+priv fn levels_of(d: Dial, count: u64) -> Vec<f64> needs { std.sys.Stdio } {
+    let level = d.real("level", 0.8)
+    d.shares("levels", Vec.filled<f64>(count, level))
+}
+
+/// Quantile levels for a score that needs them. The points follow their number, so the shape is right.
+priv fn quantile_set(d: Dial) -> Vec<f64> needs { std.sys.Stdio } {
+    match d.turn("quantile-set", ["one", "three"]) {
+        "one" => [0.5]
+        "three" => [0.1, 0.5, 0.9]
+        _ => [0.1, 0.9]
+    }
+}
+
+/// The usual forecasts, with quantiles in each cell for a score that needs them.
+priv fn inputs_of(d: Dial, score: calibre.Score, series: [str]) -> calibre.Forecasts needs { std.sys.Stdio } fails { calibre.Invalid } {
+    let f = forecasts_of(d, "forecasts", series)?
+    if !on_quantiles(score) || !f.quantiles().is_empty() { return f }
+    let set = quantile_set(d)
+    let depth = set.len()
+    let points: Vec<f32> = [f.points()[i / depth] + (i % depth).to_f32() * 4.0 for i in 0..f.points().len() * depth]
+    calibre.Forecasts.new(f.series().to_vec(), move points, f.horizon(), f.origins().to_vec(), move set)?
+}
+
+/// Errors `[N, H, O]` of a seed for the rows `series`. `FitErrors.new` takes all of these forms.
+priv fn seed_of(d: Dial, series: [str]) -> Option<calibre.FitErrors> needs { std.sys.Stdio } fails { calibre.Invalid } {
+    let label = d.turn("seed", ["good", "nans", "high", "late", "past", "row-more", "one-step", "reversed"])
+    if label == "usual" { return .None }
+    let names = series.to_vec()
+    match label {
+        "row-more" => names.push("more")
+        "reversed" => names.reverse()
+        _ => {}
+    }
+    let rows = names.len()
+    let steps = if label == "one-step" { 1 } else { STEPS }
+    let origins: Vec<u64> = [o for o in 4..14u64]
+    let errors: Vec<f32> = [(i % 7).to_f32() - 3.0 for i in 0..rows * steps * 10]
+    match label {
+        "nans" => for x in mut errors { x = std.f32.NAN }
+        "high" => for x in mut errors { x = 3e38 }
+        "late" => for x in mut origins { x += 18 }
+        "past" => origins[9] = std.u64.MAX
+        _ => {}
+    }
+    .Some(calibre.FitErrors.new(move names, move errors, steps, move origins)?)
+}
+
+const TOO_SHORT: str = "the window is too short for the level, so every bound is infinite"
+
+/// True when no history of the window can give a finite threshold at the level.
+priv fn never_finite(nature: Nature, run: Run, level: f64, score: calibre.Score) -> bool {
+    let .Some(decay) = nature.decay else { return false }
+    // The nodes of a pool share their scores.
+    let sharing = if run.law is .Some(law) && law.pool is .Some(_) { run.panel.count() } else { 1 }
+    if nature.window > 1000 { return false }
+    let mass: f64 = 0.0
+    for age in 1..=nature.window * sharing { mass += std.f64.pow(decay, age.to_f64()) }
+    let tail = if score is .Asymmetric { (1.0 + level) / 2.0 } else { level }
+    tail * (1.0 + mass) > mass + 1e-9
+}
+
+priv fn replayed<S, M: calibre.Calibrator<S>>(d: Dial, m: M, run: Run, nature: Nature) -> str needs { std.sys.Stdio, std.tasks.Tasks } fails { calibre.Invalid } {
+    let p = run.panel.clone()
+    let count = p.count()
+    let score = score_of(d, usual_score(run.kind))
+    let f = inputs_of(d, score, p.series())?
+    let label = d.turn("target", ["span", "shifted", "reversed", "first-0", "past", "max", "columns-0", "columns-max", "spans", "spans-short", "spans-uneven"])
+    let first: Vec<u64> = [1 for _ in 0..count]
+    let last: Vec<u64> = [if label == "spans-uneven" { 1 + i } else { 1 } for i in 0..count]
+    if label == "spans-short" { last.clear() }
+    let target: calibre.Target = match label {
+        "span" => .Span { first: 1, last: 3 }
+        "shifted" => .Span { first: 1, last: 2, columns: 3 }
+        "reversed" => .Span { first: 3, last: 1 }
+        "first-0" => .Span { first: 0, last: 1 }
+        "past" => .Span { first: 1, last: 9 }
+        "max" => .Span { first: std.u64.MAX, last: std.u64.MAX }
+        "columns-0" => .Span { first: 1, last: 1, columns: 0 }
+        "columns-max" => .Span { first: 1, last: 1, columns: std.u64.MAX }
+        "spans" | "spans-short" | "spans-uneven" => .Spans { first, last }
+        _ => .Step
+    }
+    let levels = levels_of(d, count)
+    let truth = truth_of(d, p)?
+    let b = calibre.replay(f, m, truth, target: target, level: levels, score: score, law: run.law.clone(), seed: seed_of(d, p.series())?)?
+    let why = rows_fault(truth, p)
+    if !why.is_empty() { return why }
+    if !(b.claim.capped >= 0.0 && b.claim.capped <= 1.0) { return "a share outside of 0 and 1" }
+    let known = false
+    let depth = std.num.max(f.quantiles().len(), 1)
+    let cells = if b.points.is_empty() { f.points() } else { b.points.view_of() }
+    for node in 0..count {
+        let limits = b.of(node, .Threshold)
+        let upper = b.of(node, .Upper)
+        for i in 0..limits.len() {
+            let at = (node * limits.len() + i) * depth
+            if !all_finite(cells[at..at + depth]) { continue }
+            if limits[i].is_nan() || upper[i].is_nan() { return "a finite forecast has a bound that is NaN" }
+            if nature.is_steady && limits[i] == std.f32.NEG_INFINITY { return "the controller gives a finite forecast a threshold of -inf" }
+            known = known || limits[i].is_finite()
+        }
+        if !known && never_finite(nature, run, levels[if levels.len() == 1 { 0 } else { node }], score) { return TOO_SHORT }
+    }
+    ""
+}
+
+/// The scores `[N, C, O]` of a seed for a stepper on 6 rows.
+priv fn seed_scores_of(d: Dial) -> Option<calibre.SeedScores> needs { std.sys.Stdio } {
+    let label = d.turn("seed", ["good", "empty", "short", "nans", "inf", "-inf", "late", "unsorted", "short-scores", "short-flags"])
+    if label == "usual" { return .None }
+    let origins: Vec<u64> = [o for o in 4..14u64]
+    let scores: Vec<f32> = [(i % 7).to_f32() - 3.0 for i in 0..60u64]
+    let flags = Vec.filled<bool>(60, false)
+    match label {
+        "empty" => { origins.clear(); scores.clear(); flags.clear() }
+        "short" => { origins.truncate(2); scores.truncate(1); flags.truncate(1) }
+        "nans" => for x in mut scores { x = std.f32.NAN }
+        "inf" => for i in 0..60u64 { if i % 10 < 8 { scores[i] = std.f32.INFINITY } }
+        "-inf" => for i in 0..60u64 { if i % 10 < 8 { scores[i] = std.f32.NEG_INFINITY } }
+        "late" => for x in mut origins { x += 26 }
+        "unsorted" => origins.reverse()
+        "short-scores" => { let _ = scores.try_pop() }
+        "short-flags" => { let _ = flags.try_pop() }
+        _ => {}
+    }
+    .Some(calibre.SeedScores { scores: move scores, censored: move flags, origins: move origins })
+}
+
+/// A stepper on three nodes, two columns and the usual origins.
+priv fn stepped<S, M: calibre.Calibrator<S>>(d: Dial, move m: M, run: Run, nature: Nature) -> str needs { std.sys.Stdio } fails { calibre.Invalid } {
+    let count: u64 = 3
+    let score = score_of(d, usual_score(run.kind))
+    let origins = d.places("origins", usual_origins(), 1000)
+    let steps = origins.len()
+    let set: Vec<f64> = if on_quantiles(score) { quantile_set(d) } else { [] }
+    let depth = std.num.max(set.len(), 1)
+    let points = d.reals("points", [(i % 9).to_f32() for i in 0..count * 2 * steps * depth])
+    let finite = all_finite(points)
+    let quantiles: Vec<f64> = if set.is_empty() { [] } else { d.shares("quantiles", move set) }
+    let targets = calibre.TargetForecasts { points: move points, delays: d.places("delays", [1, 2, 1, 2, 1, 2], 100), origins: move origins, columns: d.count("columns", 2, 6), quantiles: move quantiles }
+    let columns = targets.columns
+    let levels = levels_of(d, count)
+    let s = calibre.CalibratorStepper.new(move targets, move m, levels, score, seed_scores_of(d), run.law.clone())?
+    if run.name == "CalibratorStepper.new" { return "" }
+    if columns != 2 { return "" }
+    let most = steps
+    if run.name == "CalibratorStepper.finish" { steps = std.num.min(steps, d.count("steps", steps, steps)) }
+    let scores = d.reals("scores", [1.0, -2.0, 3.0])
+    // One infinite score of the first node. `scores=inf` gives a node no finite score at all, so its controller never starts.
+    let infinite_at = match d.turn("inf-at", ["4", "10"]) {
+        "4" => 4
+        "10" => 10
+        _ => std.u64.MAX
+    }
+    let flags = Vec.filled<bool>(if d.flag("flags-short", false) { 2 } else { 3 }, d.flag("flagged", false))
+    let tails: u64 = if score is .Asymmetric { 2 } else { 1 }
+    let known = Vec.filled<bool>(count, false)
+    let is_record = run.name == "CalibratorStepper.record"
+    let later = if is_record { d.position("j-later", 100) } else { 0 }
+    let second = if is_record { d.position("c", 2) } else { 1 }
+    for o in 0..steps {
+        let now = s.step()?
+        if now.len() != count * 2 * tails { return "not one threshold for each node and column" }
+        if finite && now.any({ x => x.is_nan() }) { return "a finite forecast has a threshold that is NaN" }
+        if finite && nature.is_steady && now.contains(std.f32.NEG_INFINITY) { return "the controller gives a finite forecast a threshold of -inf" }
+        for i in 0..now.len() { known[i / (2 * tails)] = known[i / (2 * tails)] || now[i].is_finite() }
+        let given = scores.clone()
+        if o == infinite_at && !given.is_empty() { given[0] = std.f32.INFINITY }
+        for column in [0u64, second] { s.record(std.u64.saturating_add(o, later), column, given, flags)? }
+    }
+    if run.name == "CalibratorStepper.step" && d.turn("steps", ["one-more"]) == "one-more" { let _ = s.step()? }
+    for node in 0..count {
+        if finite && steps == most && !known[node] && never_finite(nature, run, levels[if levels.len() == 1 { 0 } else { node }], score) { return TOO_SHORT }
+    }
+    if run.name != "CalibratorStepper.finish" { return "" }
+    let (out, claim) = calibre.CalibratorStepper.finish(move s)
+    if out.len() != count * 2 * tails * most { return "not one threshold for each node, column and origin" }
+    if claim.capped >= 0.0 && claim.capped <= 1.0 { "" } else { "a share outside of 0 and 1" }
+}
+
+/// Bounds in a form that a user can give them: every field is public.
+priv fn changed_bounds(d: Dial, whole: calibre.Bounds, f: calibre.Forecasts) -> calibre.Bounds needs { std.sys.Stdio } {
+    let b = whole.clone()
+    match d.turn("bounds", ["cells-short", "cells-empty", "points-short", "no-nodes", "no-origins", "other-origins", "nans", "inf"]) {
+        "cells-short" => { let _ = b.cells.try_pop() }
+        "cells-empty" => b.cells.clear()
+        "points-short" => { b.points = f.points().to_vec(); let _ = b.points.try_pop() }
+        "no-nodes" => b.count = 0
+        "no-origins" => b.origins.clear()
+        "other-origins" => for o in mut b.origins { o += 1 }
+        "nans" => for x in mut b.cells { x = std.f32.NAN }
+        "inf" => for x in mut b.cells { x = std.f32.INFINITY }
+        _ => {}
+    }
+    b
+}
+
+const OTHER_CELLS: str = "bounds with too few cells give the values of other cells"
+
+priv fn bounds_read(name: str, d: Dial) -> str needs { std.sys.Stdio, std.tasks.Tasks } fails { calibre.Invalid } {
+    let p = plain_panel(d)?
+    let f = calibre.forecast(p, calibre.SeasonalNaive { season: 1 }, usual_origins(), STEPS)?
+    let score: calibre.Score = if d.flag("pair", false) { .Asymmetric } else { .Signed }
+    let whole = calibre.replay(f, calibre.RollingSplit { window: 5 }, p, target: .Step, level: [0.5], score: score)?
+    let b = changed_bounds(d, whole, f)
+    let field: calibre.Field = match d.turn("field", ["Score", "Threshold", "Lower", "Upper", "LowThreshold"]) {
+        "Score" => .Score
+        "Threshold" => .Threshold
+        "Lower" => .Lower
+        "Upper" => .Upper
+        "LowThreshold" => .LowThreshold
+        _ => .Truth
+    }
+    let size = STEPS * b.origins.len()
+    let shrunk = b.cells.len() < whole.cells.len()
+    match name {
+        "Bounds.of" => {
+            let node = d.position("node", 3)
+            let found = b.of(node, field)
+            if found.len() != size { return "not one value for each column and origin" }
+            if shrunk && !alike(found, whole.of(node, field)) { OTHER_CELLS } else { "" }
+        }
+        "Bounds.last" => {
+            let node = d.position("node", 3)
+            let found = b.last(node, field)
+            if shrunk && !alike([found], [whole.last(node, field)]) { OTHER_CELLS } else { "" }
+        }
+        "Bounds.all" => {
+            let found = b.all(field)
+            if found.len() != b.count * size { return "not one value for each node, column and origin" }
+            if shrunk && !alike(found, whole.all(field)) { OTHER_CELLS } else { "" }
+        }
+        _ => {
+            let share = b.coverage()
+            if shrunk && share != whole.coverage() { return OTHER_CELLS }
+            if share.is_nan() || (share >= 0.0 && share <= 1.0) { "" } else { "a share outside of 0 and 1" }
+        }
+    }
+}
+
+priv fn losses(name: str, d: Dial) -> str needs { std.sys.Stdio } fails { calibre.Invalid } {
+    if name == "pinball" {
+        let level = d.real("level", 0.9)
+        let x = calibre.pinball(d.real("truth", 3.0).to_f32(), d.real("bound", 2.0).to_f32(), level)?
+        if !(level > 0.0 && level < 1.0) { return "a level that is not between 0 and 1 is taken" }
+        return if x < 0.0 { "a loss below 0" } else { "" }
+    }
+    let x = calibre.pinball_loss(d.reals("truths", [1.0, 2.0, 3.0]), d.reals("bounds", [2.0, 2.0, 2.0]), d.real("level", 0.9))?
+    if x < 0.0 || x.is_infinite() { "a loss below 0 or infinite" } else { "" }
+}

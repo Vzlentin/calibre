@@ -16,7 +16,7 @@ pub fn main() needs { std.sys.Stdio } fails { calibre.Invalid, std.sys.IoError }
         let bounds = calibre.replay(forecasts, calibre.RollingSplit {}, sales, target: .Span { first: 1, last: 2 }, level: [0.8])?
 
         for s in 0..sales.count() {
-            std.sys.Stdio.write_out("${sales.series[s]}: at most ${bounds.last(s, .Upper)} in the next two weeks\n")?
+            std.sys.Stdio.write_out("${sales.series()[s]}: at most ${bounds.last(s, .Upper)} in the next two weeks\n")?
         }
     }
 }

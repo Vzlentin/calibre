@@ -19,7 +19,8 @@ pub enum Spread {
     Shrunk { history: FitErrors },
 }
 
-/// Forecasts of every node that add up, from those of every node. `BottomUp` also takes the series alone.
+/// Forecasts of every node that add up, from those of every node. `BottomUp` also takes the series alone. Finite forecasts
+/// whose sum is above float32 are refused.
 ///
 ///     reconcile(mixed, calibre.MinTShrink { errors }, tree)?
 pub fn reconcile<R: Reconciler>(f: Forecasts, reconciler: R, tree: Hierarchy) -> Forecasts needs { std.tasks.Tasks } fails { Invalid } { fit_reconciler(reconciler, tree)?.reconcile(f)? }
@@ -40,7 +41,7 @@ pub fn fit_reconciler<R: Reconciler>(reconciler: R, tree: Hierarchy) -> Projecti
             .Some(diagonal_covariance(move of))
         }
         .Shrunk { history } => {
-            check_history(history, tree.count())?
+            check_history(history, tree)?
             .Some(shrunk_covariance(history)?)
         }
     }
@@ -53,21 +54,26 @@ pub fn fit_reconciler<R: Reconciler>(reconciler: R, tree: Hierarchy) -> Projecti
 
 /// The forecasts that the verb `reconcile` gives.
 pub fn Projection.reconcile(p: Projection, f: Forecasts) -> Forecasts needs { std.tasks.Tasks } fails { Invalid } {
-    check_points(f)?
+    check_points(f, "reconcile")?
     let size = f.horizon * f.origins.len()
     let points = match p.factored {
         .None => {
-            check_bottoms(p.tree, f.count)?
+            check_nodes(f.series, p.tree, f.count == p.tree.bottoms, "forecasts")?
             let bottoms = f.points.view_of()[0..p.tree.bottoms * size]
             sum_bottoms(bottoms, size, p.tree, has_nan(bottoms))
         }
         .Some(found) => {
-            if f.count != p.tree.count() { fail Invalid { reason: "the reconciler needs the forecasts of every node" } }
-            if !all_finite(f.points) { fail Invalid { reason: "the reconciler needs finite forecasts" } }
+            check_nodes(f.series, p.tree, false, "forecasts")?
+            if !all_finite(f.points) {
+                let at: u64 = 0
+                while f.points[at].is_finite() { at += 1 }
+                fail Invalid { reason: "the forecast of ${place_in(p.tree, f, at)} is ${f.points[at]}: give every node a finite forecast, or use BottomUp" }
+            }
             sum_bottoms(project(p.tree, found, f.points, size), size, p.tree, false)
         }
     }
-    Forecasts { points: move points, count: p.tree.count(), horizon: f.horizon, origins: f.origins.clone() }
+    check_sums(p.tree, f, points, p.factored.is_none())?
+    Forecasts { series: p.tree.nodes.clone(), points: move points, count: p.tree.count(), horizon: f.horizon, origins: f.origins.clone() }
 }
 
 /// Errors of the reconciled forecasts, from the errors of every node. `BottomUp` also takes the series
@@ -79,11 +85,11 @@ pub fn Projection.reconcile_errors(p: Projection, e: FitErrors) -> FitErrors nee
     let size = e.horizon * e.origins.len()
     let errors = match p.factored {
         .None => {
-            check_bottoms(p.tree, e.count)?
+            check_nodes(e.series, p.tree, e.count == p.tree.bottoms, "errors")?
             sum_bottoms(e.errors.view_of()[0..p.tree.bottoms * size], size, p.tree, false)
         }
         .Some(found) => {
-            if e.count != p.tree.count() { fail Invalid { reason: "the reconciler needs the errors of every node" } }
+            check_nodes(e.series, p.tree, false, "errors")?
             // The truth adds up already, so the errors move as the forecasts do.
             let out = sum_bottoms(project(p.tree, found, e.errors, size), size, p.tree, false)
             let known = Vec.filled<bool>(size, true)
@@ -97,10 +103,36 @@ pub fn Projection.reconcile_errors(p: Projection, e: FitErrors) -> FitErrors nee
         }
     }
     keep_finite(mut errors)
-    FitErrors { errors: move errors, count: p.tree.count(), horizon: e.horizon, origins: e.origins.clone() }
+    FitErrors { series: p.tree.nodes.clone(), errors: move errors, count: p.tree.count(), horizon: e.horizon, origins: e.origins.clone() }
 }
 
-/// Bottom-up reads the first rows, which are the series.
-priv fn check_bottoms(tree: Hierarchy, count: u64) fails { Invalid } {
-    if count != tree.bottoms && count != tree.count() { fail Invalid { reason: "bottom-up needs every series, or every node" } }
+/// The node, the origin and the step of the value number `at` of some nodes, in words.
+priv fn place_in(tree: Hierarchy, f: Forecasts, at: u64) -> str {
+    let n = f.origins.len()
+    "the node ${tree.nodes[at / (f.horizon * n)]} at the origin ${f.origins[at % n]} and the step ${at / n % f.horizon + 1}"
+}
+
+/// Refuse nodes `[N, H, O]` that passed float32. With `BottomUp`, the forecasts of the series are `given`: those that are
+/// infinite or NaN stay so in the sums.
+priv fn check_sums(tree: Hierarchy, f: Forecasts, nodes: [f32], given: bool) fails { Invalid } {
+    let size = f.horizon * f.origins.len()
+    let from = if given { tree.bottoms * size } else { 0 }
+    if all_finite(nodes[from..]) { return }
+    for at in from..nodes.len() {
+        if nodes[at].is_finite() || (given && nodes[at].is_nan()) { continue }
+        let node = at / size
+        if given && std.slice.any(tree.children(node), { s => nodes[s.to_u64() * size + at % size].is_infinite() }) { continue }
+        fail Invalid { reason: "the ${if node < tree.bottoms { "forecast" } else { "sum" }} of ${place_in(tree, f, at)} is too large for float32: give the values in a larger unit" }
+    }
+}
+
+/// Refuse forecasts or errors that are not those of the nodes of the tree, in their order, or of its series `alone`.
+/// `what` says which of the two they are.
+priv fn check_nodes(names: [str], tree: Hierarchy, alone: bool, what: str) fails { Invalid } {
+    let wanted = if alone { tree.nodes.view_of()[0..tree.bottoms] } else { tree.nodes.view_of() }
+    if names == wanted { return }
+    let same = "give the $what of the nodes in the order of the tree"
+    if names.len() != wanted.len() { fail Invalid { reason: "the $what have ${names.len()} nodes and the tree has ${wanted.len()}: $same" } }
+    let node = first_difference(names, wanted)
+    fail Invalid { reason: "node $node is ${names[node]} in the $what and ${wanted[node]} in the tree: $same" }
 }

@@ -62,6 +62,8 @@ priv fn Run.origins(r: Run) -> Vec<u64> { [FIRST + o for o in 0..r.scores[0].len
 
 priv fn Run.is_sold_out(r: Run, node: u64, o: u64) -> bool { r.sold_out is .Some(at) && at.0 == node && at.1 == o }
 
+priv fn names_of(count: u64) -> Vec<str> { ["n$node" for node in 0..count] }
+
 /// The sales that give the scores.
 priv fn Run.sales(r: Run) -> calibre.Panel fails { calibre.Invalid } {
     let count = r.scores.len()
@@ -78,18 +80,18 @@ priv fn Run.sales(r: Run) -> calibre.Panel fails { calibre.Invalid } {
             flags.push(r.is_sold_out(node, o))
         }
     }
-    calibre.Panel.complete(["n$node" for node in 0..count], move data)?.with_censored(move flags)?
+    calibre.Panel.complete(names_of(count), move data)?.with_censored(move flags)?
 }
 
 /// Thresholds of `replay`, one row per node.
 priv fn Run.replayed(r: Run) -> Vec<Vec<f32>> needs { std.tasks.Tasks } fails { calibre.Invalid } {
     let count = r.scores.len()
-    let forecasts = calibre.Forecasts { points: Vec.filled<f32>(count * r.ahead * r.scores[0].len(), POINT), count, horizon: r.ahead, origins: r.origins() }
+    let forecasts = calibre.Forecasts.new(names_of(count), Vec.filled<f32>(count * r.ahead * r.scores[0].len(), POINT), r.ahead, r.origins())?
     let seed: Option<calibre.FitErrors> = if r.seed.is_empty() { .None } else {
         // The same errors at each step: the target only reads the last one.
         let errors: Vec<f32> = []
         for _ in 0..r.ahead { errors.append_copy(r.seed) }
-        .Some(calibre.FitErrors.new(move errors, 1, r.ahead, [k for k in 0..r.seed.len()])?)
+        .Some(calibre.FitErrors.new(names_of(count), move errors, r.ahead, [k for k in 0..r.seed.len()])?)
     }
     let bounds = calibre.replay(forecasts, r.method, r.sales()?, target: .Span { first: r.ahead, last: r.ahead }, level: [r.level], seed: move seed, law: r.law.clone())?
     [bounds.of(node, .Threshold).to_vec() for node in 0..count]
@@ -237,7 +239,7 @@ priv const SHOP_COSTS: calibre.UnitCosts = calibre.UnitCosts { holding: 0.2, sho
 /// Orders of a shop that starts with 4 units, and gets each order before the sales of its period.
 priv fn orders_with(move law: Option<calibre.Law>) -> Vec<f32> needs { std.tasks.Tasks } fails { calibre.Invalid } {
     let demand: [f32] = [8.0, 7.0, 6.0, 13.0, 5.0, 16.0]
-    let forecasts = calibre.Forecasts { points: Vec.filled<f32>(demand.len(), POINT), count: 1, horizon: 1, origins: [o for o in 0..demand.len()] }
+    let forecasts = calibre.Forecasts.new(names_of(1), Vec.filled<f32>(demand.len(), POINT), 1, [o for o in 0..demand.len()])?
     let done = calibre.rollout_closed_loop(
         calibre.InventoryState.new([4.0], [])?, calibre.OrderUpTo { lead_time: 0 }, forecasts, STEADY, demand, SHOP_COSTS,
         level: [0.7], law: move law,
@@ -266,7 +268,7 @@ test "a closed loop orders up to the bounds of the method" {
 /// True when `replay` takes the method, and true when a stepper does.
 priv fn takes<S, M: calibre.Calibrator<S>>(move method: M, law: Option<calibre.Law>) -> (bool, bool) needs { std.tasks.Tasks } fails { calibre.Invalid } {
     let sales = pair(.None).sales()?
-    let forecasts = calibre.Forecasts { points: Vec.filled<f32>(12, POINT), count: 2, horizon: 1, origins: pair(.None).origins() }
+    let forecasts = calibre.Forecasts.new(names_of(2), Vec.filled<f32>(12, POINT), 1, pair(.None).origins())?
     let in_replay = (try calibre.replay(forecasts, method, sales, target: .Step, level: [0.7], law: law.clone())).is_ok()
     let targets = calibre.TargetForecasts { points: Vec.filled<f32>(12, POINT), delays: [1, 1], origins: pair(.None).origins() }
     let in_steps = (try calibre.CalibratorStepper.new(move targets, move method, [0.7], .Signed, .None, law.clone())).is_ok()
@@ -301,7 +303,7 @@ impl calibre.Calibrator<()> for Fixed {
 /// True when a closed loop takes the method.
 priv fn takes_orders(method: Fixed) -> bool needs { std.tasks.Tasks } fails { calibre.Invalid } {
     let demand: [f32] = [8.0, 7.0, 6.0]
-    let forecasts = calibre.Forecasts { points: Vec.filled<f32>(3, POINT), count: 1, horizon: 1, origins: [0, 1, 2] }
+    let forecasts = calibre.Forecasts.new(names_of(1), Vec.filled<f32>(3, POINT), 1, [0, 1, 2])?
     let stock = calibre.InventoryState.new([4.0], [])?
     (try calibre.rollout_closed_loop(stock, calibre.OrderUpTo { lead_time: 0 }, forecasts, method, demand, SHOP_COSTS, level: [0.7])).is_ok()
 }

@@ -104,8 +104,10 @@ pub fn CalibratorStepper.new<S, M: Calibrator<S>>(
         fail Invalid { reason: "a seed needs a score and a flag per node, column and origin, and strictly increasing origins" }
     }
     check_pending(setup, past.origins, targets.origins)?
+    check_scale(law, targets.points, depth_of(targets.quantiles), width, targets.origins, [], !past.scores.is_empty())?
 
     let calendar = schedules(targets.delays.clone(), targets.origins, past.origins, setup.pending)
+    method.check_start(levels, has_known_score(past.scores, past.origins.len(), targets.delays, calendar))?
     let slots = [schedule_at(calendar, delay).to_u32() for delay in targets.delays]
     let book = Book {
         score, levels: move levels, targets: move targets, seed: move past, schedules: move calendar, slots: move slots

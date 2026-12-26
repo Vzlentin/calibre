@@ -1,0 +1,68 @@
+namespace abuse
+
+/// `abuse FUNCTION [INPUT=LABEL]...`: call a public function of the core once, and say what it does on the standard error.
+///
+/// The last line is `fine`, `wrong: WHY` for an answer that breaks a promise of the function, or `refused: REASON`.
+/// Without one, the program stopped. The status is 3 when there is no try for the function.
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    let words = std.os.args()
+    if words.is_empty() { return 2 }
+    provide { std.tasks.PoolTasks } {
+        try {
+            let d = Dial.from_words(words.view_of()[1..])?
+            let why = call(words[0], d)?
+            std.sys.Stdio.eprintln(if why.is_empty() { "fine" } else { "wrong: $why" })
+            0
+        } catch {
+            calibre.Invalid { reason } => { std.sys.Stdio.eprintln("refused: $reason"); 0 }
+            Unknown {} => 3
+            std.Malformed { .. } | std.Overflow { .. } => 2
+        }
+    }
+}
+
+/// No try has this name.
+@derive(Copy)
+pub struct Unknown {}
+
+/// Why the answer of a function is wrong, empty when it is right.
+priv fn call(name: str, d: Dial) -> str needs { std.tasks.Tasks, std.sys.Stdio } fails { calibre.Invalid, Unknown } {
+    match name {
+        "Panel.new" | "Panel.complete" => panel_new(name, d)?
+        "Panel.with_censored" => panel_flagged(d)?
+        "Panel.count" | "Panel.periods" | "Panel.data" | "Panel.series" | "Panel.starts" | "Panel.censored" | "Panel.last_periods" | "Panel.values" => panel_read(name, d)?
+        "Hierarchy.from_attributes" => tree_new(d)?
+        "Hierarchy.new" => tree_given(d)?
+        "Hierarchy.count" | "Hierarchy.nodes" | "Hierarchy.level" | "Hierarchy.children" | "Hierarchy.aggregate" => tree_read(name, d)?
+        "forecast" => model_forecast(d)?
+        "BootstrapEnsemble.draw" | "BootstrapEnsemble.forecast" => bags(name, d)?
+        "Forecasts.new" => forecasts_new(d)?
+        "Forecasts.count" | "Forecasts.horizon" | "Forecasts.origins" | "Forecasts.points" | "Forecasts.quantiles" | "Forecasts.series" => forecasts_read(name, d)?
+        "Forecasts.append" | "Forecasts.to_bytes" | "Forecasts.from_bytes" => forecasts_read(name, d)?
+        "Table.from_rows" => table_from(d)?
+        "Table.rows" | "Table.columns" | "Table.column" => table_read(name, d)?
+        "Booster.fit" | "Boosted.predict" => boost(name, d)?
+        "Calendar.new" | "Calendar.with_covariates" => calendar_tried(name, d)?
+        "GlobalForecaster.forecast" | "GlobalForecaster.forecast_with" | "GlobalForecaster.fit_with" | "GlobalForecaster.predict_with" => global(name, d)?
+        "combine" => combined(d)?
+        "FrozenBestPerStratum.fit_origins" | "FrozenBestPerStratum.select" => frozen(name, d)?
+        "reconcile" | "fit_reconciler" | "Projection.reconcile" | "Projection.reconcile_errors" => projected(name, d)?
+        "FitErrors.new" => errors_new(d)?
+        "FitErrors.errors" | "FitErrors.origins" => errors_read(name, d)?
+        "one_step_errors" => errors_measured(d)?
+        "selected_errors" => errors_selected(d)?
+        "replay" | "Scores.quantile" | "rollout_closed_loop" => calibrated(name, d)?
+        "CalibratorStepper.new" | "CalibratorStepper.record" | "CalibratorStepper.step" | "CalibratorStepper.finish" => calibrated(name, d)?
+        "Bounds.of" | "Bounds.last" | "Bounds.all" | "Bounds.coverage" => bounds_read(name, d)?
+        "pinball" | "pinball_loss" => losses(name, d)?
+        "UnitCosts.critical_ratio" => ratio(d)?
+        "InventoryState.new" | "InventoryState.count" | "InventoryState.on_hand" | "InventoryState.in_transit" => state_of(d)?.1
+        "PolicyStepper.new" | "Outlook.step" => policies(name, d)?
+        "rollout" | "RolloutResult.capped_fraction" | "RolloutResult.cost_from" => rolled(name, d)?
+        "RolloutResult.total_cost" | "RolloutResult.total_holding_cost" | "RolloutResult.total_shortage_cost" => rolled(name, d)?
+        "Timeline.new" | "Timeline.ending_at" | "Timeline.horizon" | "Timeline.origins" | "Timeline.calibration" => line_of(name, d)?
+        "Timeline.decisions" | "Timeline.settlements" | "Timeline.settled" | "Timeline.scored" => line_of(name, d)?
+        "bootstrap_ci" => interval(d)?
+        _ => fail Unknown {}
+    }
+}

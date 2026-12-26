@@ -25,6 +25,18 @@ pub enum Score {
 /// Smallest slope of the two ends of a quantile curve, so that the curve increases.
 priv const LEAST_SLOPE: f64 = 1e-6
 
+/// The name of a score, as the user writes it.
+priv fn score_name(score: Score) -> str {
+    match score {
+        .Signed => "Signed"
+        .Absolute => "Absolute"
+        .Asymmetric => "Asymmetric"
+        .Cqr => "Cqr"
+        .UpperQuantiles => "UpperQuantiles"
+        .NestedQuantiles => "NestedQuantiles"
+    }
+}
+
 /// True for a score on quantile forecasts.
 priv fn reads_quantiles(score: Score) -> bool { score is .Cqr | .UpperQuantiles | .NestedQuantiles }
 

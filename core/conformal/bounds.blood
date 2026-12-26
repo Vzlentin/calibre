@@ -52,7 +52,7 @@ priv fn place_of(field: Field, size: u64) -> u64 {
 }
 
 /// Values `[C, O]` of one field of a node.
-pub fn Bounds.of(b: Bounds, node: u64, field: Field) -> [f32] {
+pub fn Bounds.of(b: Bounds, node: u64, field: Field) -> [f32] requires node < b.count {
     let size = b.columns * b.origins.len()
     let row = b.cells.len() / b.count
     // A row without a threshold for each tail ends before `LowThreshold`.
@@ -69,7 +69,7 @@ pub fn Bounds.all(b: Bounds, field: Field) -> Vec<f32> {
 }
 
 /// Value of a field at the last origin, in the first column.
-pub fn Bounds.last(b: Bounds, node: u64, field: Field) -> f32 { b.of(node, field)[b.origins.len() - 1] }
+pub fn Bounds.last(b: Bounds, node: u64, field: Field) -> f32 requires node < b.count { b.of(node, field)[b.origins.len() - 1] }
 
 /// Share of the known truths that are inside their bounds, NaN when none is known. An infinite bound counts too.
 pub fn Bounds.coverage(b: Bounds) -> f64 {

@@ -1,0 +1,221 @@
+// The reasons of the functions that compare forecasts with a truth, or add them up.
+namespace cases
+
+/// Two series that sell 1 and 90 in each of 4 periods, in the order of `names`.
+priv fn low_and_high(names: [str]) -> calibre.Panel fails { calibre.Invalid } {
+    calibre.Panel.complete(names.to_vec(), [if names[i / 4] == "low" { 1.0 } else { 90.0 } for i in 0..8u64])?
+}
+
+test "a truth in another order is refused, and never gives a series the numbers of another one" {
+    provide { std.tasks.PoolTasks } {
+        let sales = low_and_high(["low", "high"])?
+        let turned = low_and_high(["high", "low"])?
+        let f = calibre.forecast(sales, calibre.WindowAverage { window: 1 }, [0, 1, 2], 1)?
+        let models: Vec<calibre.Forecasts> = [f.clone()]
+        let frozen = calibre.FrozenBestPerStratum { validation_end: 2, window: 1 }
+        let want = "series 0 is low in the forecasts and high in the truth: give them the same series in the same order"
+        refused(try calibre.replay(f, calibre.RollingSplit { window: 3 }, turned, target: .Step, level: [0.5]), want)
+        refused(try calibre.combine(models, calibre.ExpWeights {}, turned, [0, 1]), want)
+        refused(try calibre.combine(models, calibre.BestPerStratum {}, turned, [0, 1]), want)
+        refused(try calibre.combine(models, frozen, turned, [0, 1]), want)
+        refused(try frozen.select(models, turned, [0, 1]), want)
+        refused(try calibre.one_step_errors(f, turned, [0, 1, 2]), want)
+    }
+}
+
+test "the forecasts of a tree keep the names of its nodes" {
+    provide { std.tasks.PoolTasks } {
+        let tree = calibre.Hierarchy.from_attributes(["low", "high"], [])?
+        let sales = low_and_high(["low", "high"])?
+        let nodes = calibre.reconcile(calibre.forecast(sales, calibre.WindowAverage { window: 1 }, [0, 1, 2], 1)?, calibre.BottomUp {}, tree)?
+        let mixed = calibre.combine([move nodes], calibre.BestPerStratum {}, tree.aggregate(sales)?, tree.level())?
+        let split = calibre.RollingSplit { window: 3 }
+        assert (try calibre.replay(mixed, split, tree.aggregate(sales)?, target: .Step, level: [0.5])).is_ok()
+        let renamed = calibre.Panel.complete(["low", "high", "sum"], Vec.filled<f32>(12, 1.0))?
+        refused(try calibre.replay(mixed, split, renamed, target: .Step, level: [0.5]), "series 2 is total in the forecasts and sum in the truth: give them the same series in the same order")
+    }
+}
+
+/// 40,001 models. With so many, a table with a row for each label up to the largest one fits into no memory, so it stops at
+/// once. The first model is right, and the others are far off.
+priv fn crowd(sales: calibre.Panel) -> Vec<calibre.Forecasts> needs { std.tasks.Tasks } fails { calibre.Invalid } {
+    let good = calibre.forecast(sales, calibre.WindowAverage { window: 1 }, [0, 1, 2], 1)?
+    let bad = calibre.Forecasts.new(good.series().to_vec(), Vec.filled<f32>(good.points().len(), 500.0), good.horizon(), good.origins().to_vec())?
+    let out: Vec<calibre.Forecasts> = [move good]
+    for _ in 0..40_000u64 { out.push(bad.clone()) }
+    out
+}
+
+test "the labels of the strata are any numbers, such as the ids of the shops" {
+    provide { std.tasks.PoolTasks } {
+        let sales = low_and_high(["low", "high"])?
+        let models = crowd(sales)?
+        let ids: Vec<u32> = [900_000_001, std.u32.MAX]
+        let frozen = calibre.FrozenBestPerStratum { validation_end: 2, window: 2 }
+        assert calibre.combine(models, calibre.BestPerStratum {}, sales, ids)?.points() == calibre.combine(models, calibre.BestPerStratum {}, sales, [0, 1])?.points()
+        assert calibre.combine(models, calibre.ExpWeights {}, sales, ids)?.points() == calibre.combine(models, calibre.ExpWeights {}, sales, [0, 1])?.points()
+        assert calibre.combine(models, frozen, sales, ids)?.points() == [1.0, 1.0, 1.0, 90.0, 90.0, 90.0]
+        assert frozen.select(models, sales, ids)? == [.Some(0), .Some(0)]
+    }
+}
+
+/// A forecast of 5 for `count` series, called `s0` and so on.
+priv fn fives(count: u64, horizon: u64, origins: [u64]) -> calibre.Forecasts fails { calibre.Invalid } {
+    let sales = calibre.Panel.complete(["s$i" for i in 0..count], Vec.filled<f32>(count, 5.0))?
+    brought(sales, horizon, origins, Vec.filled<f32>(count * horizon * origins.len(), 5.0))?
+}
+
+test "a combination says which model, truth or label does not fit, and why" {
+    provide { std.tasks.PoolTasks } {
+        let truth = calibre.Panel.complete(["s0", "s1"], Vec.filled<f32>(12, 5.0))?
+        let three = calibre.Panel.complete(["s0", "s1", "s2"], Vec.filled<f32>(18, 5.0))?
+        let set = calibre.ExpWeights {}
+        let first = fives(2, 2, [0, 1])?
+        refused(try { calibre.combine([first.clone(), fives(3, 2, [0, 1])?], set, truth, [0, 0])? }, "model 1 has 3 series and model 0 has 2: give each model the same series")
+        refused(try { calibre.combine([first.clone(), fives(2, 3, [0, 1])?], set, truth, [0, 0])? }, "model 1 has 3 steps and model 0 has 2: give each model the same steps")
+        refused(try { calibre.combine([first.clone(), fives(2, 2, [0, 1, 2])?], set, truth, [0, 0])? }, "model 1 has 3 origins and model 0 has 2: give each model the same origins")
+        refused(try { calibre.combine([first.clone(), first.clone(), fives(2, 2, [0, 3])?], set, truth, [0, 0])? }, "model 2 has the origin 3 where model 0 has 1: give each model the same origins")
+        refused(try calibre.combine([first.clone()], set, truth, [0, 0, 0]), "strata has 3 labels for 2 series: give one label per series")
+        refused(try calibre.combine([first.clone()], set, three, [0, 0]), "the truth has 3 series and the forecasts have 2: give them the same series in the same order")
+    }
+}
+
+test "weights too large for a mean are refused, and large ones that fit give it" {
+    provide { std.tasks.PoolTasks } {
+        let sales = lone([1.0, 2.0, 3.0])?
+        let huge = [brought(sales, 1, [0, 1], [3e38, 3e38])?, brought(sales, 1, [0, 1], [2e38, 2e38])?]
+        let small = [brought(sales, 1, [0, 1], [5.0, 5.0])?, brought(sales, 1, [0, 1], [7.0, 7.0])?]
+        refused(try calibre.combine(huge, Fixed { first: 1e300, second: 1.0 }, sales, [0]), "the weights of the models add up to 1e300, which is too large: scale them down")
+        refused(try calibre.combine(small, Fixed { first: 1e308, second: 1e308 }, sales, [0]), "the weights of the models add up to inf, which is too large: scale them down")
+        // The size counts, and not the sum.
+        refused(try calibre.combine(small, Fixed { first: 1e300, second: -1e300 }, sales, [0]), "the weights of the models add up to 2e300, which is too large: scale them down")
+        assert calibre.combine(small, Fixed { first: 1e30, second: 1e30 }, sales, [0])?.points() == [6.0, 6.0]
+        assert calibre.combine(huge, Fixed { first: 1e269, second: 1e269 }, sales, [0])?.points() == [2.5e38, 2.5e38]
+        // An infinite weight takes its model alone, whatever the others weigh.
+        assert calibre.combine(small, Fixed { first: 1e300, second: std.f64.INFINITY }, sales, [0])?.points() == [7.0, 7.0]
+    }
+}
+
+test "a mean above float32 is refused, and names its series, its origin and its step" {
+    provide { std.tasks.PoolTasks } {
+        let sales = lone([1.0, 2.0, 3.0])?
+        let huge = [brought(sales, 1, [0, 1], [3e38, 3e38])?, brought(sales, 1, [0, 1], [2e38, 2e38])?]
+        // The mean is 4e38.
+        refused(try calibre.combine(huge, Fixed { first: 2.0, second: -1.0 }, sales, [0]), "the forecast of series a at the origin 0 and the step 1 is too large for float32: give the values in a larger unit")
+        // Only the mean of the series b at the origin 4 and the step 2 is too large.
+        let pair = two([1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0])?
+        let last = [brought(pair, 2, [2, 4], [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 3e38])?, brought(pair, 2, [2, 4], [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 2e38])?]
+        refused(try calibre.combine(last, Fixed { first: 2.0, second: -1.0 }, pair, [0, 0]), "the forecast of series b at the origin 4 and the step 2 is too large for float32: give the values in a larger unit")
+    }
+}
+
+test "an infinite forecast of a model comes through BestPerStratum" {
+    provide { std.tasks.PoolTasks } {
+        let sales = two([1.0, 2.0, 3.0, 1.0, 2.0, 3.0])?
+        let far = brought(sales, 1, [0, 1], [9.0, 9.0, 9.0, 9.0])?
+        // Nothing is known at the origin 0, so the forecast is the mean of the models. Then the second one is the best.
+        let mean = [far.clone(), brought(sales, 1, [0, 1], [INF, 3.0, 2.0, 3.0])?]
+        assert calibre.combine(mean, calibre.BestPerStratum {}, sales, [0, 0])?.points() == [INF, 3.0, 5.5, 3.0]
+        let alone = [move far, brought(sales, 1, [0, 1], [2.0, INF, 2.0, 3.0])?]
+        assert calibre.combine(alone, calibre.BestPerStratum {}, sales, [0, 0])?.points() == [5.5, INF, 5.5, 3.0]
+    }
+}
+
+test "a step on points says who gave quantiles, and what takes them" {
+    provide { std.tasks.PoolTasks } {
+        let sales = two([1.0, 2.0, 3.0, 4.0, 5.0, 6.0])?
+        let points = brought(sales, 1, [0, 1], [1.0, 2.0, 3.0, 4.0])?
+        let quantiles = brought(sales, 1, [0, 1], [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0], [0.1, 0.9])?
+        let rest = "only replay and rollout_closed_loop take quantiles"
+        refused(try calibre.combine([points.clone(), quantiles.clone()], calibre.ExpWeights {}, sales, [0, 0]), "combine needs point forecasts, and model 1 has 2 quantiles: $rest")
+        refused(try calibre.reconcile(quantiles, calibre.BottomUp {}, pair_and_total()?), "reconcile needs point forecasts, and these have 2 quantiles: $rest")
+        refused(try calibre.one_step_errors(quantiles, sales, [0, 1]), "one_step_errors needs point forecasts, and these have 2 quantiles: $rest")
+    }
+}
+
+test "orders say that they need point forecasts" {
+    provide { std.tasks.PoolTasks } {
+        let sales = two([1.0, 2.0, 3.0, 4.0, 5.0, 6.0])?
+        let quantiles = brought(sales, 1, [0, 1], [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0], [0.1, 0.9])?
+        let bounds = calibre.replay(quantiles, calibre.RollingSplit {}, sales, target: .Step, level: [0.5], score: .Cqr)?
+        refused(try calibre.PolicyStepper.new(calibre.OrderUpTo { lead_time: 0 }, quantiles, bounds, 0..2), "an order needs point forecasts, and these have 2 quantiles: only replay and rollout_closed_loop take quantiles")
+    }
+}
+
+test "an origin whose target no period can count is refused" {
+    provide { std.tasks.PoolTasks } {
+        // The calendar ends at the last period that a number can count, so the second step has none.
+        let last = MOST - 1
+        let sales = calibre.Panel.new(["a"], MOST, [1.0, 2.0], [0, 2], [last - 1])?
+        let f = brought(sales, 2, [last], [1.0, 1.0])?
+        let want = "the origin 18446744073709551614 is too large for a horizon of 2: count the periods from a later start"
+        refused(try calibre.replay(f, calibre.RollingSplit {}, sales, target: .Step, level: [0.5]), want)
+        refused(try calibre.combine([f.clone()], calibre.ExpWeights {}, sales, [0]), want)
+        // One step is fine.
+        assert (try calibre.replay(brought(sales, 1, [last], [1.0])?, calibre.RollingSplit {}, sales, target: .Step, level: [0.5])).is_ok()
+    }
+}
+
+test "a missing origin is named, and so is an error without a truth" {
+    provide { std.tasks.PoolTasks } {
+        let sales = lone([1.0, 2.0, 3.0, 4.0, 5.0, 6.0])?
+        let f = brought(sales, 1, [1, 2, 4, 5], [2.0, 3.0, 5.0, 6.0])?
+        refused(try calibre.one_step_errors(f, sales, [1, 3]), "the forecasts have no origin 3: forecast from it too")
+        refused(try calibre.combine([f.clone()], calibre.FrozenBestPerStratum { validation_end: 4, window: 2 }, sales, [0]), "the forecasts have no origin 3: forecast from it too")
+        refused(try calibre.one_step_errors(f, sales, [4, 5]), "the error at the origin 5 needs the truth of the period 6, and the truth ends at the period 5: leave out that origin")
+    }
+}
+
+test "a calibration that starts too late names both origins" {
+    let set = calibre.FrozenBestPerStratum { validation_end: 20, window: 4 }
+    assert set.fit_origins(40, 16..20)? == [16, 17, 18, 19]
+    refused(try set.fit_origins(40, 17..20), "the validation starts at the origin 16 and the calibration at 17: raise calibration_origins, or lower window")
+}
+
+// Reconcilers.
+
+test "a sum of forecasts above float32 names its node, its origin and its step" {
+    provide { std.tasks.PoolTasks } {
+        let tree = pair_and_total()?
+        // Every forecast is finite, and only the sum at the last origin and step is too large.
+        let sum = "the sum of the node total at the origin 6 and the step 2 is too large for float32: give the values in a larger unit"
+        let sales = two([1.0, 1.0])?
+        refused(try { calibre.reconcile(brought(sales, 2, [4, 6], [1.0, 1.0, 1.0, 3e38, 1.0, 1.0, 1.0, 3e38])?, calibre.BottomUp {}, tree)? }, sum)
+        // `Ols` moves each series by a third of the gap, to 2e38. The total is then 4e38.
+        refused(try calibre.reconcile(forecasts_of([1.0, 1.0, 1.0, 3e38, 1.0, 1.0, 1.0, 3e38, 2.0, 2.0, 2.0, 3e38], 3, 2, [4, 6])?, calibre.Ols {}, tree), sum)
+    }
+}
+
+test "a forecast of a series that a reconciler moves above float32 is named too" {
+    provide { std.tasks.PoolTasks } {
+        // `Ols` moves each series by a third of the gap of 3.4e38, so `a` goes from 3.3e38 to 4.4e38.
+        let f = forecasts_of([3.3e38, -3.3e38, 3.4e38], 3, 1, [4])?
+        refused(try calibre.reconcile(f, calibre.Ols {}, pair_and_total()?), "the forecast of the node a at the origin 4 and the step 1 is too large for float32: give the values in a larger unit")
+    }
+}
+
+test "an infinite forecast that comes in stays infinite in the sums of BottomUp" {
+    provide { std.tasks.PoolTasks } {
+        let nodes = calibre.reconcile(forecasts_of([INF, 1.0, 2.0, NAN, 0.0, 0.0], 3, 2, [4])?, calibre.BottomUp {}, pair_and_total()?)?
+        assert same(nodes.points(), [INF, 1.0, 2.0, NAN, INF, 1.0])
+        // The sum of the second step is too large, and the infinite one before it does not hide that.
+        refused(try calibre.reconcile(forecasts_of([INF, 3e38, 2.0, 3e38, 0.0, 0.0], 3, 2, [4])?, calibre.BottomUp {}, pair_and_total()?), "the sum of the node total at the origin 4 and the step 2 is too large for float32: give the values in a larger unit")
+    }
+}
+
+test "a reconciler names the node without a forecast" {
+    provide { std.tasks.PoolTasks } {
+        let f = forecasts_of([1.0, 1.0, 1.0, 1.0, 1.0, 1.0, NAN, 1.0, 2.0, 2.0, 2.0, 2.0], 3, 2, [4, 6])?
+        refused(try calibre.reconcile(f, calibre.Ols {}, pair_and_total()?), "the forecast of the node b at the origin 4 and the step 2 is NaN: give every node a finite forecast, or use BottomUp")
+        assert (try calibre.reconcile(f, calibre.BottomUp {}, pair_and_total()?)).is_ok()
+    }
+}
+
+test "MinTShrink says what to do when the errors of the nodes are all one error" {
+    provide { std.tasks.PoolTasks } {
+        let errors = calibre.FitErrors.new(["a", "b", "total"], [1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 2.0, -2.0, 2.0, -2.0], 1, [0, 1, 2, 3])?
+        let f = forecasts_of([1.0, 1.0, 2.0], 3, 1, [4])?
+        refused(try calibre.reconcile(f, calibre.MinTShrink { errors: errors.clone() }, pair_and_total()?), "the covariance of the errors is singular: give MinTShrink a longer history, or use WlsVar")
+        assert (try calibre.reconcile(f, calibre.WlsVar { errors: move errors }, pair_and_total()?)).is_ok()
+    }
+}

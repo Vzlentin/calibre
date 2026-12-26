@@ -11,6 +11,12 @@ pub trait Forecaster {
     /// Refuse settings that make no sense.
     fn check(m: Self) -> () fails { Invalid } {}
 
+    /// Refuse a `max_history` below what the model needs, for the models of the library.
+    priv fn check_history(m: Self, most: u64) -> () fails { Invalid } {}
+
+    /// True for a model of the library whose forecasts can pass float32 when the history does not. They are then refused.
+    priv fn can_overflow(m: Self) -> bool { false }
+
     /// Forecasts `[H, O]` of one series at every origin, for the models of the library whose origins share
     /// work.
     priv fn predict_origins(m: Self, history: History, mut block: [f32]) -> () {
@@ -55,8 +61,14 @@ priv fn seen_at(h: History, o: u64) -> [f32] {
 /// What a model sees of a series.
 @derive(Copy)
 pub struct ForecastOptions {
-    /// Most values of a series that an origin sees. `.None` shows all of them.
+    /// Most values of a series that an origin sees. `.None` shows all of them. The models of the library refuse one that can
+    /// never give a forecast.
     pub max_history: Option<u64> = .None
+}
+
+/// Refuse a `max_history` below the `least` values that a model needs. `needs` says what they are.
+priv fn check_most(model: str, most: u64, least: u64, needs: str) fails { Invalid } {
+    if most < least { fail Invalid { reason: "max_history is $most and $model needs $least values$needs" } }
 }
 
 /// Most values that an origin sees.
@@ -66,17 +78,39 @@ priv fn history_limit(options: ForecastOptions) -> u64 fails { Invalid } {
     most
 }
 
+/// Why a forecast above float32 is refused.
+priv fn too_large(series: str, origin: u64, step: u64) -> Invalid {
+    Invalid { reason: "the forecast of series $series at the origin $origin and the step $step is too large for float32: give the values in a larger unit" }
+}
+
+/// Refuse an infinite value in the forecasts `[S, H, O]`. NaN stays, for no forecast.
+priv fn check_overflow(points: [f32], panel: Panel, origins: [u64], horizon: u64) fails { Invalid } {
+    for at in 0..points.len() {
+        if points[at].is_infinite() {
+            let n = origins.len()
+            fail too_large(panel.series[at / n / horizon], origins[at % n], at / n % horizon + 1)
+        }
+    }
+}
+
 /// Forecast the `horizon` periods after each origin, from the values up to that origin.
 ///
 ///     forecast(sales, calibre.SeasonalNaive { season: 7 }, sales.last_periods(100), 28)?
+///
+/// A series that ended before an origin still gets a forecast there, from its last values.
 pub fn forecast<M: Forecaster>(panel: Panel, model: M, origins: [u64], horizon: u64, options: ForecastOptions = ForecastOptions {}) -> Forecasts needs { std.tasks.Tasks } fails { Invalid } {
     check_origins(panel, origins)?
-    if horizon == 0 { fail Invalid { reason: "horizon must be at least 1" } }
+    check_least("horizon", horizon, 1)?
     let most = history_limit(options)?
     model.check()?
-    let points = Vec.filled<f32>(panel.count() * horizon * origins.len(), 0.0)
+    model.check_history(most)?
+    let .Some(cells) = product_of([panel.count(), horizon, origins.len()]) else {
+        fail Invalid { reason: "horizon is $horizon, too large for ${panel.count()} series and ${origins.len()} origins: lower it" }
+    }
+    let points = Vec.filled<f32>(cells, 0.0)
     std.tasks.par_for_chunks_mut(mut points, horizon * origins.len()) { s, mut block =>
         model.predict_origins(History { row: row_of(panel, s), start: panel.starts[s], origins, most }, mut block)
     }
-    Forecasts { points: move points, count: panel.count(), horizon, origins: origins.to_vec() }
+    if model.can_overflow() { check_overflow(points, panel, origins, horizon)? }
+    Forecasts { series: panel.series.clone(), points: move points, count: panel.count(), horizon, origins: origins.to_vec() }
 }

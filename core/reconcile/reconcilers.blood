@@ -29,7 +29,7 @@ pub struct WlsVar { pub errors: FitErrors }
 
 impl Reconciler for WlsVar {
     fn spread(r: Self, tree: Hierarchy) -> Spread fails { Invalid } {
-        check_history(r.errors, tree.count())?
+        check_history(r.errors, tree)?
         .Variances(mean_squares(r.errors)?)
     }
 }

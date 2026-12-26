@@ -72,11 +72,11 @@ pub fn put_censored(mut w: Words, mut out: std.bytes.Bytes) needs { std.tasks.Ta
     let n = starts.len()
     let names = ["s${1000 + i}" for i in 0..n]
     let panel = flagged(calibre.Panel.new(move names, periods, move sales, indptr_of(lengths), move starts)?, move censored)?
-    let nodes = calibre.Hierarchy.from_attributes(panel.series, [])?.aggregate(panel)?
-    put(mut out, nodes.data)
-    let marks: Vec<f32> = if nodes.censored is .Some(xs) { [if x { 1.0 } else { 0.0 } for x in xs] } else { [] }
+    let nodes = calibre.Hierarchy.from_attributes(panel.series(), [])?.aggregate(panel)?
+    put(mut out, nodes.data())
+    let marks: Vec<f32> = if nodes.censored() is .Some(xs) { [if x { 1.0 } else { 0.0 } for x in xs] } else { [] }
     put(mut out, marks)
-    let forecasts = calibre.Forecasts { points: move points, count: n, horizon, origins: move origins }
+    let forecasts = calibre.Forecasts.new(panel.series().to_vec(), move points, horizon, move origins)?
     let on = Trial { forecasts: move forecasts, truth: move panel, target, levels: move levels, score, law: move law }
     let bounds = match method {
         0 => on.replay(calibre.RollingSplit { window, cap })?

@@ -5,7 +5,7 @@ namespace m5
 priv fn run_reconcile(move sales: Sales, name: str) -> str needs { std.tasks.Tasks } fails { calibre.Invalid } {
     let Sales { series, attributes, values } = move sales
     let panel = calibre.Panel.complete(move series, move values)?
-    let hierarchy = calibre.Hierarchy.from_attributes(panel.series, attributes, levels: levels())?
+    let hierarchy = calibre.Hierarchy.from_attributes(panel.series(), attributes, levels: levels())?
     let truth = hierarchy.aggregate(panel)?
     let naive = calibre.SeasonalNaive { season: SEASON }
     let base = calibre.forecast(truth, naive, [FIRST_ORIGIN + o for o in 0..ORIGINS], HORIZON)?
@@ -23,7 +23,7 @@ priv fn run_reconcile(move sales: Sales, name: str) -> str needs { std.tasks.Tas
     let fit = std.perf.now_ns()
     let nodes = fitted.reconcile(base)?
     let end = std.perf.now_ns()
-    "{\n  \"nodes\": ${nodes.count},\n  \"$name\": {\n    \"fit_s\": ${seconds(fit - start)},\n    \"reconcile_s\": ${seconds(end - fit)}\n  }\n}\n"
+    "{\n  \"nodes\": ${nodes.count()},\n  \"$name\": {\n    \"fit_s\": ${seconds(fit - start)},\n    \"reconcile_s\": ${seconds(end - fit)}\n  }\n}\n"
 }
 
 // `blood build m5.reconcile` needs `main` to be the only function here.

@@ -1,0 +1,240 @@
+namespace abuse
+
+/// Periods of the usual panel, and the origins and steps of the usual forecasts.
+const PERIODS: u64 = 40
+const FIRST: u64 = 20
+const LAST: u64 = 35
+const STEPS: u64 = 4
+
+/// Small counts, as the sales of a slow product.
+priv fn sales(d: Dial, count: u64) -> Vec<f32> {
+    let random = std.rand.seeded(d.salt)
+    [(random.below(12) + i % 3).to_f32() for i in 0..count]
+}
+
+priv fn usual_origins() -> Vec<u64> { [o for o in FIRST..LAST + 1] }
+
+/// The names of the usual series.
+priv fn usual_names() -> Vec<str> { ["a", "b", "c"] }
+
+/// Three series from the first period to the last one, for a function that a bad panel does not reach.
+priv fn plain_panel(d: Dial) -> calibre.Panel fails { calibre.Invalid } { calibre.Panel.complete(usual_names(), sales(d, 3 * PERIODS))? }
+
+/// A panel with shapes that a user can have: three series, and the last one starts at period 5.
+priv fn panel_of(d: Dial, name: str) -> calibre.Panel needs { std.sys.Stdio } fails { calibre.Invalid } {
+    let label = d.turn(name, ["alone", "single", "late", "ended", "equal", "zeros", "minus", "tiny", "high", "limits", "flagged", "all-flagged"])
+    let spans: Vec<(u64, u64)> = match label {
+        "alone" => [(0, 40)]
+        "single" => [(0, 40), (0, 40), (25, 26)]
+        "late" => [(0, 40), (0, 40), (38, 40)]
+        "ended" => [(0, 40), (0, 19), (5, 40)]
+        _ => [(0, 40), (0, 40), (5, 40)]
+    }
+    let names = usual_names()
+    names.truncate(spans.len())
+    let starts = [span.0 for span in spans]
+    let indptr: Vec<u64> = [0]
+    for s in 0..spans.len() { indptr.push(indptr[s] + spans[s].1 - spans[s].0) }
+    let size = indptr[spans.len()]
+    let data = sales(d, size)
+    for i in 0..size {
+        data[i] = match label {
+            "equal" => 3.0
+            "zeros" => 0.0
+            "minus" => -data[i] - 1.0
+            "tiny" => data[i] * 1e-44
+            "high" => 3e38
+            "limits" => if i % 2 == 0 { 3e38 } else { -3e38 }
+            _ => data[i]
+        }
+    }
+    let p = calibre.Panel.new(move names, PERIODS, move data, move indptr, move starts)?
+    match label {
+        "flagged" => return calibre.Panel.with_censored(move p, [i % 5 == 0 for i in 0..size])?
+        "all-flagged" => return calibre.Panel.with_censored(move p, Vec.filled<bool>(size, true))?
+        _ => {}
+    }
+    p
+}
+
+/// The promise of `Panel.new` that `p` breaks. It reads what the panel holds, so it still sees a check that `Panel.new` lost.
+priv fn panel_fault(p: calibre.Panel) -> str {
+    let n = p.count()
+    let periods = p.periods()
+    if n == 0 || periods == 0 { return "a panel has no series or no period" }
+    if p.series().len() != n || p.starts().len() != n { return "a panel does not have a name and a start for each series" }
+    if repeats(p.series()) { return "a panel has two series with one id" }
+    if !all_finite(p.data()) { return "a panel holds a value that is not finite" }
+    if p.censored() is .Some(flags) && flags.len() != p.data().len() { return "a panel does not have one flag for each value" }
+    // A longer calendar does not fit into the memory of a try.
+    if periods > 10 * PERIODS { return "" }
+    let grid = grid_of(p, periods)
+    for s in 0..n {
+        if grid.view_of()[s * periods..(s + 1) * periods].all({ x => x.is_nan() }) { return "a panel has a series without an observation" }
+    }
+    let known: u64 = 0
+    for x in grid { known += if x.is_nan() { 0 } else { 1 } }
+    if known == p.data().len() { "" } else { "a panel has a series that runs past the calendar" }
+}
+
+/// Values `[S, periods]` of a panel, all NaN when its calendar is shorter.
+fn grid_of(p: calibre.Panel, periods: u64) -> Vec<f32> {
+    match try p.values(0..periods) {
+        .Ok(grid) => grid
+        .Err(_) => Vec.filled<f32>(p.count() * periods, std.f32.NAN)
+    }
+}
+
+/// Value of a series at a period, from the values `[S, T]` of the usual periods. NaN outside its history.
+priv fn value_of(grid: [f32], s: u64, period: u64) -> f32 { if period < PERIODS { grid[s * PERIODS + period] } else { std.f32.NAN } }
+
+/// Number of values of a series up to `origin`, from the values of the usual periods.
+priv fn seen_by(grid: [f32], s: u64, origin: u64) -> u64 {
+    let seen: u64 = 0
+    for t in 0..=origin { seen += if value_of(grid, s, t).is_nan() { 0 } else { 1 } }
+    seen
+}
+
+/// The histories that a function compares with forecasts of the rows of `p`. A user can have them in another order.
+priv fn truth_of(d: Dial, p: calibre.Panel) -> calibre.Panel needs { std.sys.Stdio } fails { calibre.Invalid } {
+    if d.turn("truth-rows", ["reversed"]) == "reversed" { reversed(p)? } else { p.clone() }
+}
+
+/// The same histories, the last series first.
+priv fn reversed(p: calibre.Panel) -> calibre.Panel fails { calibre.Invalid } {
+    let grid = grid_of(p, PERIODS)
+    let names: Vec<str> = []
+    let data: Vec<f32> = []
+    let indptr: Vec<u64> = [0]
+    let starts: Vec<u64> = []
+    for back in 1..=p.count() {
+        let s = p.count() - back
+        names.push(p.series()[s].clone())
+        for t in 0..PERIODS { if !value_of(grid, s, t).is_nan() { data.push(value_of(grid, s, t)) } }
+        indptr.push(data.len())
+        starts.push(p.starts()[s])
+    }
+    calibre.Panel.new(move names, PERIODS, move data, move indptr, move starts)?
+}
+
+/// Why an answer on `truth` is wrong, whatever it holds: the rows are other series than those of `p`.
+priv fn rows_fault(truth: calibre.Panel, p: calibre.Panel) -> str {
+    if truth.series() == p.series() { "" } else { "the truth has its series in another order than the forecasts" }
+}
+
+/// Two attributes of the first `count` usual series.
+priv fn attributes_of(count: u64) -> Vec<calibre.Attribute> {
+    let shops: [str; 3] = ["x", "x", "y"]
+    let kinds: [str; 3] = ["k", "l", "l"]
+    [
+        calibre.Attribute { name: "shop", values: [shops[i].clone() for i in 0..count] },
+        calibre.Attribute { name: "kind", values: [kinds[i].clone() for i in 0..count] },
+    ]
+}
+
+/// The usual tree, or one with fewer groups.
+priv fn tree_of(d: Dial, series: [str]) -> calibre.Hierarchy needs { std.sys.Stdio } fails { calibre.Invalid } {
+    match d.turn("tree", ["flat", "total"]) {
+        "flat" => calibre.Hierarchy.new(series, [])?
+        "total" => calibre.Hierarchy.from_attributes(series, [])?
+        _ => calibre.Hierarchy.from_attributes(series, attributes_of(series.len()))?
+    }
+}
+
+/// Forecasts of the rows `series` at the usual origins, as those of another tool. `Forecasts.new` takes all of these forms.
+priv fn forecasts_of(d: Dial, name: str, series: [str]) -> calibre.Forecasts needs { std.sys.Stdio } fails { calibre.Invalid } {
+    let label = d.turn(name, ["nans", "hole", "row-missing", "inf", "-inf", "high", "limits", "equal", "outside", "max-origin", "row-short", "quantiles"])
+    let names = series.to_vec()
+    if label == "row-short" { let _ = names.try_pop() }
+    let origins = usual_origins()
+    let n = origins.len()
+    match label {
+        "outside" => origins[n - 1] = PERIODS
+        "max-origin" => origins[n - 1] = std.u64.MAX
+        _ => {}
+    }
+    let random = std.rand.seeded(d.salt + 7)
+    let points: Vec<f32> = [(random.below(90)).to_f32() / 10.0 for _ in 0..names.len() * STEPS * n]
+    for i in 0..points.len() {
+        points[i] = match label {
+            "nans" => std.f32.NAN
+            "hole" => if i == points.len() / 2 { std.f32.NAN } else { points[i] }
+            "row-missing" => if i < STEPS * n { std.f32.NAN } else { points[i] }
+            "inf" => if i == points.len() / 2 { std.f32.INFINITY } else { points[i] }
+            "-inf" => if i == points.len() / 2 { std.f32.NEG_INFINITY } else { points[i] }
+            "high" => 3e38
+            "limits" => if i % 2 == 0 { 3e38 } else { -3e38 }
+            "equal" => 3.0
+            _ => points[i]
+        }
+    }
+    if label == "quantiles" { return calibre.Forecasts.new(move names, [points[i / 2] + (i % 2).to_f32() for i in 0..points.len() * 2], STEPS, move origins, [0.1, 0.9])? }
+    calibre.Forecasts.new(move names, move points, STEPS, move origins)?
+}
+
+/// The promise of `Forecasts.new` that `f` breaks.
+priv fn forecasts_fault(f: calibre.Forecasts) -> str {
+    let depth = std.num.max(f.quantiles().len(), 1)
+    if f.count() == 0 || f.horizon() == 0 || f.origins().is_empty() { return "forecasts without a series, a step or an origin are taken" }
+    if f.series().len() != f.count() { return "forecasts without a name for each series are taken" }
+    if f.points().len() != f.count() * f.horizon() * f.origins().len() * depth { return "forecasts of the wrong length are taken" }
+    if repeats(f.series()) { return "forecasts of two series with one name are taken" }
+    if !increasing<u64>(f.origins()) { return "forecasts with origins that are not in strict order are taken" }
+    if !increasing<f64>(f.quantiles()) || !f.quantiles().all({ q => q > 0.0 && q < 1.0 }) { return "quantiles that do not increase between 0 and 1 are taken" }
+    ""
+}
+
+/// Errors of the rows `series` and one step, at the origins before the usual ones. `FitErrors.new` takes all of these forms.
+priv fn errors_of(d: Dial, name: str, series: [str]) -> calibre.FitErrors needs { std.sys.Stdio } fails { calibre.Invalid } {
+    let label = d.turn(name, ["nans", "hole", "row-missing", "equal", "zeros", "row-zeros", "same", "high", "limits", "tiny", "one", "two-steps", "row-short", "reversed"])
+    let names = series.to_vec()
+    match label {
+        "row-short" => { let _ = names.try_pop() }
+        "reversed" => names.reverse()
+        _ => {}
+    }
+    let rows = names.len()
+    let steps: u64 = if label == "two-steps" { 2 } else { 1 }
+    let columns: u64 = if label == "one" { 1 } else { 12 }
+    let random = std.rand.seeded(d.salt + 11)
+    let errors: Vec<f32> = [random.below(80).to_f32() / 10.0 - 4.0 for _ in 0..rows * steps * columns]
+    for i in 0..errors.len() {
+        errors[i] = match label {
+            "nans" => std.f32.NAN
+            "hole" => if i % 5 == 0 { std.f32.NAN } else { errors[i] }
+            "row-missing" => if i < columns { std.f32.NAN } else { errors[i] }
+            "equal" => 2.0
+            "zeros" => 0.0
+            "row-zeros" => if i < columns { 0.0 } else { errors[i] }
+            "same" => (i % columns).to_f32() - 3.0
+            "high" => 3e38
+            "limits" => if i % 2 == 0 { 3e38 } else { -3e38 }
+            "tiny" => errors[i] * 1e-44
+            _ => errors[i]
+        }
+    }
+    calibre.FitErrors.new(move names, move errors, steps, [o for o in 5..5 + columns])?
+}
+
+/// Errors are finite or NaN, also those that come out of a function.
+priv fn error_fault(e: calibre.FitErrors) -> str { if e.errors().any({ x => x.is_infinite() }) { "an infinite error" } else { "" } }
+
+/// True when every value is finite.
+priv fn all_finite(xs: [f32]) -> bool { xs.all({ x => x.is_finite() }) }
+
+/// True when each value is above the one before it.
+priv fn increasing<T: std.Ord>(xs: [T]) -> bool {
+    for i in 1..xs.len() {
+        if xs[i] <= xs[i - 1] { return false }
+    }
+    true
+}
+
+/// True when a name is there twice.
+priv fn repeats(names: [str]) -> bool {
+    let seen: Set<str> = Set.new()
+    for name in names {
+        if !seen.insert(name.clone()) { return true }
+    }
+    false
+}

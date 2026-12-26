@@ -94,7 +94,9 @@ priv fn unit_places(resample: Resample, rows: u64, periods: u64) -> (Vec<u64>, u
         }
         .Time { block_size } => {
             if block_size == 0 || block_size > periods { fail Invalid { reason: "a block needs a period, and at most all of them" } }
-            ([t for t in 0..periods], periods)
+            // Without a row, no period has a cell.
+            let count = if rows == 0 { 0 } else { periods }
+            ([t for t in 0..count], count)
         }
     }
 }

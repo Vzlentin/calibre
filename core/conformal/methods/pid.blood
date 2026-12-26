@@ -21,11 +21,16 @@ pub enum Scorecaster {
 pub struct Scorecast {
     pub model: Scorecaster
     pub window: u64 = 64
+    /// Above `window`, the model never runs, and the bounds come from the mean of the scores.
     pub min_history: u64 = 3
 }
 
 /// A threshold that tracks a quantile, plus the integral of its errors, plus maybe a forecast of the scores. The
 /// steps follow the scale of the scores, so one setting fits all the nodes.
+///
+/// The first threshold waits for a finite quantile. A run is refused when `window` is too short for the lowest level, unless
+/// it has an `empirical_start` or a finite score of a seed that is known at the first origin. While the scale is not finite,
+/// or `ki` times the scale, there is no bound.
 pub struct ConformalPid {
     /// Step of the threshold after a hit or a miss, relative to the scale.
     pub lr: f64 = 0.05
@@ -77,9 +82,14 @@ impl Calibrator<Controller> for ConformalPid {
                 let start = if m.empirical_start { empirical_score(known.ranks, known.level).to_f64() } else { known.quantile(known.level) }
                 if start.is_finite() { now.proportional = start - forecast }
             }
-            if !now.proportional.is_nan() {
-                scale = if m.rolling_scale || now.scale.is_nan() { largest_size(known.ranks) } else { now.scale }
-                if !scale.is_nan() { threshold = now.proportional + integral(now, m, scale) + forecast }
+            if now.proportional.is_finite() {
+                let size = if m.rolling_scale || now.scale.is_nan() { largest_size(known.ranks) } else { now.scale }
+                let gain = m.ki * size
+                // An infinite or a missing scale also gives a gain that is not finite.
+                if gain.is_finite() {
+                    scale = size
+                    threshold = now.proportional + integral(now, m, gain) + forecast
+                }
             }
         }
         now.scales.push(scale)
@@ -97,7 +107,7 @@ impl Calibrator<Controller> for ConformalPid {
 
     fn check(m: Self, levels: [f64], score: Score, law: Option<Law>) -> () fails { Invalid } {
         check_alone(law)?
-        check_single(score)?
+        check_single("ConformalPid", score)?
         if !(m.lr.is_finite() && m.lr >= 0.0 && m.ki.is_finite() && m.ki >= 0.0) { fail Invalid { reason: "lr and ki must be finite and at least 0" } }
         if !is_positive(m.c_sat) { fail Invalid { reason: "c_sat must be finite and above 0" } }
         let .Some(cast) = m.scorecast else { return }
@@ -109,6 +119,19 @@ impl Calibrator<Controller> for ConformalPid {
         }
         if !valid { fail Invalid { reason: "a scorecaster needs a season or a window of at least 1, or a slope limit between 0 and 1" } }
         if cast.min_history < least { fail Invalid { reason: "the scorecaster needs a longer history than min_history" } }
+    }
+
+    /// The conditions are those of the Python calibre.
+    fn check_start(m: Self, levels: [f64], seeded: bool) -> () fails { Invalid } {
+        if m.empirical_start || seeded { return }
+        let (lowest, highest) = (levels[0], levels[0])
+        for level in levels {
+            lowest = std.f64.min(lowest, level)
+            highest = std.f64.max(highest, level)
+        }
+        if smallest_count(lowest) is .Some(count) && count <= m.window { return }
+        let longer = if smallest_count(highest) is .Some(count) { "raise window to at least $count," } else { "no window is long enough, so" }
+        fail Invalid { reason: "ConformalPid can never give a finite bound at the level $highest with a window of ${m.window}: $longer set empirical_start, or give a seed that is known at the first origin" }
     }
 
     // The integral bounds the sum of the errors. Without it, nothing does.
@@ -183,10 +206,10 @@ priv fn largest_size(ranks: Ranks) -> f64 {
     std.f64.max(std.f32.max(std.f32.abs(ranked(ranks, 1)), std.f32.abs(largest_score(ranks))).to_f64(), LEAST_SCALE)
 }
 
-/// The integral of the errors, infinite where the tangent has no value.
-priv fn integral(c: Controller, m: ConformalPid, scale: f64) -> f64 {
+/// The integral of the errors, infinite where the tangent has no value. `gain` is `ki` times the scale.
+priv fn integral(c: Controller, m: ConformalPid, gain: f64) -> f64 {
     if m.ki == 0.0 { return 0.0 }
     let time = c.updates.to_f64() + 1.0
     let angle = c.errors * std.f64.ln(time) / (m.c_sat * time)
-    if std.f64.abs(angle) < std.f64.HALF_PI { m.ki * scale * std.f64.tan(angle) } else { std.f64.copysign(std.f64.INFINITY, angle) }
+    if std.f64.abs(angle) < std.f64.HALF_PI { gain * std.f64.tan(angle) } else { std.f64.copysign(std.f64.INFINITY, angle) }
 }

@@ -33,7 +33,7 @@ impl Calibrator<()> for EnbPi {
 
 priv fn check_shortest(grid: u64, score: Score) fails { Invalid } {
     if !(score is .Asymmetric) { fail Invalid { reason: "this method needs the asymmetric score" } }
-    if grid < 2 { fail Invalid { reason: "an interval needs at least 2 splits of the miss rate" } }
+    check_least("grid", grid, 2)?
 }
 
 /// Shortest interval between two quantiles that are `level` apart. `grid` splits of the miss rate between

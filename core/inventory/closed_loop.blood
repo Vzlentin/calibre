@@ -147,7 +147,7 @@ pub fn rollout_closed_loop<S, M: Calibrator<S>, P: Policy>(
     let count = initial.count()
     if count != forecasts.count { fail Invalid { reason: "the state and the forecasts must have the same series" } }
     let levels = each_level(how.level, count)?
-    check_forecasts(forecasts, how.score)?
+    check_quantiles(forecasts.quantiles, how.score)?
     if !is_increasing(forecasts.origins) { fail Invalid { reason: "the forecast origins must increase strictly" } }
     let origins = forecasts.origins.len()
     let decisions = how.order_steps ?? origins

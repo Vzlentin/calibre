@@ -47,12 +47,13 @@ priv fn Booster.check(b: Booster, x: Table, y: [f32]) fails { Invalid } {
     if !valid { fail Invalid { reason: "a Tweedie power lies between 1 and 2, and a quantile level between 0 and 1" } }
     if b.trees == 0 || b.leaves == 1 || b.min_leaf == 0 { fail Invalid { reason: "a booster needs a tree, 2 leaves and a row in each leaf" } }
     if !is_share(b.row_share) || !is_share(b.column_share) { fail Invalid { reason: "the share of the rows and of the columns must be above 0 and at most 1" } }
-    if !is_positive(b.rate) || !(b.l2 >= 0.0) || !b.l2.is_finite() { fail Invalid { reason: "the rate must be above 0, and l2 at least 0" } }
+    if !is_positive(b.rate) { fail Invalid { reason: "rate is ${b.rate}: it must be finite and above 0" } }
+    if !(b.l2 >= 0.0) || !b.l2.is_finite() { fail Invalid { reason: "l2 is ${b.l2}: it must be finite and at least 0" } }
     if y.is_empty() || x.rows != y.len() { fail Invalid { reason: "a fit needs a target for each row of the table" } }
     if !all_finite(y) { fail Invalid { reason: "targets must be finite" } }
-    if b.loss is .Poisson | .Tweedie { .. } && (y.any({ v => v < 0.0 }) || !y.any({ v => v > 0.0 })) {
-        fail Invalid { reason: "the Poisson and the Tweedie loss need targets of at least 0, and one above 0" }
-    }
+    if !is_log(b.loss) { return }
+    if y.find_index({ v => v < 0.0 }) is .Some(row) { fail Invalid { reason: "the target of the row $row is ${y[row]}, and the ${loss_name(b.loss)} loss needs targets of at least 0" } }
+    if !y.any({ v => v > 0.0 }) { fail Invalid { reason: "every target is 0, and the ${loss_name(b.loss)} loss needs one above 0" } }
 }
 
 /// A share of the columns, in increasing order.
@@ -66,7 +67,7 @@ priv fn draw(columns: [u64], share: f64, seed: u64) -> Vec<u64> {
     drawn
 }
 
-/// Train on a table and the target of each of its rows.
+/// Train on a table and the target of each of its rows. It is refused when the predictions of these rows pass float32.
 pub fn Booster.fit(b: Booster, x: Table, y: [f32]) -> Boosted needs { std.tasks.Tasks } fails { Invalid } {
     b.check(x, y)?
     let start = start_of(b.loss, y)
@@ -88,8 +89,18 @@ pub fn Booster.fit(b: Booster, x: Table, y: [f32]) -> Boosted needs { std.tasks.
         settle_blocks(mut blocks, binned, nodes, values)
         trees.push(move nodes)
     }
-    Boosted { columns: x.columns, log: b.loss is .Poisson | .Tweedie { .. }, start, trees: move trees }
+    let log = is_log(b.loss)
+    for part in blocks {
+        for score in part.scores {
+            if !prediction_of(score, log).is_finite() { fail Invalid { reason: "the predictions grow without limit with a rate of ${b.rate}: lower rate${if b.rate > 1.0 { ", to at most 1" } else { "" }}" } }
+        }
+    }
+    Boosted { columns: x.columns, log, start, trees: move trees }
 }
+
+/// The prediction of a score, which can be a logarithm.
+@inline(always)
+priv fn prediction_of(score: f64, log: bool) -> f32 { (if log { score.exp() } else { score }).to_f32() }
 
 /// Quantile of what the scores miss on the drawn rows of each leaf. Its slopes only say on which side a row is, so they place the
 /// cuts and not the values.
@@ -111,11 +122,12 @@ priv fn Boosted.fill(m: Boosted, x: Table, first: u64, mut out: [f32]) {
     for nodes in m.trees {
         for i in 0..out.len() { scores[i] += descend(nodes) { s => takes_value(s, x.values[s.column.to_u64() * x.rows + first + i]) } }
     }
-    for i in 0..out.len() { out[i] = (if m.log { scores[i].exp() } else { scores[i] }).to_f32() }
+    for i in 0..out.len() { out[i] = prediction_of(scores[i], m.log) }
 }
 
 /// A prediction for each row of a table with the columns of the fit.
-pub fn Boosted.predict(m: Boosted, x: Table) -> Vec<f32> needs { std.tasks.Tasks } requires x.columns == m.columns {
+pub fn Boosted.predict(m: Boosted, x: Table) -> Vec<f32> needs { std.tasks.Tasks } fails { Invalid } {
+    if x.columns != m.columns { fail Invalid { reason: "the table has ${x.columns} columns and the fit had ${m.columns}: give the columns of the fit" } }
     let out = Vec.filled<f32>(x.rows, 0.0)
     std.tasks.par_for_chunks_mut(mut out, 1024) { i, mut part => m.fill(x, i * 1024, mut part) }
     out

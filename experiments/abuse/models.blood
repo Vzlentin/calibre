@@ -1,0 +1,293 @@
+namespace abuse
+
+/// 30 rows of two columns.
+priv fn rows_usual(d: Dial) -> Vec<f32> { sales(d, 60) }
+
+priv fn table_from(d: Dial) -> str needs { std.sys.Stdio } fails { calibre.Invalid } {
+    let columns = d.count("columns", 2, 60)
+    let t = calibre.Table.from_rows(d.reals("values", rows_usual(d)), columns)?
+    if t.columns() == columns { "" } else { "not the number of columns" }
+}
+
+priv fn table_read(name: str, d: Dial) -> str needs { std.sys.Stdio } fails { calibre.Invalid } {
+    let t = calibre.Table.from_rows(rows_usual(d), 2)?
+    match name {
+        "Table.rows" => if t.rows() == 30 { "" } else { "not the number of rows" }
+        "Table.columns" => if t.columns() == 2 { "" } else { "not the number of columns" }
+        _ => if t.column(d.position("c", 2)).len() == 30 { "" } else { "not the number of rows" }
+    }
+}
+
+priv fn booster_of(d: Dial) -> calibre.Booster needs { std.sys.Stdio } {
+    let loss: calibre.Objective = match d.choose("loss", ["Squared", "Poisson", "Tweedie", "Quantile"]) {
+        "Squared" => .Squared
+        "Poisson" => .Poisson
+        "Tweedie" => .Tweedie { power: d.real("power", 1.5) }
+        _ => .Quantile { level: d.real("level", 0.7) }
+    }
+    // A percentage in the place of a share, with a usual number of trees.
+    let fast = d.turn("pace", ["fast"]) == "fast"
+    calibre.Booster {
+        loss, trees: d.count("trees", if fast { 200 } else { 6 }, 50), rate: d.real("rate", if fast { 5.0 } else { 0.3 }), leaves: d.count("leaves", 4, 30), depth: d.count("depth", 3, 30)
+        min_leaf: d.count("min_leaf", 2, 30), row_share: d.real("row_share", 0.8), column_share: d.real("column_share", 0.8), l2: d.real("l2", 0.1), seed: d.salt
+    }
+}
+
+priv fn boost(name: str, d: Dial) -> str needs { std.sys.Stdio, std.tasks.Tasks } fails { calibre.Invalid } {
+    let booster = booster_of(d)
+    let x = calibre.Table.from_rows(d.reals("x", rows_usual(d)), 2)?
+    let y = d.reals("y", sales(d, 30))
+    let model = booster.fit(x, y)?
+    let new = x.clone()
+    if name == "Boosted.predict" {
+        match d.turn("new", ["narrow", "wide", "no-rows"]) {
+            "narrow" => new = calibre.Table.from_rows(rows_usual(d), 1)?
+            "wide" => new = calibre.Table.from_rows(rows_usual(d), 3)?
+            "no-rows" => new = calibre.Table.from_rows([], 2)?
+            _ => {}
+        }
+    }
+    let out = model.predict(new)?
+    if out.len() != new.rows() { return "not one prediction for each row" }
+    if !all_finite(out) { return "finite targets give a prediction that is not finite" }
+    if name == "Booster.fit" && booster.loss is .Squared && booster.rate <= 1.0 && worse_than_mean(y, out) { return "the trees fit their own rows worse than the mean" }
+    ""
+}
+
+/// True when the squared error of the predictions of the rows of a fit is well above that of the mean target.
+priv fn worse_than_mean(y: [f32], out: [f32]) -> bool {
+    let sum: f64 = 0.0
+    for v in y { sum += v.to_f64() }
+    let mean = sum / y.len().to_f64()
+    let plain: f64 = 0.0
+    let fitted: f64 = 0.0
+    for i in 0..y.len() {
+        plain += (y[i].to_f64() - mean) * (y[i].to_f64() - mean)
+        fitted += (y[i].to_f64() - out[i].to_f64()) * (y[i].to_f64() - out[i].to_f64())
+    }
+    fitted > 1.1 * plain + 1e-6 * mean * mean + 1e-9
+}
+
+/// Days since 1970, from 2023 on.
+priv fn days_of(d: Dial, count: u64) -> Vec<i64> needs { std.sys.Stdio } {
+    let label = d.turn("days", ["empty", "one", "repeated", "reversed", "seconds", "milliseconds", "min", "max"])
+    let days: Vec<i64> = [19_400 + i.to_i64() for i in 0..count]
+    let last = count - 1
+    match label {
+        "empty" => days.clear()
+        "one" => days.truncate(1)
+        "repeated" => days[last] = days[last - 1]
+        "reversed" => days.reverse()
+        "seconds" => for x in mut days { x = x * 86_400 }
+        "milliseconds" => for x in mut days { x = x * 86_400_000 }
+        "min" => days[0] = std.i64.MIN
+        "max" => days[last] = std.i64.MAX
+        _ => {}
+    }
+    days
+}
+
+/// The dates and the covariates of `series` series over 44 days: the usual periods, and 4 more.
+priv fn calendar_of(d: Dial, series: u64) -> calibre.Calendar needs { std.sys.Stdio } {
+    calibre.Calendar.new(days_of(d, PERIODS + STEPS)).with_covariates(d.reals("covariates", sales(d, 2 * series * (PERIODS + STEPS))))
+}
+
+/// The last day of the year 9999.
+const LAST_DAY: i64 = 2_932_896
+
+/// A calendar checks nothing itself: the forecaster that reads it does.
+priv fn calendar_tried(name: str, d: Dial) -> str needs { std.sys.Stdio, std.tasks.Tasks } fails { calibre.Invalid } {
+    let days = days_of(d, PERIODS + STEPS)
+    let calendar = calibre.Calendar.new(days.clone())
+    let covariates: Vec<f32> = []
+    if name == "Calendar.with_covariates" {
+        covariates = d.reals("covariates", sales(d, 6 * (PERIODS + STEPS)))
+        calendar = calibre.Calendar.with_covariates(move calendar, covariates.clone())
+    }
+    let g = calibre.GlobalForecaster { calendar: move calendar, features: calibre.Features { lags: [1], dates: [.Week, .Year] } }
+    let out = g.forecast_with<f32>(plain_panel(d)?, usual_origins(), STEPS, 1, { _, y => .Ok([y[0]]) }, { level, x => .Ok(Vec.filled<f32>(x.rows(), level)) })?
+    if !increasing<i64>(days) { return "dates that are not in strict order are taken" }
+    if days[days.len() - 1] > LAST_DAY { return "a date after the year 9999 is taken" }
+    if !all_finite(covariates) { return "a covariate that is not finite is taken" }
+    if covariates.len() % (3 * days.len()) != 0 { return "a covariate without a value for each series and day is taken" }
+    if all_finite(out[0].points()) { "" } else { "a series has no forecast" }
+}
+
+priv fn forecaster_of(d: Dial, move calendar: calibre.Calendar) -> calibre.GlobalForecaster needs { std.sys.Stdio } {
+    let lags: Vec<u64> = match d.turn("lags", ["none", "0", "repeated", "39", "past", "1e9", "max"]) {
+        "none" => []
+        "0" => [0, 1]
+        "repeated" => [1, 1]
+        "39" => [1, 39]
+        "past" => [1, 60]
+        "1e9" => [1, 1_000_000_000]
+        "max" => [1, std.u64.MAX]
+        _ => [1, 7]
+    }
+    let means: Vec<calibre.LagMean> = match d.turn("means", ["none", "0", "repeated", "past", "1e9", "max", "lag-max", "lag-0", "expanding-0"]) {
+        "none" => []
+        "0" => [.Rolling { lag: 1, window: 0 }]
+        "repeated" => [.Expanding { lag: 1 }, .Expanding { lag: 1 }]
+        "past" => [.Rolling { lag: 1, window: 60 }]
+        "1e9" => [.Rolling { lag: 1, window: 1_000_000_000 }]
+        "max" => [.Rolling { lag: 2, window: std.u64.MAX }]
+        "lag-max" => [.Expanding { lag: std.u64.MAX }]
+        "lag-0" => [.Rolling { lag: 0, window: 4 }]
+        "expanding-0" => [.Expanding { lag: 0 }]
+        _ => [.Rolling { lag: 1, window: 4 }, .Expanding { lag: 1 }]
+    }
+    let dates: Vec<calibre.DateFeature> = match d.turn("dates", ["none", "repeated"]) {
+        "none" => []
+        "repeated" => [.Week, .Week]
+        _ => [.Month]
+    }
+    let pools: Option<Vec<Option<u32>>> = match d.turn("pools", ["empty", "short", "nobody", "some", "max"]) {
+        "empty" => .Some([])
+        "short" => .Some([.Some(0), .Some(0)])
+        "nobody" => .Some([.None, .None, .None])
+        "some" => .Some([.Some(0), .None, .Some(1)])
+        "max" => .Some([.Some(std.u32.MAX), .Some(0), .Some(0)])
+        _ => .None
+    }
+    calibre.GlobalForecaster {
+        calendar: move calendar
+        features: calibre.Features { lags: move lags, means: move means, dates: move dates, scaled: d.flag("scaled", false) }
+        refit_every: d.count("refit_every", 4, 16), fit_periods: d.limit("fit_periods", .None), lookback: d.limit("lookback", .None)
+        max_history: d.limit("max_history", .None), drop_missing: d.flag("drop_missing", true), counts: d.flag("counts", false), pools: move pools
+    }
+}
+
+/// What the callbacks of the user do wrong.
+@derive(Copy)
+priv struct Callbacks { fits: u64, refuses: bool, extra: u64, bad: Option<f32>, refuses_table: bool }
+
+priv fn callbacks_of(d: Dial) -> Callbacks needs { std.sys.Stdio } {
+    let (fits, refuses): (u64, bool) = match d.turn("fit", ["no-model", "one-more", "refuses"]) {
+        "no-model" => (0, false)
+        "one-more" => (2, false)
+        "refuses" => (1, true)
+        _ => (1, false)
+    }
+    let label = d.turn("predict", ["short", "long", "nan", "inf", "-inf", "refuses"])
+    let (extra, bad): (u64, Option<f32>) = match label {
+        "short" => (0, .None)
+        "long" => (2, .None)
+        "nan" => (1, .Some(std.f32.NAN))
+        "inf" => (1, .Some(std.f32.INFINITY))
+        "-inf" => (1, .Some(std.f32.NEG_INFINITY))
+        _ => (1, .None)
+    }
+    Callbacks { fits, refuses, extra, bad, refuses_table: label == "refuses" }
+}
+
+/// A regressor that a user can write: the mean target.
+priv fn mean_fit(c: Callbacks, y: [f32]) -> Vec<f32> fails { calibre.Invalid } {
+    if c.refuses { fail calibre.Invalid { reason: "the regressor of the user refuses" } }
+    let sum: f64 = 0.0
+    for v in y { sum += v.to_f64() }
+    Vec.filled<f32>(c.fits, (sum / y.len().to_f64()).to_f32())
+}
+
+priv fn mean_predict(c: Callbacks, level: f32, x: calibre.Table) -> Vec<f32> fails { calibre.Invalid } {
+    if c.refuses_table { fail calibre.Invalid { reason: "the regressor of the user refuses a table" } }
+    let out = Vec.filled<f32>(x.rows() + c.extra - 1, level)
+    if c.bad is .Some(value) && out.len() > 0 { out[0] = value }
+    out
+}
+
+/// The trees that a try gives to a forecaster.
+priv fn few_trees(d: Dial) -> calibre.Booster { calibre.Booster { trees: 4, rate: 0.3, leaves: 4, min_leaf: 2, seed: d.salt } }
+
+/// Two series for a scaled model. The trees learn from `a` that a high value follows a 0, and `b` has its 0 at the first
+/// origin, so its next forecast is above float32.
+priv fn rebounding() -> calibre.Panel fails { calibre.Invalid } {
+    let data: Vec<f32> = [if t % 8 == 3 { 0.0 } else if t % 8 == 4 { 10.0 } else { 5.0 } for t in 0..PERIODS]
+    for t in 0..PERIODS { data.push(if t == FIRST { 0.0 } else { 3.4e38 }) }
+    calibre.Panel.complete(["a", "b"], move data)?
+}
+
+priv fn global(name: str, d: Dial) -> str needs { std.sys.Stdio, std.tasks.Tasks } fails { calibre.Invalid } {
+    let boosted = name != "GlobalForecaster.forecast" && d.choose("regressor", ["mean", "Booster"]) == "Booster"
+    let rebound = d.turn("rebound", ["high"]) == "high"
+    let p = if rebound { rebounding()? } else { panel_of(d, "panel")? }
+    let g = forecaster_of(d, calendar_of(d, p.count()))
+    if rebound { g.features.scaled = true }
+    // A forecast that reads more periods than an origin sees.
+    if d.turn("limits", ["crossed"]) == "crossed" { g.lookback = .Some(12); g.max_history = .Some(10) }
+    // Counts for the fit, and a return in the history after it.
+    let returned = name == "GlobalForecaster.predict_with" && d.turn("returns", ["later"]) == "later"
+    if returned { g.counts = true }
+    if name == "GlobalForecaster.forecast" {
+        let loss: calibre.Objective = match d.choose("loss", ["Squared", "Poisson", "Tweedie"]) {
+            "Squared" => .Squared
+            "Poisson" => .Poisson
+            _ => .Tweedie { power: 1.5 }
+        }
+        let f = g.forecast(p, calibre.Booster { loss, ..few_trees(d) }, d.places("origins", usual_origins(), PERIODS - 1), d.count("horizon", STEPS, STEPS))?
+        return global_fault(g, p, [move f])
+    }
+    let c = callbacks_of(d)
+    let origins = if name == "GlobalForecaster.fit_with" { [] } else { d.places("origins", usual_origins(), PERIODS - 1) }
+    let horizon = if name == "GlobalForecaster.fit_with" { 1 } else { d.count("horizon", STEPS, STEPS) }
+    let models = d.count("models", 1, 1)
+    let trees = few_trees(d)
+    let out: Vec<calibre.Forecasts> = []
+    // The history of the forecasts can be newer than that of the fit.
+    let now = if name == "GlobalForecaster.predict_with" && !rebound { panel_of(d, "now")? } else { p.clone() }
+    if returned { now = calibre.Panel.complete(usual_names(), Vec.filled<f32>(3 * PERIODS, -1.0))? }
+    if name == "GlobalForecaster.forecast_with" {
+        out = if boosted {
+            g.forecast_with<calibre.Boosted>(p, origins, horizon, models, { x, y => (try trees.fit(x, y)).map({ move b => [move b] }) }, { m, x => try m.predict(x) })?
+        } else {
+            g.forecast_with<f32>(p, origins, horizon, models, { _, y => try mean_fit(c, y) }, { level, x => try mean_predict(c, level, x) })?
+        }
+    } else {
+        let at = d.count("origin", FIRST, PERIODS - 1)
+        // A user can keep a fit and change the settings of the forecaster.
+        let later = g.clone()
+        let changed = false
+        if name == "GlobalForecaster.predict_with" {
+            match d.turn("trained", ["late", "other-series"]) {
+                "late" => at = FIRST + 1
+                "other-series" => now = reversed(now)?
+                _ => {}
+            }
+            let label = d.turn("later", ["fewer-lags", "more-lags", "other-lags", "scaled"])
+            changed = label != "usual"
+            match label {
+                "fewer-lags" => later.features.lags = [1]
+                "more-lags" => later.features.lags = [1, 2, 7]
+                "other-lags" => later.features.lags = [2, 3]
+                "scaled" => later.features.scaled = !g.features.scaled
+                _ => {}
+            }
+        }
+        if boosted {
+            let fit = g.fit_with<calibre.Boosted>(p, at, models, { x, y => (try trees.fit(x, y)).map({ move b => [move b] }) })?
+            if name == "GlobalForecaster.fit_with" { return "" }
+            out = later.predict_with(fit, now, origins, horizon, { m, x => try m.predict(x) })?
+        } else {
+            let fit = g.fit_with<f32>(p, at, models, { _, y => try mean_fit(c, y) })?
+            if name == "GlobalForecaster.fit_with" { return if c.fits == models { "" } else { "a fit with another number of models is taken" } }
+            out = later.predict_with(fit, now, origins, horizon, { level, x => try mean_predict(c, level, x) })?
+        }
+        if changed { return "a forecaster with other features uses the fit" }
+    }
+    if out.len() != models { return "not one forecast for each model" }
+    if !boosted && c.fits != models { return "a model of the fit is dropped" }
+    if !boosted && c.extra != 1 { return "a prediction without a row is dropped" }
+    if !boosted && c.bad.is_some() { return "" }
+    global_fault(g, now, out)
+}
+
+/// The promise of a global forecaster that its forecasts from the history `p` break.
+priv fn global_fault(g: calibre.GlobalForecaster, p: calibre.Panel, out: [calibre.Forecasts]) -> str {
+    if g.counts && p.data().any({ x => x < 0.0 }) { return "a negative count is taken" }
+    // A series with less than `lookback` periods has no forecast by contract.
+    if g.lookback is .Some(n) && n > FIRST && (g.max_history ?? n) >= n { return "" }
+    for f in out {
+        if f.points().any({ x => x.is_infinite() }) { return "a finite history gives an infinite forecast" }
+        if f.points().all({ x => x.is_nan() }) { return "no series has a forecast" }
+    }
+    ""
+}

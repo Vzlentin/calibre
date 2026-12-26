@@ -179,7 +179,7 @@ priv fn factor_cholesky(move m: Tiles) -> Cholesky needs { std.tasks.Tasks } fai
     for k in 0..count {
         let top = std.mem.replace(mut m.rows[k], [])
         least = std.f64.min(least, factor_tile(mut top.slice_mut(0, TILE * TILE), limit))
-        if !(least > limit) { fail Invalid { reason: "the covariance of the errors is singular" } }
+        if !(least > limit) { fail Invalid { reason: "the covariance of the errors is singular: give MinTShrink a longer history, or use WlsVar" } }
         let corner = top.view_of()[0..TILE * TILE].to_vec()
         std.tasks.par_for_chunks_mut(mut top.slice_mut(TILE * TILE, top.len()), TILE * TILE) { _, mut tile => solve_lower(corner, mut tile, TILE) }
         let size = TILE * TILE

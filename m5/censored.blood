@@ -12,7 +12,7 @@ priv fn prepare(move sales: Sales) -> Bench needs { std.tasks.Tasks } fails { ca
     let Sales { series, attributes, values } = move sales
     let stockouts = [x == 0.0 for x in values]
     let panel = calibre.Panel.complete(move series, move values)?.with_censored(move stockouts)?
-    let hierarchy = calibre.Hierarchy.from_attributes(panel.series, attributes, levels: levels())?
+    let hierarchy = calibre.Hierarchy.from_attributes(panel.series(), attributes, levels: levels())?
     let truth = hierarchy.aggregate(panel)?
     let forecasts = calibre.forecast(truth, calibre.WindowAverage { window: WINDOW }, [FIRST_ORIGIN + o for o in 0..ORIGINS], 9)?
     Bench { hierarchy: move hierarchy, truth: move truth, forecasts: move forecasts }
@@ -33,7 +33,7 @@ priv fn report(b: Bench, lines: Vec<str>) -> str { "{\n  \"nodes\": ${b.hierarch
 priv fn run_censored(move sales: Sales, out: Option<str>) -> str needs { std.tasks.Tasks, std.sys.Fs } fails { calibre.Invalid, std.sys.IoError } {
     let b = prepare(move sales)?
     let law: Option<calibre.Law> = .Some(calibre.Law {})
-    let pool: Option<calibre.Law> = .Some(calibre.Law { pool: .Some(calibre.Pool { groups: b.hierarchy.level.clone() }) })
+    let pool: Option<calibre.Law> = .Some(calibre.Law { pool: .Some(calibre.Pool { groups: b.hierarchy.level().to_vec() }) })
     let lines: Vec<str> = [
         timed(b, "km_split", calibre.RollingSplit {}, 1, .Signed, law, out)?,
         timed(b, "km_aci", calibre.Aci {}, 1, .Signed, law, out)?,

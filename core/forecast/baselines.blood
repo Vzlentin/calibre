@@ -10,7 +10,9 @@ impl Forecaster for SeasonalNaive {
         for h in 0..ahead.len() { ahead[h] = if n >= m.season { history[n + h % m.season - m.season] } else { std.f32.NAN } }
     }
 
-    fn check(m: Self) -> () fails { Invalid } { check_season(m.season)? }
+    fn check(m: Self) -> () fails { Invalid } { check_least("season", m.season, 1)? }
+
+    fn check_history(m: Self, most: u64) -> () fails { Invalid } { check_most("SeasonalNaive", most, m.season, ", one season: raise max_history, or lower season")? }
 
     /// Consecutive origins that all see a season and new data read one run of the history.
     fn predict_origins(m: Self, history: History, mut block: [f32]) -> () {
@@ -33,10 +35,6 @@ impl Forecaster for SeasonalNaive {
     }
 }
 
-priv fn check_season(season: u64) fails { Invalid } {
-    if season == 0 { fail Invalid { reason: "a season needs at least 1 period" } }
-}
-
 /// The mean of the last `window` values, the same for every step.
 @derive(Copy)
 pub struct WindowAverage {
@@ -53,7 +51,12 @@ impl Forecaster for WindowAverage {
     }
 
     fn check(m: Self) -> () fails { Invalid } {
-        if m.window == 0 || (m.min_samples ?? m.window) > m.window { fail Invalid { reason: "a window needs at least 1 period, and min_samples within it" } }
+        check_least("window", m.window, 1)?
+        if m.min_samples is .Some(least) && least > m.window { fail Invalid { reason: "min_samples is $least and window is ${m.window}: lower min_samples to the window, or raise window" } }
+    }
+
+    fn check_history(m: Self, most: u64) -> () fails { Invalid } {
+        check_most("WindowAverage", most, m.min_samples ?? m.window, ", its min_samples: raise max_history, or lower min_samples")?
     }
 
     /// As in the Python calibre, `max_history` limits the count of `min_samples`, and not the mean.
@@ -77,7 +80,7 @@ priv fn mean_or_zero(xs: [f32]) -> f32 {
     if xs.is_empty() { 0.0 } else { (sum / xs.len().to_f64()).to_f32() }
 }
 
-/// First-order autoregression with an intercept, by least squares. It needs 3 values.
+/// First-order autoregression with an intercept, by least squares. It needs 3 values. A forecast above float32 is refused.
 @derive(Copy)
 pub struct Ar1 {
     /// Largest size of the slope, in (0, 1).
@@ -88,8 +91,12 @@ impl Forecaster for Ar1 {
     fn predict(m: Self, history: [f32], mut ahead: [f32]) { follow_line(history, m.slope_limit, mut ahead, 0, 1) }
 
     fn check(m: Self) -> () fails { Invalid } {
-        if !(m.slope_limit > 0.0 && m.slope_limit < 1.0) { fail Invalid { reason: "a slope limit must be in (0, 1)" } }
+        if !(m.slope_limit > 0.0 && m.slope_limit < 1.0) { fail Invalid { reason: "slope_limit is ${m.slope_limit}: it must be above 0 and below 1" } }
     }
+
+    fn can_overflow(m: Self) -> bool { true }
+
+    fn check_history(m: Self, most: u64) -> () fails { Invalid } { check_most("Ar1", most, 3, ": raise max_history")? }
 
     fn predict_origins(m: Self, history: History, mut block: [f32]) -> () {
         let n = history.origins.len()
@@ -118,7 +125,8 @@ priv fn follow_line(history: [f32], slope_limit: f64, mut out: [f32], at: u64, s
     }
 }
 
-/// ARIMA(1,0,1)(0,1,0) with a constant, fitted at each origin. It needs two seasons and 3 values.
+/// ARIMA(1,0,1)(0,1,0) with a constant, fitted at each origin. It needs two seasons and 3 values. A forecast above float32 is
+/// refused.
 @derive(Copy)
 pub struct SeasonalArima { pub season: u64 }
 
@@ -132,5 +140,14 @@ impl Forecaster for SeasonalArima {
         for h in 0..ahead.len() { ahead[h] = found[h].to_f32() }
     }
 
-    fn check(m: Self) -> () fails { Invalid } { check_season(m.season)? }
+    fn check(m: Self) -> () fails { Invalid } {
+        check_least("season", m.season, 1)?
+        if m.season > (std.u64.MAX - 3) / 2 { fail Invalid { reason: "season is ${m.season}, too large for SeasonalArima: lower it" } }
+    }
+
+    fn can_overflow(m: Self) -> bool { true }
+
+    fn check_history(m: Self, most: u64) -> () fails { Invalid } {
+        check_most("SeasonalArima", most, 2 * m.season + 3, ", two seasons and 3 more: raise max_history, or lower season")?
+    }
 }

@@ -109,13 +109,14 @@ priv fn run_rollout(mut w: Words, mut out: std.bytes.Bytes) fails { calibre.Inva
     let steps = if alone { move points } else { move step_points }
     let horizon = steps.len() / (count * origins.len())
     let decisions = 0..std.num.min(stock.order_steps, origins.len())
-    let forecasts = calibre.Forecasts { points: move steps, count, horizon, origins: move origins }
+    let forecasts = calibre.Forecasts.new(["s$i" for i in 0..count], move steps, horizon, move origins)?
     let stepper = calibre.PolicyStepper.new(move rule, forecasts, bounds, decisions)?
     put_outcome(mut all, calibre.rollout(state, mut stepper, demand, stock.costs)?, true, stock.start_step)
     put(mut out, all)
 }
 
-priv fn run_closed(mut w: Words, mut out: std.bytes.Bytes) needs { std.tasks.Tasks } fails { calibre.Invalid } {
+/// The outcome of a closed loop and its bounds. It reads all the words of the case before the core can refuse it.
+priv fn closed_case(mut w: Words) -> Vec<f32> needs { std.tasks.Tasks } fails { calibre.Invalid } {
     let stock = read_stock(mut w)
     let rule = read_rule(mut w, stock.lead_time)
     let demand = w.reals()
@@ -130,15 +131,21 @@ priv fn run_closed(mut w: Words, mut out: std.bytes.Bytes) needs { std.tasks.Tas
     let score = score_of(s)
     let count = state.count()
     let origins = points.len() / (count * horizon * std.num.max(s.quantiles.len(), 1))
-    let forecasts = calibre.Forecasts { points: move points, count, horizon, origins: [origin + o for o in 0..origins], quantiles: s.quantiles.clone() }
-    let seed = seed_of(move errors, count, horizon, move error_origins)?
+    let forecasts = calibre.Forecasts.new(["s$i" for i in 0..count], move points, horizon, [origin + o for o in 0..origins], s.quantiles.clone())?
+    let seed = seed_of(forecasts, move errors, move error_origins)?
     let start_step = stock.start_step
     let job: Job = .ClosedLoop { state: move state, rule: move rule, forecasts: move forecasts, demand: move demand, stock: move stock, seed: move seed }
-    let .ClosedLoop { result: r } = run_job(job, s, s.levels)? else { return }
+    let .ClosedLoop { result: r } = run_job(job, s, s.levels)? else { return [] }
     let all: Vec<f32> = []
     put_outcome(mut all, r.rollout, false, start_step)
     put_replay(mut all, r.bounds, score)
-    put(mut out, all)
+    all
+}
+
+/// The answer is empty when the core refuses the case.
+priv fn run_closed(mut w: Words, mut out: std.bytes.Bytes) needs { std.tasks.Tasks } {
+    let answer = try { closed_case(mut w)? } catch { calibre.Invalid { .. } => [] }
+    put(mut out, answer)
 }
 
 priv fn read_timeline(mut w: Words) -> calibre.Timeline fails { calibre.Invalid } {
@@ -223,25 +230,25 @@ priv fn run_vn2(mut w: Words, mut out: std.bytes.Bytes) needs { std.tasks.Tasks 
     let rule = read_rule(mut w, stock.lead_time)
     let s = read_settings(mut w)
 
-    let line = calibre.Timeline.new(bottoms.periods, first_order, rule, orders: orders, calibration_origins: calibration_origins, horizon: .Some(horizon))?
+    let line = calibre.Timeline.new(bottoms.periods(), first_order, rule, orders: orders, calibration_origins: calibration_origins, horizon: .Some(horizon))?
     let origins = line.origins()
     let attributes = [calibre.Attribute { name: "a$a", values: ["v${100000 + codes[a * count + i]}" for i in 0..count] } for a in 0..codes.len() / count]
-    let tree = calibre.Hierarchy.from_attributes(bottoms.series, attributes)?
+    let tree = calibre.Hierarchy.from_attributes(bottoms.series(), attributes)?
     let truth = tree.aggregate(bottoms)?
     let models = [calibre.forecast(truth, calibre.WindowAverage { window }, origins, horizon)? for window in windows]
-    let mixed = calibre.combine(models, choice, truth, tree.level)?
-    let errors = calibre.one_step_errors(mixed, truth, choice.fit_origins(truth.periods, line.calibration())?)?
+    let mixed = calibre.combine(models, choice, truth, tree.level())?
+    let errors = calibre.one_step_errors(mixed, truth, choice.fit_origins(truth.periods(), line.calibration())?)?
     let nodes = calibre.reconcile(mixed, calibre.MinTShrink { errors: move errors }, tree)?
     let level = stock.costs.critical_ratio()?
-    let levels = Vec.filled<f64>(nodes.count, level)
+    let levels = Vec.filled<f64>(nodes.count(), level)
     let .Replay { bounds } = run_job(.Replay { forecasts: nodes.clone(), truth: truth.clone(), target: rule.target(), seed: .None }, s, levels)? else { return }
 
     let all: Vec<f32> = []
-    for model in choice.select(models, truth, tree.level)? { all.push(if model is .Some(m) { m.to_f32() } else { -1.0 }) }
-    all.append_move(last_origins(nodes.points, origins.len(), orders))
+    for model in choice.select(models, truth, tree.level())? { all.push(if model is .Some(m) { m.to_f32() } else { -1.0 }) }
+    all.append_move(last_origins(nodes.points(), origins.len(), orders))
     // The orders read column 0.
     for b in 0..count { all.append_move(last_origins(bounds.of(b, .Upper)[0..origins.len()], origins.len(), orders)) }
-    let demand = [if x.is_nan() { 0.0 } else { x } for x in bottoms.values(line.settled())]
+    let demand = [if x.is_nan() { 0.0 } else { x } for x in bottoms.values(line.settled())?]
     let stepper = calibre.PolicyStepper.new(move rule, nodes, bounds, line.decisions())?
     put_outcome(mut all, calibre.rollout(state_of(stock)?, mut stepper, demand, stock.costs)?, true, stock.start_step)
     put(mut out, all)
@@ -251,7 +258,7 @@ priv fn run_vn2(mut w: Words, mut out: std.bytes.Bytes) needs { std.tasks.Tasks 
 pub fn run_inventory(mut w: Words, mut out: std.bytes.Bytes) needs { std.tasks.Tasks } fails { calibre.Invalid } {
     match w.count() {
         0 => run_rollout(mut w, mut out)?
-        1 => run_closed(mut w, mut out)?
+        1 => run_closed(mut w, mut out)
         2 => run_timeline(mut w, mut out)
         3 => run_interval(mut w, mut out)?
         4 => run_vn2(mut w, mut out)?

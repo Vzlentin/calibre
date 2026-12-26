@@ -53,14 +53,16 @@ impl Calibrator<Price> for Bci {
     fn is_saturated(m: Self, now: Price) -> bool { now.lambda >= m.lambda_max }
 
     fn check(m: Self, levels: [f64], score: Score, law: Option<Law>) -> () fails { Invalid } {
-        check_single(score)?
+        check_single("Bci", score, law is .Some(given) && given.censoring is .KaplanMeier)?
         if on_curve(score) && law is .Some(given) && !(given.scale is .Unit) { fail Invalid { reason: "a probability on the quantile curve has no scale" } }
         check_step(m.gamma)?
-        if m.lookahead == 0 || m.grid < 5 { fail Invalid { reason: "the plan needs a lookahead of at least 1 and 5 candidates" } }
+        check_least("lookahead", m.lookahead, 1)?
+        check_least("grid", m.grid, 5)?
+        if m.grid == std.u64.MAX { fail Invalid { reason: "grid is ${m.grid}, too large for Bci: lower it" } }
         if !(m.lambda_max.is_finite() && m.lambda_max > 0.0 && m.lambda_init >= 0.0 && m.lambda_init <= m.lambda_max) {
             fail Invalid { reason: "lambda needs 0 <= lambda_init <= lambda_max, and lambda_max above 0" }
         }
-        if !m.cost_weights.is_empty() { check_per_node(m.cost_weights, levels.len())? }
+        if !m.cost_weights.is_empty() { check_per_node("cost_weights", m.cost_weights, levels.len())? }
     }
 
     @inline(always)

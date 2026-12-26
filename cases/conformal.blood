@@ -227,10 +227,10 @@ priv fn replayed(mut w: Words) -> Vec<f32> needs { std.tasks.Tasks } fails { cal
     let score = score_of(s)
     let names = ["s${1000 + i}" for i in 0..n]
     let truth = flagged(calibre.Panel.new(move names, periods, move data, move indptr, move starts)?, move censored)?
-    let forecasts = calibre.Forecasts { points: move points, count: n, horizon, origins: move origins, quantiles: s.quantiles.clone() }
+    let forecasts = calibre.Forecasts.new(truth.series().to_vec(), move points, horizon, move origins, s.quantiles.clone())?
     let target: calibre.Target = if columns == 0 { .Step } else { .Spans { first, last, columns } }
-    let points = forecasts.points.clone()
-    let seed = seed_of(move errors, n, horizon, move error_origins)?
+    let points = forecasts.points().to_vec()
+    let seed = seed_of(forecasts, move errors, move error_origins)?
     let .Replay { bounds: b } = run_job(.Replay { forecasts: move forecasts, truth: move truth, target, seed: move seed }, s, s.levels)? else { return [] }
 
     let out: Vec<f32> = if b.points.is_empty() { move points } else { b.points.clone() }
@@ -238,9 +238,9 @@ priv fn replayed(mut w: Words) -> Vec<f32> needs { std.tasks.Tasks } fails { cal
     out
 }
 
-/// The errors `[N, H, O]` of a seed, `.None` when there are none.
-priv fn seed_of(move errors: Vec<f32>, count: u64, horizon: u64, move origins: Vec<u64>) -> Option<calibre.FitErrors> fails { calibre.Invalid } {
-    if errors.is_empty() { .None } else { .Some(calibre.FitErrors.new(move errors, count, horizon, move origins)?) }
+/// The errors `[N, H, O]` of a seed for the forecasts `f`, `.None` when there are none.
+priv fn seed_of(f: calibre.Forecasts, move errors: Vec<f32>, move origins: Vec<u64>) -> Option<calibre.FitErrors> fails { calibre.Invalid } {
+    if errors.is_empty() { .None } else { .Some(calibre.FitErrors.new(f.series().to_vec(), move errors, f.horizon(), move origins)?) }
 }
 
 /// The truth, the score, the censoring flags, the threshold, the bounds and the claim.
@@ -317,7 +317,7 @@ priv fn scored(mut w: Words) -> Vec<f32> fails { calibre.Invalid } {
     let tau = w.milli()
     let truths = w.reals()
     let bounds = w.reals()
-    let out = [calibre.pinball(truths[i], bounds[i], tau).to_f32() for i in 0..truths.len()]
+    let out = [calibre.pinball(truths[i], bounds[i], tau)?.to_f32() for i in 0..truths.len()]
     out.push(calibre.pinball_loss(truths, bounds, tau)?.to_f32())
     out
 }

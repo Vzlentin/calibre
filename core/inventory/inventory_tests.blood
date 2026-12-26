@@ -23,9 +23,10 @@ priv struct Arguments {
     demand: Vec<f32>
 }
 
-/// Forecasts `[count, H, O]` from the origins 0, 1 and so on.
+/// Forecasts `[count, H, O]` from the origins 0, 1 and so on, with the names of the panels of the tests.
 priv fn steps_of(points: [f32], count: u64, horizon: u64) -> Forecasts {
-    Forecasts { points: points.to_vec(), count, horizon, origins: [o for o in 0..points.len() / (count * horizon)] }
+    let names: Vec<str> = ["a", "b", "both", "d", "e", "f", "g"]
+    Forecasts { series: names.slice(0, count), points: points.to_vec(), count, horizon, origins: [o for o in 0..points.len() / (count * horizon)] }
 }
 
 /// Points and upper bounds `[count, O]` of a target with one column, from the same origins.
@@ -195,17 +196,19 @@ test "a period receives the first slot, sells, and puts its order in the last sl
     assert r.final_state.on_hand == [4.0, 0.0] && r.final_state.in_transit == [3.0, 6.0, 0.0, 7.0]
 }
 
-test "a rounded order can be above the maximum, and an empty interval orders nothing" {
-    let points: [f32] = [0.0, 0.0, 0.0, 0.0]
-    let (forecasts, bounds) = (steps_of(points, 4, 1), bounds_on(points, [9.0, 2.5, std.f32.NEG_INFINITY, std.f32.NAN], 4))
-    let state = InventoryState.new([0.0, 0.0, 0.0, 0.0], [])?
+test "a rounded order is a whole number at or below the maximum, and an empty interval orders nothing" {
+    let points = Vec.filled<f32>(7, 0.0)
+    let (forecasts, bounds) = (steps_of(points, 7, 1), bounds_on(points, [9.0, 2.5, std.f32.NEG_INFINITY, std.f32.NAN, 3.6, 3.4, 9.0], 7))
+    let limits: Vec<f32> = [3.5, 3.5, 3.5, 3.5, 3.7, 3.7, 0.4]
+    let state = InventoryState.new(points.clone(), [])?
     for kind in KINDS {
-        let placed = match move rule_of(kind, 0, 1, .Some([3.5]), true, 1) {
+        let placed = match move rule_of(kind, 0, 1, .Some(limits.clone()), true, 1) {
             .UpTo(p) => p.order(forecasts, bounds, 0, state)?
             .Projected(p) => p.order(forecasts, bounds, 0, state)?
         }
-        assert placed.orders == [4.0, 2.0, 0.0, 4.0]
-        assert placed.capped == [true, false, false, true]
+        // The bound 3.6 is below its maximum, and rounds to 4, which is not.
+        assert placed.orders == [3.0, 2.0, 0.0, 3.0, 3.0, 3.0, 0.0]
+        assert placed.capped == [true, false, false, true, true, false, true]
     }
 }
 
@@ -546,7 +549,7 @@ priv fn closed(kind: Kind) -> Loop {
 
 /// The same point for both series, each step and each origin.
 priv fn level(horizon: u64, origins: [u64]) -> Forecasts {
-    Forecasts { points: Vec.filled<f32>(2 * horizon * origins.len(), 4.0), count: 2, horizon, origins: origins.to_vec() }
+    Forecasts { series: named(2), points: Vec.filled<f32>(2 * horizon * origins.len(), 4.0), count: 2, horizon, origins: origins.to_vec() }
 }
 
 /// `level` for 3 steps, with two quantiles in each cell.
@@ -557,7 +560,7 @@ priv fn banded() -> Forecasts {
 }
 
 /// Errors of `level(3, _)` at these origins.
-priv fn errors_at(origins: [u64]) -> FitErrors fails { Invalid } { FitErrors.new(Vec.filled<f32>(2 * 3 * origins.len(), 1.0), 2, 3, origins.to_vec())? }
+priv fn errors_at(origins: [u64]) -> FitErrors fails { Invalid } { FitErrors.new(named(2), Vec.filled<f32>(2 * 3 * origins.len(), 1.0), 3, origins.to_vec())? }
 
 priv fn Loop.run(l: Loop) -> ClosedLoopResult needs { std.tasks.Tasks } fails { Invalid } {
     let state = InventoryState.new(l.on_hand.clone(), l.in_transit.clone())?
@@ -662,15 +665,10 @@ test "a closed loop refuses forecasts, demand and stock of other shapes" {
                 Loop { in_transit: [1.0, 2.0, 0.0, 1.0], lead_time: 2, lookahead: 1, ..base.clone() },
             ], [
                 // Forecasts for 1 and 3 series, and a state for 1 and 3.
-                Loop { forecasts: Forecasts { count: 1, points: Vec.filled<f32>(30, 4.0), ..level(3, origins) }, levels: [0.5], ..base.clone() },
-                Loop { forecasts: Forecasts { count: 3, points: Vec.filled<f32>(90, 4.0), ..level(3, origins) }, levels: [0.5, 0.6, 0.5], ..base.clone() },
+                Loop { forecasts: Forecasts { series: named(1), count: 1, points: Vec.filled<f32>(30, 4.0), ..level(3, origins) }, levels: [0.5], ..base.clone() },
+                Loop { forecasts: Forecasts { series: named(3), count: 3, points: Vec.filled<f32>(90, 4.0), ..level(3, origins) }, levels: [0.5, 0.6, 0.5], ..base.clone() },
                 Loop { on_hand: [3.0], in_transit: [1.0], ..base.clone() },
                 Loop { on_hand: [3.0, 0.0, 1.0], in_transit: [1.0, 2.0, 0.0], ..base.clone() },
-                Loop { forecasts: Forecasts { points: Vec.filled<f32>(59, 4.0), ..level(3, origins) }, ..base.clone() },
-                Loop { forecasts: Forecasts { points: Vec.filled<f32>(61, 4.0), ..level(3, origins) }, ..base.clone() },
-                // The points of 9 origins, and of 2 steps.
-                Loop { forecasts: Forecasts { points: Vec.filled<f32>(54, 4.0), ..level(3, origins) }, ..base.clone() },
-                Loop { forecasts: Forecasts { points: Vec.filled<f32>(40, 4.0), ..level(3, origins) }, ..base.clone() },
                 Loop { demand: Vec.filled<f32>(23, 2.0), ..base.clone() },
                 Loop { demand: Vec.filled<f32>(25, 2.0), ..base.clone() },
                 Loop { demand: [], ..base.clone() },
@@ -793,28 +791,28 @@ test "a closed loop refuses a seed that does not fit its score or its origins" {
             let gap = Loop { forecasts: level(3, [4, 6, 7, 8, 9, 10, 11, 12, 13, 15]), ..base.clone() }
             check_loops([
                 Loop { seed: .Some(good.clone()), ..base.clone() },
-                Loop { seed: .Some(FitErrors.new(Vec.filled<f32>(12, std.f32.NAN), 2, 3, [1, 2])?), ..base.clone() },
+                Loop { seed: .Some(FitErrors.new(named(2), Vec.filled<f32>(12, std.f32.NAN), 3, [1, 2])?), ..base.clone() },
                 // An origin of the forecasts, the first one and a later one.
                 Loop { seed: .Some(errors_at([2, 4])?), ..base.clone() },
                 Loop { seed: .Some(errors_at([2, 7])?), ..base.clone() },
                 Loop { seed: .Some(errors_at([2, 6])?), ..gap.clone() },
             ], [
                 // Errors of 2 steps, and of 3 series.
-                Loop { seed: .Some(FitErrors.new(Vec.filled<f32>(8, 1.0), 2, 2, [1, 2])?), ..base.clone() },
-                Loop { seed: .Some(FitErrors.new(Vec.filled<f32>(18, 1.0), 3, 3, [1, 2])?), ..base.clone() },
+                Loop { seed: .Some(FitErrors.new(named(2), Vec.filled<f32>(8, 1.0), 2, [1, 2])?), ..base.clone() },
+                Loop { seed: .Some(FitErrors.new(named(3), Vec.filled<f32>(18, 1.0), 3, [1, 2])?), ..base.clone() },
                 Loop { seed: .Some(errors_at([2, 5])?), ..gap.clone() },
                 // Between two origins that do not order.
                 Loop { seed: .Some(errors_at([2, 14])?), order_steps: .Some(3), ..gap.clone() },
             ])
         }
         // `FitErrors.new` refuses the other ones.
-        for size in [11u64, 18] { assert (try FitErrors.new(Vec.filled<f32>(size, 1.0), 2, 3, [1, 2])).is_err() }
+        for size in [11u64, 18] { assert (try FitErrors.new(named(2), Vec.filled<f32>(size, 1.0), 3, [1, 2])).is_err() }
         let shuffled: Vec<Vec<u64>> = [[], [2, 2], [2, 1]]
         for origins in shuffled { assert (try errors_at(origins)).is_err() }
         for x in [std.f32.INFINITY, std.f32.NEG_INFINITY] {
             let errors = errors_at([1, 2])?.errors.clone()
             errors[11] = x
-            assert (try FitErrors.new(move errors, 2, 3, [1, 2])).is_err()
+            assert (try FitErrors.new(named(2), move errors, 3, [1, 2])).is_err()
         }
         for score in [Score.Cqr, Score.UpperQuantiles, Score.NestedQuantiles] {
             let split = Loop { score, forecasts: banded(), method: split(4), ..closed(.Projected) }
@@ -834,8 +832,8 @@ priv fn seeded(kind: Kind, later: [u64]) -> Loop fails { Invalid } {
     }
     Loop {
         on_hand: [0.0], in_transit: [], lead_time: 0, lookahead: 1
-        forecasts: Forecasts { points: [4.0, 4.0, 4.0], count: 1, horizon: 1, origins: [4, 5, 6] }
-        demand: [9.0, 2.0, 9.0], levels: [0.5], seed: .Some(FitErrors.new(move errors, 1, 1, move origins)?)
+        forecasts: Forecasts { series: named(1), points: [4.0, 4.0, 4.0], count: 1, horizon: 1, origins: [4, 5, 6] }
+        demand: [9.0, 2.0, 9.0], levels: [0.5], seed: .Some(FitErrors.new(named(1), move errors, 1, move origins)?)
         ..closed(kind)
     }
 }

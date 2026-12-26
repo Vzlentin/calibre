@@ -2,7 +2,13 @@ namespace calibre
 
 /// Pinball loss of an upper bound: a unit of truth above the bound costs `level`, and a unit below it costs
 /// `1 - level`. The quantile at this level has the lowest mean loss. NaN without one of the two.
-pub fn pinball(truth: f32, bound: f32, level: f64) -> f64 {
+pub fn pinball(truth: f32, bound: f32, level: f64) -> f64 fails { Invalid } {
+    check_level(level)?
+    tilted_gap(truth, bound, level)
+}
+
+@inline(always)
+priv fn tilted_gap(truth: f32, bound: f32, level: f64) -> f64 {
     let gap = truth.to_f64() - bound.to_f64()
     if gap > 0.0 { level * gap } else { (level - 1.0) * gap }
 }
@@ -15,7 +21,7 @@ pub fn pinball_loss(truths: [f32], bounds: [f32], level: f64) -> f64 fails { Inv
     let count: u64 = 0
     for i in 0..truths.len() {
         if truths[i].is_finite() && bounds[i].is_finite() {
-            sum += pinball(truths[i], bounds[i], level)
+            sum += tilted_gap(truths[i], bounds[i], level)
             count += 1
         }
     }

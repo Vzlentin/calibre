@@ -1,0 +1,340 @@
+// The reasons of the models: those of one series, the global ones and the trees.
+namespace cases
+
+/// One series that sells 1, 2, 3 and so on.
+priv fn climbing(periods: u64) -> calibre.Panel fails { calibre.Invalid } { lone([(t + 1).to_f32() for t in 0..periods])? }
+
+test "a setting of a model that makes no sense is named, with its value and its rule" {
+    provide { std.tasks.PoolTasks } {
+        let p = climbing(4)?
+        refused(try calibre.forecast(p, calibre.SeasonalNaive { season: 0 }, [3], 1), "season is 0: it must be at least 1")
+        refused(try calibre.forecast(p, calibre.SeasonalArima { season: 0 }, [3], 1), "season is 0: it must be at least 1")
+        refused(try calibre.forecast(p, calibre.WindowAverage { window: 0 }, [3], 1), "window is 0: it must be at least 1")
+        refused(try calibre.forecast(p, calibre.WindowAverage { window: 4, min_samples: .Some(5) }, [3], 1), "min_samples is 5 and window is 4: lower min_samples to the window, or raise window")
+        refused(try calibre.forecast(p, calibre.Ar1 { slope_limit: 1.5 }, [3], 1), "slope_limit is 1.5: it must be above 0 and below 1")
+        refused(try calibre.forecast(p, calibre.SeasonalNaive { season: 1 }, [3], 0), "horizon is 0: it must be at least 1")
+    }
+}
+
+/// Check that a model needs `least` values: one fewer is refused for the reason `want`, and `least` gives a forecast.
+priv fn needs_values<M: calibre.Forecaster>(m: M, least: u64, want: str) needs { std.tasks.Tasks, std.test.Asserts } fails { calibre.Invalid } {
+    let p = climbing(12)?
+    refused(try calibre.forecast(p, m, [11], 1, max_history: .Some(least - 1)), want)
+    assert calibre.forecast(p, m, [11], 1, max_history: .Some(least))?.points()[0].is_finite()
+}
+
+test "a max_history below what a model needs is refused, with the smallest one that works" {
+    provide { std.tasks.PoolTasks } {
+        needs_values(calibre.SeasonalNaive { season: 4 }, 4, "max_history is 3 and SeasonalNaive needs 4 values, one season: raise max_history, or lower season")?
+        // Without min_samples, it is the window.
+        needs_values(calibre.WindowAverage { window: 4 }, 4, "max_history is 3 and WindowAverage needs 4 values, its min_samples: raise max_history, or lower min_samples")?
+        needs_values(calibre.WindowAverage { window: 4, min_samples: .Some(2) }, 2, "max_history is 1 and WindowAverage needs 2 values, its min_samples: raise max_history, or lower min_samples")?
+        needs_values(calibre.Ar1 { slope_limit: 0.9 }, 3, "max_history is 2 and Ar1 needs 3 values: raise max_history")?
+        needs_values(calibre.SeasonalArima { season: 2 }, 7, "max_history is 6 and SeasonalArima needs 7 values, two seasons and 3 more: raise max_history, or lower season")?
+
+        let p = climbing(12)?
+        let set = calibre.BootstrapEnsemble { learner: .Mean, lags: 2, estimators: 5, max_estimators: 40 }
+        let want = "max_history is 3 and BootstrapEnsemble needs 4 values, its lags and 2 more: raise max_history, or lower lags"
+        refused(try set.draw(p, [11], 1, max_history: .Some(3)), want)
+        refused(try set.forecast(p, [11], [], max_history: .Some(3)), want)
+        assert set.forecast(p, [11], set.draw(p, [11], 1, max_history: .Some(4))?, max_history: .Some(4))?.points.points()[0].is_finite()
+    }
+}
+
+test "a count that no sum can hold is refused" {
+    provide { std.tasks.PoolTasks } {
+        let p = climbing(6)?
+        refused(try calibre.forecast(p, calibre.SeasonalArima { season: MOST }, [5], 1), "season is 18446744073709551615, too large for SeasonalArima: lower it")
+        let set = calibre.BootstrapEnsemble { learner: .Mean, lags: 1, estimators: 20, max_estimators: MOST }
+        refused(try set.draw(p, [5], 0), "max_estimators is 18446744073709551615, too large for bags of 5 rows: lower it")
+        refused(try set.forecast(p, [5], []), "max_estimators is 18446744073709551615, too large for bags of 5 rows: lower it")
+        refused(try reading([1]).forecast_with<f32>(p, [4, 5], 1, MOST, { _, _ => .Ok([1.0]) }, { _, x => .Ok(Vec.filled<f32>(x.rows(), 1.0)) }), "models is 18446744073709551615, too large for 1 series, 1 steps and 2 origins: lower it")
+        refused(try rows_seen(reading([MOST]), p, [5]), "the lag 18446744073709551615 is too large: lower it")
+        let mean = calibre.GlobalForecaster { features: calibre.Features { means: [.Rolling { lag: 2, window: MOST }] }, ..reading([]) }
+        refused(try rows_seen(mean, p, [5]), "the window 18446744073709551615 of a rolling mean is too large: lower it")
+    }
+}
+
+test "a forecast above float32 names its series, its origin and its step" {
+    provide { std.tasks.PoolTasks } {
+        let p = calibre.Panel.complete(["a", "b"], [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 0.6e38, 1.2e38, 1.8e38, 2.4e38, 3.0e38, 3.3e38])?
+        let want = "the forecast of series b at the origin 4 and the step 1 is too large for float32: give the values in a larger unit"
+        refused(try calibre.forecast(p, calibre.SeasonalArima { season: 1 }, [4, 5], 2), want)
+        refused(try calibre.forecast(p, calibre.Ar1 { slope_limit: 0.99 }, [4, 5], 2), want)
+        // An infinite forecast of a user's model stays.
+        assert calibre.forecast(climbing(2)?, Level { value: INF }, [1], 1)?.points() == [INF]
+    }
+}
+
+test "a bootstrap ensemble refuses a forecast above float32, and an error above it is unknown" {
+    provide { std.tasks.PoolTasks } {
+        let line = calibre.BootstrapEnsemble { learner: .Linear, lags: 1, estimators: 20, max_estimators: 80 }
+        let steep = lone([1e38, 1.5e38, 2e38, 2.5e38, 3e38, 3.4e38])?
+        refused(try line.forecast(steep, [5], line.draw(steep, [5], 0)?), "the forecast of series a at the origin 5 and the step 1 is too large for float32: give the values in a larger unit")
+
+        // The bags without the one high value forecast -3e38, so its error is 6e38.
+        let mean = calibre.BootstrapEnsemble { learner: .Mean, ..line }
+        let jump = lone([-3e38, -3e38, -3e38, -3e38, -3e38, 3e38, -3e38])?
+        let .Some(e) = mean.forecast(jump, [6], mean.draw(jump, [6], 0)?)?.errors else { fail calibre.Invalid { reason: "the series is not fitted" } }
+        let errors = e.errors().to_vec()
+        for r in 0..errors.len() { assert if r == 4 { errors[r].is_nan() } else { errors[r].is_finite() } }
+        assert calibre.FitErrors.new(["a"], move errors, 1, e.origins().to_vec())?.origins() == [0, 1, 2, 3, 4, 5]
+    }
+}
+
+// Global models.
+
+/// A global model with these lags, on a calendar of 8 days. It keeps only the rows that have every lag.
+priv fn reading(lags: [u64]) -> calibre.GlobalForecaster {
+    calibre.GlobalForecaster { calendar: calibre.Calendar.new([d for d in 0..8i64]), features: calibre.Features { lags: lags.to_vec() }, drop_missing: true }
+}
+
+/// Forecasts of one step that are the number of rows of the fit.
+priv fn rows_seen(g: calibre.GlobalForecaster, sales: calibre.Panel, origins: [u64]) -> Vec<f32> needs { std.tasks.Tasks } fails { calibre.Invalid } { rows_of_fit(g, sales, origins)? }
+
+/// A fit whose only model is the number of its rows.
+priv fn fitted(g: calibre.GlobalForecaster, sales: calibre.Panel, origin: u64) -> calibre.GlobalFit<f32> needs { std.tasks.Tasks } fails { calibre.Invalid } {
+    g.fit_with<f32>(sales, origin, 1, { x, _ => .Ok([x.rows().to_f32()]) })?
+}
+
+/// Forecasts of a fit, for one step after the origin 5.
+priv fn predicted(g: calibre.GlobalForecaster, fit: calibre.GlobalFit<f32>, sales: calibre.Panel) -> Vec<f32> needs { std.tasks.Tasks } fails { calibre.Invalid } {
+    g.predict_with(fit, sales, [5], 1, { rows, x => .Ok(Vec.filled<f32>(x.rows(), rows)) })?[0].points().to_vec()
+}
+
+test "a fit without a training row at any origin is refused, with the longest lag and history" {
+    provide { std.tasks.PoolTasks } {
+        let p = climbing(6)?
+        let g = reading([1, 52])
+        let want = "no fit has a training row, because the features read 52 periods back and the longest history of a fit has 6 values: set drop_missing to false, or use shorter lags"
+        refused(try rows_seen(g, p, [4, 5]), want)
+        refused(try fitted(g, p, 5), want)
+        // What the reason proposes works.
+        assert rows_seen(calibre.GlobalForecaster { drop_missing: false, ..g.clone() }, p, [5])? == [6.0]
+        assert rows_seen(reading([1, 5]), p, [5])? == [1.0]
+        // Both limits shorten the history of a fit.
+        let short = "no fit has a training row, because the features read 2 periods back and the longest history of a fit has 2 values: set drop_missing to false, or use shorter lags"
+        refused(try rows_seen(calibre.GlobalForecaster { fit_periods: .Some(2), ..reading([2]) }, p, [4, 5]), short)
+        refused(try rows_seen(calibre.GlobalForecaster { max_history: .Some(2), ..reading([2]) }, p, [4, 5]), short)
+    }
+}
+
+test "a fit without a training row at the first origin still forecasts at the later ones" {
+    provide { std.tasks.PoolTasks } {
+        // The origins see 2, 3 and 5 values, and the first two values of the series have no lag of 2.
+        assert same(rows_seen(reading([2]), climbing(6)?, [1, 2, 4])?, [NAN, 1.0, 3.0])
+        // The pool of the short series never has a row, and the other pool does.
+        let p = calibre.Panel.new(["a", "b"], 6, [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0], [0, 6, 8], [0, 4])?
+        let pools = calibre.GlobalForecaster { pools: .Some([.Some(0), .Some(1)]), ..reading([2]) }
+        assert same(rows_seen(pools, p, [4, 5])?, [3.0, 4.0, NAN, NAN])
+        assert same(predicted(pools, fitted(pools, p, 5)?, p)?, [4.0, NAN])
+        // The first series has rows and ends before the origin, and the second one has no row: a fit without a forecast.
+        let ended = calibre.Panel.new(["a", "b"], 6, [1.0, 2.0, 3.0, 4.0, 7.0], [0, 4, 5], [0, 5])?
+        assert same(rows_seen(pools, ended, [5])?, [NAN, NAN])
+    }
+}
+
+test "a lookback above max_history is refused, and an equal one is not" {
+    provide { std.tasks.PoolTasks } {
+        let g = calibre.GlobalForecaster { max_history: .Some(3), ..reading([1]) }
+        refused(try rows_seen(calibre.GlobalForecaster { lookback: .Some(4), ..g.clone() }, climbing(6)?, [5]), "lookback is 4 and max_history is 3, so no series ever has enough values: lower lookback, or raise max_history")
+        assert rows_seen(calibre.GlobalForecaster { lookback: .Some(3), ..g.clone() }, climbing(6)?, [5])? == [2.0]
+    }
+}
+
+/// Forecasts of three series for 3 models, where `fit` gives `models` of them and `predict` gives `values`.
+priv fn counted(models: u64, values: u64) -> Vec<calibre.Forecasts> needs { std.tasks.Tasks } fails { calibre.Invalid } {
+    let sales = calibre.Panel.complete(["a", "b", "c"], [i.to_f32() for i in 0..18u64])?
+    reading([1]).forecast_with<f32>(sales, [5], 2, 3, { _, _ => .Ok(Vec.filled<f32>(models, 1.0)) }, { _, _ => .Ok(Vec.filled<f32>(values, 1.0)) })?
+}
+
+test "a callback that returns another count is refused, with both counts" {
+    provide { std.tasks.PoolTasks } {
+        assert counted(3, 3)?.len() == 3
+        for models in [2u64, 4] { refused(try counted(models, 3), "fit returned $models models at the origin 5 and models is 3: return one for each") }
+        for values in [2u64, 4] { refused(try counted(3, values), "predict returned $values values at the origin 5 for a table of 3 rows: return one per row") }
+        // The same for a fit that is kept.
+        let sales = calibre.Panel.complete(["a", "b", "c"], [i.to_f32() for i in 0..18u64])?
+        let g = reading([1])
+        refused(try g.fit_with<f32>(sales, 5, 3, { _, _ => .Ok([1.0, 2.0]) }), "fit returned 2 models at the origin 5 and models is 3: return one for each")
+        refused(try g.predict_with(fitted(g, sales, 5)?, sales, [5], 1, { _, _ => .Ok([1.0, 2.0]) }), "predict returned 2 values at the origin 5 for a table of 3 rows: return one per row")
+    }
+}
+
+test "a predict that refuses its table gives the reason of the call" {
+    provide { std.tasks.PoolTasks } {
+        let p = climbing(6)?
+        // Trees that learned from one lag get a table with two.
+        let trees = calibre.Booster { trees: 1, min_leaf: 1 }.fit(calibre.Table.from_rows([1.0, 2.0], 1)?, [1.0, 2.0])?
+        let want = "the table has 2 columns and the fit had 1: give the columns of the fit"
+        refused(try reading([1, 2]).forecast_with<f32>(p, [5], 1, 1, { _, _ => .Ok([1.0]) }, { _, x => try trees.predict(x) }), want)
+        let fit = fitted(reading([1, 2]), p, 5)?
+        refused(try reading([1, 2]).predict_with(fit, p, [5], 1, { _, x => try trees.predict(x) }), want)
+    }
+}
+
+/// The refusal of a forecast with a fit on the lag 1, for a forecaster with these features.
+priv fn after_lag_one(features: calibre.Features, covariates: [f32]) -> str needs { std.tasks.Tasks } fails { calibre.Invalid } {
+    let p = climbing(6)?
+    let calendar = calibre.Calendar.new([d for d in 0..8i64]).with_covariates(covariates.to_vec())
+    let other = calibre.GlobalForecaster { calendar: move calendar, features: calibre.Features { lags: features.lags.clone(), means: features.means.clone(), dates: features.dates.clone() } }
+    reason_of(try predicted(other, fitted(reading([1]), p, 5)?, p))
+}
+
+test "each kind of feature has words for the reason" {
+    provide { std.tasks.PoolTasks } {
+        let rest = "forecast with the features of the fit"
+        assert after_lag_one(calibre.Features { means: [.Rolling { lag: 1, window: 3 }] }, [])? == "the fit has the lag 1 where this forecaster has the mean of 3 values from the lag 1 back: $rest"
+        assert after_lag_one(calibre.Features { means: [.Expanding { lag: 2 }] }, [])? == "the fit has the lag 1 where this forecaster has the mean of every value from the lag 2 back: $rest"
+        assert after_lag_one(calibre.Features { dates: [.Week] }, [])? == "the fit has the lag 1 where this forecaster has the DateFeature.Week: $rest"
+        assert after_lag_one(calibre.Features {}, Vec.filled<f32>(8, 1.0))? == "the fit has the lag 1 where this forecaster has a covariate: $rest"
+    }
+}
+
+test "a fit forecasts with the features that it learned from" {
+    provide { std.tasks.PoolTasks } {
+        let p = climbing(6)?
+        let fit = fitted(reading([1, 2]), p, 5)?
+        assert predicted(reading([1, 2]), fit, p)? == [4.0]
+        // The other settings can change between a fit and its forecasts.
+        assert predicted(calibre.GlobalForecaster { lookback: .Some(3), ..reading([1, 2]) }, fit, p)? == [4.0]
+        refused(try predicted(reading([1, 4]), fit, p), "the fit has the lag 2 where this forecaster has the lag 4: forecast with the features of the fit")
+        refused(try predicted(reading([1, 2, 3]), fit, p), "the fit has 2 features and this forecaster has 3: forecast with the features of the fit")
+        let scaled = calibre.GlobalForecaster { features: calibre.Features { lags: [1, 2], scaled: true }, ..reading([]) }
+        refused(try predicted(scaled, fit, p), "the fit has scaled: false and this forecaster has scaled: true: forecast with the features of the fit")
+    }
+}
+
+test "a negative count is refused in the history of a fit and in that of a forecast" {
+    provide { std.tasks.PoolTasks } {
+        let g = calibre.GlobalForecaster { counts: true, ..reading([1]) }
+        let good = climbing(6)?
+        let bad = lone([1.0, 2.0, 3.0, 4.0, 5.0, -6.0])?
+        let want = "the value of series a at the period 5 is -6.0, and a count is at least 0: correct it, or set counts to false"
+        refused(try rows_seen(g, bad, [5]), want)
+        refused(try fitted(g, bad, 5), want)
+        refused(try predicted(g, fitted(g, good, 5)?, bad), want)
+        assert predicted(reading([1]), fitted(reading([1]), good, 5)?, bad)? == [5.0]
+    }
+}
+
+test "a day after the year 9999 is refused, such as a time in seconds" {
+    provide { std.tasks.PoolTasks } {
+        let p = climbing(6)?
+        // 9999-12-31 is the day 2932896.
+        let last: i64 = 2_932_896
+        let near_end = calibre.GlobalForecaster { calendar: calibre.Calendar.new([last - 7 + d for d in 0..8i64]), features: calibre.Features { dates: [.Year, .Week] } }
+        assert rows_seen(near_end, p, [5])? == [6.0]
+        let after = calibre.GlobalForecaster { calendar: calibre.Calendar.new([last - 6 + d for d in 0..8i64]), ..near_end.clone() }
+        refused(try rows_seen(after, p, [5]), "the calendar has the day 2932897, after the year 9999: give days since 1970-01-01, and not seconds")
+        // Milliseconds are past what the standard library can read, too.
+        for (first, shown) in [(1_672_531_200i64, "1672531200"), (1_672_531_200_000i64, "1672531200000")] {
+            let seconds = calibre.GlobalForecaster { calendar: calibre.Calendar.new([first + 86_400 * d for d in 0..8i64]), ..near_end.clone() }
+            refused(try rows_seen(seconds, p, [5]), "the calendar has the day $shown, after the year 9999: give days since 1970-01-01, and not seconds")
+        }
+    }
+}
+
+test "a calendar that is too short says how many days it has, and a covariate how many values" {
+    provide { std.tasks.PoolTasks } {
+        let p = climbing(6)?
+        let g = reading([1])
+        // The day 7 is the last one, 2 periods after the origin 5.
+        refused(try g.forecast_with<f32>(p, [4, 5], 3, 1, { _, _ => .Ok([1.0]) }, { _, x => .Ok(Vec.filled<f32>(x.rows(), 1.0)) }), "horizon is 3 and the calendar has days for 2 periods after the origin 5: add days, or lower horizon")
+        refused(try g.forecast_with<f32>(p, [4, 5], MOST, 1, { _, _ => .Ok([1.0]) }, { _, x => .Ok(Vec.filled<f32>(x.rows(), 1.0)) }), "horizon is 18446744073709551615 and the calendar has days for 2 periods after the origin 5: add days, or lower horizon")
+        refused(try g.forecast_with<f32>(p, [4, 5], 0, 1, { _, _ => .Ok([1.0]) }, { _, x => .Ok(Vec.filled<f32>(x.rows(), 1.0)) }), "horizon is 0: it must be at least 1")
+        let short = calibre.GlobalForecaster { calendar: calibre.Calendar.new([0, 1, 2, 3, 4]), ..g.clone() }
+        refused(try rows_seen(short, p, [4]), "the calendar has 5 days and the panel has 6 periods: add the missing days")
+        // Two series, and 8 days each.
+        let covered = calibre.GlobalForecaster { calendar: calibre.Calendar.new([d for d in 0..8i64]).with_covariates(Vec.filled<f32>(24, 1.0)), ..g.clone() }
+        refused(try rows_seen(covered, two([i.to_f32() for i in 0..12u64])?, [5]), "the covariates have 24 values and each one needs 2 x 8, for series x days")
+    }
+}
+
+test "a global model refuses a scaled forecast above float32" {
+    provide { std.tasks.PoolTasks } {
+        // The trees learn a rebound after a 0 from a, and the last value of b is 0.
+        let data: Vec<f32> = [if t == 9 { 0.0 } else if t == 10 { 10.0 } else { 5.0 } for t in 0..20u64]
+        for t in 0..20u64 { data.push(if t == 19 { 0.0 } else { 3.4e38 }) }
+        let p = two(data)?
+        let g = calibre.GlobalForecaster { calendar: calibre.Calendar.new([d for d in 0..30i64]), features: calibre.Features { lags: [1], scaled: true } }
+        let trees = calibre.Booster { trees: 50, rate: 0.5, min_leaf: 1 }
+        let want = "the forecast of series b at the origin 19 and the step 1 is too large for float32: give the values in a larger unit"
+        refused(try g.forecast(p, trees, [19], 3), want)
+        refused(try g.forecast_with<calibre.Boosted>(p, [19], 3, 1, { x, y => (try trees.fit(x, y)).map({ move b => [move b] }) }, { m, x => try m.predict(x) }), want)
+    }
+}
+
+test "a global model refuses an infinite prediction of its trees, also when the sales are not scaled" {
+    provide { std.tasks.PoolTasks } {
+        // Each covariate adds 3e38 to the sales. The fit never sees both, and the period 6 has both.
+        let covariates: Vec<f32> = [0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0]
+        let sales = lone([0.0, 3e38, 3e38, 0.0, 3e38, 3e38])?
+        let g = calibre.GlobalForecaster { calendar: calibre.Calendar.new([d for d in 0..8i64]).with_covariates(move covariates), features: calibre.Features {} }
+        let trees = calibre.Booster { trees: 100, rate: 0.5, leaves: 2, min_leaf: 1 }
+        let want = "the forecast of series a at the origin 5 and the step 1 is too large for float32: give the values in a larger unit"
+        refused(try g.forecast(sales, trees, [5], 2), want)
+        refused(try g.forecast_with<calibre.Boosted>(sales, [5], 2, 1, { x, y => (try trees.fit(x, y)).map({ move b => [move b] }) }, { m, x => try m.predict(x) }), want)
+        let fit = g.fit_with<calibre.Boosted>(sales, 5, 1, { x, y => (try trees.fit(x, y)).map({ move b => [move b] }) })?
+        refused(try g.predict_with(fit, sales, [5], 2, { m, x => try m.predict(x) }), want)
+    }
+}
+
+test "an infinite prediction of a user's regressor is refused, and NaN is no forecast" {
+    provide { std.tasks.PoolTasks } {
+        let sales = climbing(6)?
+        for value in [INF, -INF] {
+            refused(try reading([1]).forecast_with<f32>(sales, [5], 1, 1, { _, _ => .Ok([1.0]) }, { _, x => .Ok(Vec.filled<f32>(x.rows(), value)) }), "the forecast of series a at the origin 5 and the step 1 is too large for float32: give the values in a larger unit")
+        }
+        assert reading([1]).forecast_with<f32>(sales, [5], 1, 1, { _, _ => .Ok([1.0]) }, { _, x => .Ok(Vec.filled<f32>(x.rows(), NAN)) })?[0].points()[0].is_nan()
+    }
+}
+
+// Trees.
+
+test "the Poisson and the Tweedie loss say what makes their targets wrong" {
+    provide { std.tasks.PoolTasks } {
+        let x = calibre.Table.from_rows([1.0, 2.0, 3.0], 1)?
+        let poisson = calibre.Booster { loss: .Poisson, trees: 1, min_leaf: 1 }
+        let tweedie = calibre.Booster { loss: .Tweedie { power: 1.5 }, trees: 1, min_leaf: 1 }
+        refused(try poisson.fit(x, [4.0, -1.0, 2.0]), "the target of the row 1 is -1.0, and the Poisson loss needs targets of at least 0")
+        refused(try tweedie.fit(x, [4.0, 1.0, -2.0]), "the target of the row 2 is -2.0, and the Tweedie loss needs targets of at least 0")
+        refused(try poisson.fit(x, [0.0, 0.0, 0.0]), "every target is 0, and the Poisson loss needs one above 0")
+
+        // The series b never sold.
+        let sales = two([1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])?
+        let g = calibre.GlobalForecaster { pools: .Some([.Some(3), .Some(7)]), ..reading([1]) }
+        let scaled = calibre.GlobalForecaster { features: calibre.Features { lags: [1], scaled: true }, ..reading([]) }
+        refused(try scaled.forecast(sales, tweedie, [5], 1), "scaled: true makes negative targets, and the Tweedie loss needs targets of at least 0: set scaled to false, or use another loss")
+        refused(try g.forecast(sales, poisson, [5], 1), "the pool 7 only has zeros up to the origin 5, and the Poisson loss needs a target above 0: set counts to true")
+        assert calibre.GlobalForecaster { counts: true, ..g.clone() }.forecast(sales, poisson, [5], 1)?.points()[1] == 0.0
+        // Without pools, and with a limit on the history of a fit.
+        let ended = lone([1.0, 2.0, 0.0, 0.0, 0.0, 0.0])?
+        refused(try calibre.GlobalForecaster { fit_periods: .Some(3), ..reading([1]) }.forecast(ended, poisson, [5], 1), "every series only has zeros in the last 3 values up to the origin 5, and the Poisson loss needs a target above 0: set counts to true")
+        // The scale of a constant series only takes its mean away.
+        refused(try scaled.forecast(lone(Vec.filled<f32>(6, 5.0))?, poisson, [5], 1), "scaled: true makes every target 0, and the Poisson loss needs one above 0: set scaled to false, or use another loss")
+        // The rows that miss a lag have the negative targets, and they are left out.
+        let late = calibre.GlobalForecaster { features: calibre.Features { lags: [3], scaled: true }, ..reading([]) }
+        assert (try late.forecast(lone([1.0, 2.0, 3.0, 7.0, 8.0, 9.0])?, poisson, [5], 1)).is_ok()
+    }
+}
+
+/// Predictions for a table, after a fit on 4 rows of one column.
+priv fn boosted(b: calibre.Booster, new: calibre.Table) -> Vec<f32> needs { std.tasks.Tasks } fails { calibre.Invalid } {
+    b.fit(calibre.Table.from_rows([1.0, 2.0, 3.0, 4.0], 1)?, [1.0, 2.0, 3.0, 4.0])?.predict(new)?
+}
+
+test "the trees refuse a rate that diverges, and a table with other columns" {
+    provide { std.tasks.PoolTasks } {
+        let one = calibre.Table.from_rows([1.0, 2.0, 3.0, 4.0], 1)?
+        let b = calibre.Booster { trees: 200, rate: 5.0, leaves: 2, min_leaf: 1 }
+        refused(try boosted(b, one), "the predictions grow without limit with a rate of 5.0: lower rate, to at most 1")
+        for x in boosted(calibre.Booster { rate: 1.0, ..b }, one)? { assert x.is_finite() }
+        // The start of Poisson is far below the last target, and one step of the logarithm goes past float32.
+        let steep = calibre.Booster { loss: .Poisson, trees: 1, rate: 1.0, leaves: 2, min_leaf: 1 }
+        refused(try steep.fit(calibre.Table.from_rows([t.to_f32() for t in 0..1000u64], 1)?, [if t == 999 { 1e9 } else { 0.0 } for t in 0..1000u64]), "the predictions grow without limit with a rate of 1.0: lower rate")
+        refused(try boosted(calibre.Booster { rate: 1.0, ..b }, calibre.Table.from_rows([1.0, 2.0, 3.0, 4.0], 2)?), "the table has 2 columns and the fit had 1: give the columns of the fit")
+        refused(try boosted(calibre.Booster { rate: std.f64.INFINITY, ..b }, one), "rate is inf: it must be finite and above 0")
+        refused(try boosted(calibre.Booster { rate: 1.0, l2: -1.0, ..b }, one), "l2 is -1.0: it must be finite and at least 0")
+    }
+}

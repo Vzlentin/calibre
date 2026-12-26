@@ -18,7 +18,7 @@ priv fn average_of(xs: [f32]) -> f32 {
 /// Forecasts of lag 1 plus the mean target of the fit, for two series on 6 periods and 2 more.
 priv fn echo(data: [f32], g: GlobalForecaster, origins: [u64]) -> Vec<f32> needs { std.tasks.Tasks } fails { Invalid } {
     let p = Panel.complete(["a", "b"], data.to_vec())?
-    let out = g.forecast_with<f32>(p, origins, 2, 1, { _, y => .Ok([average_of(y)]) }, { level, x => [v + level for v in x.column(0)] })?
+    let out = g.forecast_with<f32>(p, origins, 2, 1, { _, y => .Ok([average_of(y)]) }, { level, x => .Ok([v + level for v in x.column(0)]) })?
     out[0].points.clone()
 }
 
@@ -52,6 +52,31 @@ test "ARIMA needs two seasons and 3 observations" {
         let f = forecast(p, SeasonalArima { season: 4 }, [9, 10], 2)?
         assert f.points[0].is_nan() && f.points[2].is_nan()
         assert f.points[1] == 8.0 && f.points[3] == 7.0
+    }
+}
+
+/// Why a Poisson model refuses the sales of 2 series on 6 periods, at the origins 2 and 4.
+priv fn poisson_refusal(data: [f32], g: GlobalForecaster) -> str needs { std.tasks.Tasks } fails { Invalid } {
+    let p = Panel.complete(["a", "b"], [x for x in data])?
+    match try g.forecast(p, Booster { loss: .Poisson, trees: 1 }, [2, 4], 1) {
+        .Ok(_) => ""
+        .Err(e) => e.reason
+    }
+}
+
+test "sales that the Poisson loss cannot take are refused with the series and the period to correct" {
+    provide { std.tasks.PoolTasks } {
+        let g = lag_one()
+        assert poisson_refusal([1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0], g)? == ""
+        // The series "b" has -3 at the period 1, and a second pool counts from its own series.
+        let negative: [f32; 12] = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 1.0, -3.0, 3.0, 4.0, 5.0, 6.0]
+        let pools = GlobalForecaster { pools: .Some([.Some(7), .Some(8)]), ..lag_one() }
+        assert poisson_refusal(negative, g)?.starts_with("the value of series b at the period 1 is -3")
+        assert poisson_refusal(negative, pools)?.starts_with("the value of series b at the period 1 is -3")
+        // The only sales of the pool 8 come before its first training row.
+        let early = poisson_refusal([1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 9.0, 0.0, 0.0, 0.0, 0.0, 0.0], pools)?
+        assert early.starts_with("the pool 8 only has zeros in the training rows up to the origin 2")
+        assert early.contains("drop_missing")
     }
 }
 

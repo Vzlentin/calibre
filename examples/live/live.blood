@@ -10,8 +10,8 @@ const COSTS: calibre.UnitCosts = calibre.UnitCosts { holding: 0.2, shortage: 1.0
 /// books of the shop, so the forecasts are all that this program must remember.
 pub fn order_week(folder: str) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, BadFile, calibre.Invalid } {
     let sales = read_sales("$folder/sales.csv")?
-    let stock = read_stock("$folder/stock.csv", sales.series)?
-    let this_week = sales.periods - 1
+    let stock = read_stock("$folder/stock.csv", sales.series())?
+    let this_week = sales.periods() - 1
 
     // Load what it knows from last week, and add the forecasts of this week. On the first Monday, start
     // with those that it would have made over the last year.
@@ -29,7 +29,7 @@ pub fn order_week(folder: str) needs { std.sys.Fs, std.tasks.Tasks } fails { std
     let bounds = calibre.replay(made, calibre.ConformalPid {}, sales, target: policy.target(), level: [COSTS.critical_ratio()?])?
     let placed = policy.order(made, bounds, this_week, stock)?
 
-    write_orders("$folder/orders.csv", sales.series, placed.orders)?
+    write_orders("$folder/orders.csv", sales.series(), placed.orders)?
     std.sys.Fs.write_atomic(memory, made.to_bytes())?
 }
 

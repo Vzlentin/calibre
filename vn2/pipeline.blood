@@ -44,12 +44,12 @@ priv fn run(folder: str, setup: Setup) -> Backtest needs { std.sys.Fs, std.tasks
     let Data { series, days, sales: sold, on_hand, in_transit, attributes } = read_data(folder)?
     // The series, then the sums of each level.
     let sales = calibre.Panel.complete(move series, move sold)?
-    let tree = calibre.Hierarchy.from_attributes(sales.series, attributes)?
+    let tree = calibre.Hierarchy.from_attributes(sales.series(), attributes)?
     let truth = tree.aggregate(sales)?
 
     // The last order covers the last week of the file.
     let policy = calibre.ProjectedOrderUpTo { lead_time: LEAD_TIME, round_orders: true }
-    let line = calibre.Timeline.ending_at(sales.periods, sales.periods - 1, policy, orders: ORDERS, calibration_origins: CALIBRATION_ORIGINS)?
+    let line = calibre.Timeline.ending_at(sales.periods(), sales.periods() - 1, policy, orders: ORDERS, calibration_origins: CALIBRATION_ORIGINS)?
     let (origins, horizon) = (line.origins(), line.horizon())
 
     // Forecast: every model forecasts every node.
@@ -58,10 +58,10 @@ priv fn run(folder: str, setup: Setup) -> Backtest needs { std.sys.Fs, std.tasks
 
     // Combine: each level keeps one of the models.
     let choice = calibre.FrozenBestPerStratum { validation_end: validation_week(days)?, window: VALIDATION_WEEKS }
-    let mixed = calibre.combine(models, choice, truth, tree.level)?
+    let mixed = calibre.combine(models, choice, truth, tree.level())?
 
     // Reconcile: the forecast of each group becomes the sum of the forecasts of its series.
-    let errors = calibre.one_step_errors(mixed, truth, choice.fit_origins(truth.periods, line.calibration())?)?
+    let errors = calibre.one_step_errors(mixed, truth, choice.fit_origins(truth.periods(), line.calibration())?)?
     let nodes = calibre.reconcile(mixed, calibre.MinTShrink { errors: move errors }, tree)?
 
     // Replay: the past errors give an upper bound on the demand of the week that each order covers.
@@ -70,8 +70,8 @@ priv fn run(folder: str, setup: Setup) -> Backtest needs { std.sys.Fs, std.tasks
     // Roll out: order, sell, and pay for what is left or missing.
     let stock = calibre.InventoryState.new(move on_hand, move in_transit)?
     let orders = calibre.PolicyStepper.new(move policy, nodes, bounds, line.decisions())?
-    let rollout = calibre.rollout(stock, mut orders, sales.values(line.settled()), COSTS)?
-    Backtest { series: move sales.series, rollout: move rollout }
+    let rollout = calibre.rollout(stock, mut orders, sales.values(line.settled())?, COSTS)?
+    Backtest { series: sales.series().to_vec(), rollout: move rollout }
 }
 
 /// One model: boosted trees with a Tweedie loss, on every node.

@@ -121,8 +121,8 @@ pub struct OrderUpTo {
     /// Largest order, one value for all the series or one for each. A bound that is `+inf` or NaN orders it. With
     /// `.None`, such a bound orders up to the point forecast.
     pub max_order: Option<Vec<f32>> = .None
-    /// Round the orders to the nearest integer, and a tie to the even one. This comes after `max_order`, so a rounded
-    /// order can be above it.
+    /// Round the orders to the nearest integer, and a tie to the even one. When that integer is above `max_order`, the
+    /// order is the largest integer that is not.
     pub round_orders: bool = false
     /// Columns of the target, for a method such as `Bci` that plans ahead.
     pub lookahead: u64 = 1
@@ -199,7 +199,7 @@ priv fn top_up(count: u64, max_order: Option<Vec<f32>>, round: bool, read: u64 -
         let wanted = if open { std.f64.INFINITY } else { std.f64.maximum(bound - stock, 0.0) }
         let (units, capped) = if max_order is .Some(most) {
             let limit = most[if most.len() == 1 { 0 } else { s }].to_f64()
-            if wanted > limit { (limit, true) } else { (wanted, false) }
+            if wanted > limit || (round && std.f64.round_ties_even(wanted) > limit) { (if round { limit.floor() } else { limit }, true) } else { (wanted, false) }
         } else if open {
             (std.f64.maximum(point - stock, 0.0), true)
         } else {

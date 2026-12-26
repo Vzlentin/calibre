@@ -1,0 +1,308 @@
+// The reasons of the conformal methods, in a replay, one origin at a time and in a closed loop.
+namespace cases
+
+// `ConformalPid` and the level that its window can reach.
+
+/// One forecast of 5 per origin, for each of `count` nodes. Each target is the next period.
+priv fn next_periods(count: u64, origins: [u64]) -> calibre.TargetForecasts {
+    calibre.TargetForecasts { points: Vec.filled<f32>(count * origins.len(), 5.0), delays: Vec.filled<u64>(count, 1), origins: origins.to_vec() }
+}
+
+/// One error for two series at one origin.
+priv fn one_error(origin: u64) -> Option<calibre.FitErrors> fails { calibre.Invalid } { .Some(calibre.FitErrors.new(["a", "b"], [1.0, NAN], 1, [origin])?) }
+
+/// The refusals of the three ways to run `pid` on two series from the origin 10 on, with the errors of a seed.
+priv fn each_run(pid: calibre.ConformalPid, level: [f64], seed: Option<calibre.FitErrors> = .None) -> Vec<str> needs { std.tasks.Tasks } fails { calibre.Invalid } {
+    let sales = calibre.Panel.complete(["a", "b"], [(i % 5).to_f32() for i in 0..28u64])?
+    let f = calibre.forecast(sales, calibre.SeasonalNaive { season: 1 }, [10, 11, 12], 1)?
+    // A seed has one origin, and its scores are its errors.
+    let scores: Option<calibre.SeedScores> = if seed is .Some(e) { .Some(calibre.SeedScores { scores: e.errors().to_vec(), censored: [false, false], origins: e.origins().to_vec() }) } else { .None }
+    let stock = calibre.InventoryState.new([1.0, 1.0], [])?
+    [
+        reason_of(try calibre.replay(f, pid.clone(), sales, target: .Step, level: level, seed: seed.clone()))
+        reason_of(try calibre.CalibratorStepper.new(next_periods(2, [10, 11, 12]), pid.clone(), level, .Signed, scores))
+        reason_of(try calibre.rollout_closed_loop(stock, calibre.OrderUpTo { lead_time: 0 }, f, pid.clone(), Vec.filled<f32>(6, 1.0), COSTS, level: level, seed: seed.clone()))
+    ]
+}
+
+test "ConformalPid refuses a window that is too short for the level, and says the smallest one that works" {
+    provide { std.tasks.PoolTasks } {
+        let rest = "set empirical_start, or give a seed that is known at the first origin"
+        // The default window is 52.
+        assert each_run(calibre.ConformalPid {}, [0.99])? == Vec.filled<str>(3, "ConformalPid can never give a finite bound at the level 0.99 with a window of 52: raise window to at least 99, $rest")
+        assert each_run(calibre.ConformalPid { window: 98 }, [0.99])? == Vec.filled<str>(3, "ConformalPid can never give a finite bound at the level 0.99 with a window of 98: raise window to at least 99, $rest")
+        assert each_run(calibre.ConformalPid { window: 99 }, [0.99])? == Vec.filled<str>(3, "no refusal")
+        assert each_run(calibre.ConformalPid { window: 8 }, [0.9])? == Vec.filled<str>(3, "ConformalPid can never give a finite bound at the level 0.9 with a window of 8: raise window to at least 9, $rest")
+        // As in the Python calibre, no window reaches a level that rounds to 1.
+        for (window, shown) in [(52u64, "52"), (MOST, "18446744073709551615")] {
+            assert each_run(calibre.ConformalPid { window }, [0.9999999])? == Vec.filled<str>(3, "ConformalPid can never give a finite bound at the level 0.9999999 with a window of $shown: no window is long enough, so $rest")
+        }
+    }
+}
+
+test "ConformalPid runs when one node can get a bound, and names the highest level when none can" {
+    provide { std.tasks.PoolTasks } {
+        assert each_run(calibre.ConformalPid { window: 19 }, [0.95, 0.99])? == Vec.filled<str>(3, "no refusal")
+        assert each_run(calibre.ConformalPid { window: 18 }, [0.95, 0.99])?
+            == Vec.filled<str>(3, "ConformalPid can never give a finite bound at the level 0.99 with a window of 18: raise window to at least 99, set empirical_start, or give a seed that is known at the first origin")
+    }
+}
+
+test "ConformalPid runs with an empirical start, or with one finite error that is known at the first origin" {
+    provide { std.tasks.PoolTasks } {
+        assert each_run(calibre.ConformalPid { empirical_start: true }, [0.99])? == Vec.filled<str>(3, "no refusal")
+        // The target of the origin 9 is the period 10, and that of the origin 10 is not known at the origin 10.
+        assert each_run(calibre.ConformalPid {}, [0.99], one_error(9)?)? == Vec.filled<str>(3, "no refusal")
+        for reason in each_run(calibre.ConformalPid {}, [0.99], one_error(10)?)? { assert reason.starts_with("ConformalPid can never give a finite bound at the level 0.99") }
+    }
+}
+
+test "ConformalPid runs when the seed of any node is known at the first origin, also when the delays differ" {
+    provide { std.tasks.PoolTasks } {
+        let sales = calibre.Panel.complete(["a", "b"], [(i % 5).to_f32() for i in 0..28u64])?
+        let f = calibre.forecast(sales, calibre.SeasonalNaive { season: 1 }, [10, 11], 3)?
+        let seed = calibre.FitErrors.new(["a", "b"], [1.0, 1.0, 1.0, 1.0, 1.0, 1.0], 3, [9])?
+        // The error of the step 1 is known at the origin 10, and those of the steps 2 and 3 are not.
+        for (steps, want) in [([3u64, 1], "no refusal"), ([3u64, 2], "ConformalPid can never give a finite bound at the level 0.99 with a window of 52: raise window to at least 99, set empirical_start, or give a seed that is known at the first origin")] {
+            refused(try calibre.replay(f, calibre.ConformalPid {}, sales, target: .Spans { first: steps.to_vec(), last: steps.to_vec(), columns: 1 }, level: [0.99], seed: .Some(seed.clone())), want)
+        }
+    }
+}
+
+// `ConformalPid` and scores that are not finite.
+
+/// The thresholds of a method that gets one score per origin. The seed is from the origins 5, 6 and so on.
+priv fn thresholds(pid: calibre.ConformalPid, scores: [f32], seed: [f32]) -> Vec<f32> fails { calibre.Invalid } {
+    let past = calibre.SeedScores { scores: seed.to_vec(), censored: Vec.filled<bool>(seed.len(), false), origins: [5 + k for k in 0..seed.len()] }
+    let stepper = calibre.CalibratorStepper.new(next_periods(1, [10 + o for o in 0..scores.len()]), pid.clone(), [0.3], .Signed, .Some(move past))?
+    for o in 0..scores.len() {
+        let _ = stepper.step()?
+        stepper.record(o, 0, [scores[o]], [false])?
+    }
+    calibre.CalibratorStepper.finish(move stepper).0
+}
+
+test "an infinite score gives ConformalPid no bound, and never NaN or a bound of -inf" {
+    provide { std.tasks.PoolTasks } {
+        // The numbers are those of the Python calibre.
+        let f = brought(climbing(6)?, 1, [0, 1, 2, 3, 4], [1.0, 2.0, INF, 4.0, 5.0])?
+        assert calibre.replay(f, calibre.ConformalPid {}, climbing(6)?, target: .Step, level: [0.3])?.of(0, .Upper).to_vec() == [INF, 3.0, INF, INF, INF]
+        for score in [INF, -INF] {
+            assert thresholds(calibre.ConformalPid {}, [1.0, 2.0, score, 1.0, 2.0, 1.0], [])? == [INF, 1.0, 1.0357974, INF, INF, INF]
+        }
+    }
+}
+
+test "an infinite score of a seed gives no bound until it leaves the window of the rolling scale" {
+    let pid = calibre.ConformalPid { rolling_scale: true, window: 4 }
+    assert thresholds(pid, [1.0, 2.0, 1.0, 2.0, 1.0, 2.0], [1.0, INF, 2.0])? == [INF, INF, INF, 1.0, 1.0507975, 0.9306953]
+}
+
+test "a gain times a scale above float64 gives no bound" {
+    assert thresholds(calibre.ConformalPid { ki: 1e300 }, [1e30, 2e30, 1e30, 2e30, 3e30, 1e30], [])? == Vec.filled<f32>(6, INF)
+}
+
+test "a step above float64 gives no bound from then on" {
+    // The first threshold is a hit, and the step down after it is infinite.
+    assert thresholds(calibre.ConformalPid { lr: 1e300, ki: 0.0 }, [1e30, 1e29, 1e30, 1e30], [])? == [INF, 1e30, INF, INF]
+}
+
+test "a scorecaster whose min_history is above its window forecasts the mean of the scores" {
+    provide { std.tasks.PoolTasks } {
+        let sales = lone([3.0, 1.0, 4.0, 1.0, 5.0, 9.0, 2.0, 6.0])?
+        let f = calibre.forecast(sales, calibre.SeasonalNaive { season: 1 }, [o for o in 0..7u64], 1)?
+        let cast = calibre.Scorecast { model: .SeasonalNaive { season: 1 }, window: 2, min_history: 5 }
+        let bounds = calibre.replay(f, calibre.ConformalPid { scorecast: .Some(cast) }, sales, target: .Step, level: [0.5])?
+        // The numbers are those of the Python calibre.
+        assert bounds.of(0, .Upper).to_vec() == [INF, -1.0, 4.602007, 0.975, 5.6193423, 13.278933, 0.65455043]
+    }
+}
+
+/// A user's method that asks for the quantile at a level of NaN.
+@derive(Copy)
+priv struct Lost { window: calibre.Window, by_rank: bool }
+
+impl calibre.Calibrator<()> for Lost {
+    fn initial_state(m: Self, alpha: f64) -> () {}
+    fn threshold(m: Self, mut now: (), known: calibre.Scores) -> f64 { known.quantile(std.f64.NAN) }
+    fn setup(m: Self) -> calibre.Setup { calibre.Setup { window: m.window, by_rank: m.by_rank } }
+}
+
+test "a quantile at a level of NaN is no bound, for every kind of window and law" {
+    provide { std.tasks.PoolTasks } {
+        let sales = climbing(6)?
+        let f = calibre.forecast(sales, calibre.SeasonalNaive { season: 1 }, [0, 1, 2, 3, 4], 1)?
+        let laws: Vec<Option<calibre.Law>> = [.None, .Some(calibre.Law {}), .Some(calibre.Law { pool: .Some(calibre.Pool { groups: [0] }), censoring: .AsObserved })]
+        for law in laws {
+            for window in [calibre.Window.All, calibre.Window.Scores { last: 3 }, calibre.Window.Origins { last: 3 }] {
+                let bounds = calibre.replay(f, Lost { window, by_rank: true }, sales, target: .Step, level: [0.5], law: law.clone())?
+                assert bounds.of(0, .Upper).to_vec() == Vec.filled<f32>(5, INF)
+            }
+        }
+    }
+}
+
+// Laws.
+
+test "a pool at a level next to 0 has a bound of -inf" {
+    provide { std.tasks.PoolTasks } {
+        let sales = climbing(4)?
+        let f = calibre.forecast(sales, calibre.SeasonalNaive { season: 1 }, [0, 1, 2], 1)?
+        let law = calibre.Law { pool: .Some(calibre.Pool { groups: [0] }), censoring: .AsObserved }
+        assert calibre.replay(f, calibre.RollingSplit { window: 3 }, sales, target: .Step, level: [1e-14], law: .Some(move law))?.of(0, .Upper).to_vec() == [INF, -INF, -INF]
+    }
+}
+
+test "a tracker starts at its start when the quantile of the seed is not finite" {
+    provide { std.tasks.PoolTasks } {
+        // The next periods sell 3, 1, 2, 5, 4 and 6, and the forecasts are 0. The numbers are those of the Python calibre.
+        let sales = lone([0.0, 0.0, 0.0, 0.0, 3.0, 1.0, 2.0, 5.0, 4.0, 6.0])?
+        let f = brought(sales, 1, [3, 4, 5, 6, 7, 8], Vec.filled<f32>(6, 0.0))?
+        let seed = calibre.FitErrors.new(["a"], [1.0, 2.0, 3.0], 1, [0, 1, 2])?
+        let tracker = calibre.QuantileTracker { lr: 0.5, start: 2.0 }
+        // The rank of a level next to 0 is 0, below every score. A level of 0.9 needs 9 scores.
+        assert calibre.replay(f, tracker, sales, target: .Step, level: [1e-14], seed: .Some(seed.clone()))?.of(0, .Upper).to_vec() == [2.0, 2.0, 1.5, 1.5, 1.5, 1.5]
+        assert calibre.replay(f, tracker, sales, target: .Step, level: [0.9], seed: .Some(move seed))?.of(0, .Upper)[0] == 2.0
+    }
+}
+
+test "a scale that is infinite or 0 is refused, with the forecast that gives it" {
+    provide { std.tasks.PoolTasks } {
+        let sales = lone([1.0, 20.0, 3.0, 40.0, 5.0, 6.0])?
+        let split = calibre.RollingSplit { window: 5 }
+        // A power of 400 takes 20 above float64, and 0.001 below it.
+        for (points, shown) in [([1.0f32, 20.0, 30.0, 40.0, 5.0], "the forecast 20.0 of series a at the origin 1 gives a scale of inf"), ([1.0f32, 2.0, 0.0, 4.0, 5.0], "the forecast 0.0 of series a at the origin 2 gives a scale of 0.0")] {
+            let law = calibre.Law { scale: .Forecast { power: 400.0, floor: 0.001 } }
+            refused(try { calibre.replay(brought(sales, 1, [0, 1, 2, 3, 4], points)?, split, sales, target: .Step, level: [0.3], law: .Some(move law))? }, "$shown with a power of 400.0: lower power")
+        }
+        // A stepper does not know the names of its nodes.
+        let law = calibre.Law { scale: .Forecast { power: 2000.0, floor: 1.0 } }
+        refused(try calibre.CalibratorStepper.new(next_periods(2, [7, 8]), split, [0.3], .Signed, .None, .Some(move law)), "the forecast 5.0 of node 0 at the origin number 0 gives a scale of inf with a power of 2000.0: lower power")
+    }
+}
+
+test "a closed loop counts the origin of a bad scale from its first forecast, with a seed or without one" {
+    provide { std.tasks.PoolTasks } {
+        let names: Vec<str> = ["shop-a", "shop-b"]
+        let f = calibre.Forecasts.new(names.clone(), [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 30.0, 1.0], 1, [100, 101, 102, 103])?
+        let stock = calibre.InventoryState.new([1.0, 1.0], [])?
+        let seed = calibre.FitErrors.new(names.clone(), [1.0, 2.0, 1.0, 2.0, 1.0, 2.0], 1, [97, 98, 99])?
+        for past in [Option<calibre.FitErrors>.None, .Some(seed)] {
+            let law = calibre.Law { scale: .Forecast { power: 400.0, floor: 1.0 } }
+            let run = try calibre.rollout_closed_loop(stock, calibre.OrderUpTo { lead_time: 0 }, f, calibre.RollingSplit { window: 5 }, Vec.filled<f32>(8, 1.0), COSTS, level: [0.5], seed: past.clone(), law: .Some(move law))
+            refused(run, "the forecast 30.0 of node 1 at the origin number 2 gives a scale of inf with a power of 400.0: lower power")
+        }
+    }
+}
+
+test "the reason of a scale shows the ends of quantiles, the total of a span and the floor of a seed" {
+    provide { std.tasks.PoolTasks } {
+        let sales = lone([1.0, 20.0, 3.0, 40.0, 5.0, 6.0])?
+        let split = calibre.RollingSplit { window: 5 }
+        let steep: Option<calibre.Law> = .Some(calibre.Law { scale: .Forecast { power: 400.0, floor: 1.0 }, censoring: .KaplanMeier })
+        let quantiles = brought(sales, 1, [0, 1], [1.0, 1.0, 10.0, 30.0], [0.1, 0.9])?
+        refused(try calibre.replay(quantiles, split, sales, target: .Step, level: [0.3], score: .UpperQuantiles, law: steep.clone()), "the forecast 10.0 to 30.0 of series a at the origin 1 gives a scale of inf with a power of 400.0: lower power")
+        refused(try calibre.replay(brought(sales, 2, [0, 1], [1.0, 3.0, 0.0, 4.0])?, split, sales, target: .Span { first: 1, last: 2 }, level: [0.3], law: steep.clone()), "the forecast 7.0 of series a at the origin 1 gives a scale of inf with a power of 400.0: lower power")
+        // A missing forecast has no score, so its scale does not count.
+        let low: Option<calibre.Law> = .Some(calibre.Law { scale: .Forecast { power: 400.0, floor: 0.001 } })
+        let f = brought(sales, 1, [1, 2], [NAN, 1.0])?
+        assert (try calibre.replay(f, split, sales, target: .Step, level: [0.3], law: low.clone())).is_ok()
+        refused(try { calibre.replay(f, split, sales, target: .Step, level: [0.3], law: low.clone(), seed: .Some(calibre.FitErrors.new(["a"], [1.0], 1, [0])?))? }, "the floor 0.001 gives the seed a scale of 0.0 with a power of 400.0: lower power")
+    }
+}
+
+// Settings.
+
+/// What a call of `replay` gives next to its method.
+priv struct Call {
+    score: calibre.Score = .Signed
+    law: Option<calibre.Law> = .None
+    target: calibre.Target = .Step
+    level: Vec<f64> = [0.5]
+}
+
+/// The refusal of a method on two series and 3 steps, at the origins 0 to 3.
+priv fn tried<S, M: calibre.Calibrator<S>>(m: M, how: Call = Call {}) -> str needs { std.tasks.Tasks } fails { calibre.Invalid } {
+    let sales = calibre.Panel.complete(["a", "b"], [(i % 7).to_f32() for i in 0..16u64])?
+    let f = calibre.forecast(sales, calibre.SeasonalNaive { season: 1 }, [0, 1, 2, 3], 3)?
+    reason_of(try calibre.replay(f, m, sales, target: how.target, level: how.level, score: how.score, law: how.law.clone()))
+}
+
+test "a score that a method cannot take is named, with the ones that it can" {
+    provide { std.tasks.PoolTasks } {
+        assert tried(calibre.ConformalPid {}, score: .Asymmetric)? == "ConformalPid moves one threshold, and the score Asymmetric has two: use Signed or Absolute"
+        assert tried(calibre.Aci {}, score: .Asymmetric)? == "Aci moves one threshold, and the score Asymmetric has two: use Signed or Absolute"
+        assert tried(calibre.OnlineRiskControl {}, score: .Absolute)? == "OnlineRiskControl needs a score that increases with the truth, and Absolute does not: use Signed or UpperQuantiles"
+        let observed = calibre.Law { censoring: .AsObserved }
+        assert tried(calibre.Aci {}, score: .Absolute, law: .Some(observed.clone()))? == "Aci on a law needs a score that increases with the truth, and Absolute does not: use Signed or UpperQuantiles"
+        // `Bci` takes the score, but not with a censored truth.
+        assert tried(calibre.Bci {}, score: .Absolute, law: .Some(calibre.Law {}))? == "a censored truth is no lower limit of the score Absolute: use Signed or UpperQuantiles, or set censoring to AsObserved"
+        assert tried(calibre.Bci {}, score: .Absolute, law: .Some(move observed))? == "no refusal"
+    }
+}
+
+test "a method that needs one threshold on a law only proposes a score that it takes there" {
+    provide { std.tasks.PoolTasks } {
+        let rest = "moves one threshold, and the score Asymmetric has two: use"
+        assert tried(calibre.Aci {}, score: .Asymmetric, law: .Some(calibre.Law {}))? == "Aci $rest Signed"
+        assert tried(calibre.Bci {}, score: .Asymmetric, law: .Some(calibre.Law {}))? == "Bci $rest Signed"
+        assert tried(calibre.Bci {}, score: .Asymmetric)? == "Bci $rest Signed or Absolute"
+        assert tried(calibre.DtAci {}, score: .Asymmetric)? == "DtAci $rest Signed or Absolute"
+        assert tried(calibre.OnlineRiskControl {}, score: .Asymmetric)? == "OnlineRiskControl $rest Signed"
+        assert tried(calibre.RollingSplit {}, score: .Asymmetric, law: .Some(calibre.Law {}))? == "RollingSplit on a Kaplan-Meier law $rest Signed"
+        assert tried(calibre.RollingSplit {}, score: .Asymmetric)? == "no refusal"
+        assert tried(Warm {}, score: .Asymmetric)? == "this method $rest Signed or Absolute"
+    }
+}
+
+test "a setting per node says which one it is, and how many values or which value it has" {
+    provide { std.tasks.PoolTasks } {
+        assert tried(calibre.Bci { cost_weights: [1.0, 2.0, 3.0] })? == "cost_weights has 3 values for 2 nodes: give one per node"
+        assert tried(calibre.Bci { cost_weights: [1.0, 0.0] })? == "cost_weights is 0.0 for the node 1: it must be finite and above 0"
+        for (weights, want) in [([1.0f64, 2.0, 3.0].to_vec(), "weights has 3 values for 2 nodes: give one per node"), ([1.0f64, 0.0].to_vec(), "weights is 0.0 for the node 1: it must be finite and above 0")] {
+            let law = calibre.Law { pool: .Some(calibre.Pool { groups: [0, 0], weights: weights.clone() }) }
+            assert tried(calibre.Aci {}, law: .Some(move law))? == want
+        }
+    }
+}
+
+test "a target risk outside its range says if it comes from the setting or from a level" {
+    provide { std.tasks.PoolTasks } {
+        assert tried(calibre.OnlineRiskControl { target_risk: .Some(1.5) })? == "target_risk is 1.5: it must be above 0 and below 1"
+        // One minus this level rounds to 1.
+        assert tried(calibre.OnlineRiskControl {}, level: [0.5, 1e-17])? == "the level 1e-17 of the node 1 gives a target risk of 1.0: raise the level, or set target_risk"
+    }
+}
+
+test "a count that is too small is named, with its value and the smallest one" {
+    provide { std.tasks.PoolTasks } {
+        assert tried(calibre.DtAci { interval: 1 })? == "interval is 1: it must be at least 2"
+        assert tried(calibre.EnbPi { window: 6, grid: 1 }, score: .Asymmetric)? == "grid is 1: it must be at least 2"
+        assert tried(calibre.Spci { window: 30, lags: 1, grid: 1 }, score: .Asymmetric)? == "grid is 1: it must be at least 2"
+        assert tried(calibre.Bci { lookahead: 0 })? == "lookahead is 0: it must be at least 1"
+        assert tried(calibre.Bci { grid: 4 })? == "grid is 4: it must be at least 5"
+        assert tried(calibre.Bci { grid: MOST })? == "grid is 18446744073709551615, too large for Bci: lower it"
+    }
+}
+
+test "a plan with another last step for a node names both nodes" {
+    provide { std.tasks.PoolTasks } {
+        let ends: calibre.Target = .Spans { first: [1, 1], last: [2, 3] }
+        let want = "the target of the node 1 ends 3 periods after its origin and that of the node 0 ends 2: Bci needs the same last step for every node"
+        assert tried(calibre.Bci {}, target: ends)? == want
+        assert tried(calibre.Aci {}, target: ends)? == "no refusal"
+        let uneven_ends = calibre.TargetForecasts { delays: [2, 3], ..next_periods(2, [7, 8]) }
+        refused(try calibre.CalibratorStepper.new(move uneven_ends, calibre.Bci {}, [0.5], .Signed), want)
+    }
+}
+
+/// The pinball loss of a bound of 2 on the first sales.
+priv fn loss_at(level: f64) -> f64 fails { calibre.Invalid } { calibre.pinball(climbing(3)?.data()[2], 2.0, level)? }
+
+test "the pinball loss refuses a level that is not between 0 and 1, such as 90 for 90%" {
+    assert loss_at(0.75)? == 0.75
+    for (level, shown) in [(90.0f64, "90.0"), (1.0f64, "1.0"), (0.0f64, "0.0")] {
+        refused(try loss_at(level), "the level is $shown: it must be above 0 and below 1")
+        refused(try calibre.pinball_loss([3.0], [2.0], level), "the level is $shown: it must be above 0 and below 1")
+    }
+}

@@ -147,10 +147,10 @@ priv fn law_quantile(s: Survival, tau: f64) -> f64 {
 }
 
 /// Conformal quantile: the law gets one more score at `+inf`. Without censoring and with equal
-/// weights, it is the score of `conformal_rank`.
+/// weights, it is the score of `conformal_rank`. It is `+inf` for a level of NaN too.
 @inline
 priv fn law_conformal_quantile(s: Survival, level: f64) -> f64 {
-    if law_size(s) == 0 || level >= 1.0 { return std.f64.INFINITY }
+    if law_size(s) == 0 || !(level < 1.0) { return std.f64.INFINITY }
     if level <= 0.0 { return std.f64.NEG_INFINITY }
     law_quantile(s, level * (1.0 + 1.0 / law_size(s).to_f64()))
 }

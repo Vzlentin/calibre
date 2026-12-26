@@ -1,13 +1,51 @@
 namespace calibre
 
 /// Exact conformal rank `ceil(level * (count + 1))` in 1-based order.
-/// It is 0 for `level <= 0`, and `count + 1` (no finite bound) for `level >= 1`.
+/// It is 0 for `level <= 0`, and `count + 1` (no finite bound) for `level >= 1` and for NaN.
 @inline
 priv fn conformal_rank(count: u64, level: f64) -> u64 {
-    if level >= 1.0 { return count + 1 }
+    // The negation also takes NaN.
+    if !(level < 1.0) { return count + 1 }
     if level <= 0.0 { return 0 }
     // The slack removes float drift: 5/6 of 6 scores is rank 5, not 6.
     (level * (count + 1).to_f64() - 1e-12).ceil().to_u64()
+}
+
+/// Largest denominator of a level that is read as a ratio.
+priv const LARGEST_DENOMINATOR: u64 = 1_000_000
+
+/// The number `p / q`.
+@derive(Copy)
+priv struct Ratio { p: u64, q: u64 }
+
+/// Fewest scores that give a finite conformal quantile at a level in (0, 1), `.None` when no number is enough.
+///
+/// As in the Python calibre, the level is first the closest ratio with a denominator up to a million, and that ratio can be 1.
+priv fn smallest_count(level: f64) -> Option<u64> {
+    if level <= 0.5 { return .Some(1) }
+    // A float64 above 0.5 is a whole number of 2^-53.
+    let whole: u64 = 1 << 53
+    let n = (level * whole.to_f64()).to_u64()
+    let d = whole
+    // The last two convergents of the continued fraction of `n / d`.
+    let before = Ratio { p: 0, q: 1 }
+    let last = Ratio { p: 1, q: 0 }
+    while d > 0 && before.q + n / d * last.q <= LARGEST_DENOMINATOR {
+        let next = Ratio { p: before.p + n / d * last.p, q: before.q + n / d * last.q }
+        let rest = n % d
+        before = last
+        last = next
+        n = d
+        d = rest
+    }
+    if d > 0 {
+        // A ratio between the two can be closer than the last one.
+        let k = (LARGEST_DENOMINATOR - before.q) / last.q
+        let between = Ratio { p: before.p + k * last.p, q: before.q + k * last.q }
+        if 2 * d * between.q > whole { last = between }
+    }
+    let misses = last.q - last.p
+    if misses == 0 { .None } else { .Some((last.p + misses - 1) / misses) }
 }
 
 /// Empirical rank `ceil(level * count)` in 1-based order, at least 1 and at most `count`.
