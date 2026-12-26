@@ -1,7 +1,7 @@
 namespace calibre
 
 /// A mean of past targets.
-@derive(Copy, Eq)
+@derive(Copy, Eq, Hash)
 pub enum LagMean {
     /// The mean of `window` targets, the last one `lag` periods before the row.
     Rolling { lag: u64, window: u64 },
@@ -18,13 +18,6 @@ pub struct Features {
     pub scaled: bool = false
 }
 
-priv fn distinct<T: std.Eq>(xs: [T]) -> bool {
-    for i in 0..xs.len() {
-        for j in 0..i { if xs[i] == xs[j] { return false } }
-    }
-    true
-}
-
 priv fn check_features(f: Features) fails { Invalid } {
     for lag in f.lags { if lag == 0 { fail Invalid { reason: "a lag must be at least 1" } } }
     for mean in f.means {
@@ -34,7 +27,7 @@ priv fn check_features(f: Features) fails { Invalid } {
         }
         if short { fail Invalid { reason: "a lag and a window must be at least 1" } }
     }
-    if !distinct(f.lags) || !distinct(f.means) || !distinct(f.dates) { fail Invalid { reason: "features must be distinct" } }
+    if !is_unique(f.lags) || !is_unique(f.means) || !is_unique(f.dates) { fail Invalid { reason: "features must be distinct" } }
 }
 
 @derive(Copy)
@@ -68,7 +61,7 @@ priv struct Layout {
 }
 
 priv fn layout_of(f: Features, known: Known) -> Layout {
-    let columns: Vec<Column> = [Column.Covariate { at } for at in 0..known.covariates()]
+    let columns = [Column.Covariate { at } for at in 0..known.covariates()]
     for lag in f.lags { columns.push(.Lag { lag }) }
     let expanding: u64 = 0
     for mean in f.means {
@@ -132,7 +125,7 @@ priv fn observed(w: Span, p: Panel) -> [f32] { p.row(w.s)[w.from..w.to] }
 priv fn Column.fill(c: Column, x: [f32], skip: u64, mut out: [f32]) {
     let n = out.len()
     // Rows without enough past targets.
-    let empty = std.num.min(n, c.reach() - std.num.min(c.reach(), skip))
+    let empty = std.num.min(n, std.u64.saturating_sub(c.reach(), skip))
     for i in 0..empty { out[i] = std.f32.NAN }
     let sum: f64 = 0.0
     match c {
@@ -177,7 +170,7 @@ priv fn training(f: Features, l: Layout, p: Panel, known: Known, spans: [Span], 
     let rows = y.len()
     let periods = known.days.len()
     let columns = l.columns.len()
-    let values: Vec<f32> = Vec.filled<f32>(rows * columns, 0.0)
+    let values = Vec.filled<f32>(rows * columns, 0.0)
     if rows > 0 {
         std.tasks.par_for_chunks_mut(mut values, rows) { c, mut out =>
             let column = l.columns[c]
@@ -213,7 +206,7 @@ priv struct Recent {
 priv fn recent_of(f: Features, l: Layout, p: Panel, move spans: Vec<Span>, horizon: u64) -> Recent {
     let width = l.reach + horizon
     let n = spans.len()
-    let tail: Vec<f32> = Vec.filled<f32>(n * width, std.f32.NAN)
+    let tail = Vec.filled<f32>(n * width, std.f32.NAN)
     let scales = [scale_of(f, observed(w, p)) for w in spans]
     let sums: Vec<f64> = []
     for i in 0..n {

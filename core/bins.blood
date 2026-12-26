@@ -92,16 +92,15 @@ priv fn binned_of(x: Table, min_leaf: u64, seed: u64) -> Binned needs { std.task
         picked.push(from + random.below((i + 1) * x.rows / size - from))
     }
     let least = std.num.min(BIN_ROWS, min_leaf)
-    let numbers: Vec<u64> = [c for c in 0..x.columns]
-    let found = std.tasks.par_map(numbers, { c =>
+    let numbers = [c for c in 0..x.columns]
+    let found = std.tasks.par_map(numbers) { c =>
         let column = x.column(c)
-        let values: Vec<f32> = []
-        for r in picked { if !column[r].is_nan() { values.push(column[r]) } }
+        let values = [column[r] for r in picked if !column[r].is_nan()]
         let missing = values.len() < size
-        std.slice.sort_f32(mut values.view_of_mut())
+        std.slice.sort_f32(mut values)
         (edges_of(values, least), missing)
-    })
-    let edges: Vec<f32> = Vec.filled<f32>(x.columns * CODES, std.f32.INFINITY)
+    }
+    let edges = Vec.filled<f32>(x.columns * CODES, std.f32.INFINITY)
     let bins: Vec<u64> = []
     let useful: Vec<u64> = []
     for c in 0..x.columns {
@@ -110,7 +109,7 @@ priv fn binned_of(x: Table, min_leaf: u64, seed: u64) -> Binned needs { std.task
         bins.push(own.len())
         if own.len() > 1 || found[c].1 { useful.push(c) }
     }
-    let codes: Vec<u8> = Vec.filled<u8>(x.rows * x.columns, 0)
+    let codes = Vec.filled<u8>(x.rows * x.columns, 0)
     std.tasks.par_for_chunks_mut(mut codes, BLOCK * x.columns) { b, mut part =>
         for c in 0..x.columns {
             let own = edges.view_of()[c * CODES..(c + 1) * CODES]

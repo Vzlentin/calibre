@@ -24,7 +24,7 @@ priv fn state_of(s: Stock) -> calibre.InventoryState fails { calibre.Invalid } {
 
 /// `POLICY` in `python/inventory_cases.py`.
 priv struct Rule {
-    kind: calibre.PolicyKind
+    kind: calibre.Policy.Kind
     review: u64
     max_order: Option<Vec<f32>>
     round_orders: bool
@@ -42,7 +42,7 @@ priv fn policy_of(r: Rule, lead_time: u64) -> calibre.Policy fails { calibre.Inv
     calibre.Policy.new(r.kind, lead_time, r.review, r.max_order.clone(), r.round_orders, r.lookahead_steps)?
 }
 
-priv fn none_if_empty(move xs: Vec<f32>) -> Option<Vec<f32>> { if xs.len() == 0 { .None } else { .Some(move xs) } }
+priv fn none_if_empty<T>(move xs: Vec<T>) -> Option<Vec<T>> { if xs.is_empty() { .None } else { .Some(move xs) } }
 
 /// The outcome of a rollout, with the capped flags when `flags` is true.
 priv fn put_outcome(mut all: Vec<f32>, r: calibre.RolloutResult, flags: bool, start_step: u64) {
@@ -72,7 +72,7 @@ priv fn rolled(
     move step_points: Option<Vec<f32>>,
 ) -> calibre.RolloutResult fails { calibre.Invalid } {
     let state = state_of(stock)?
-    let stepper = calibre.PolicyStepper.new(move policy, state.count(), columns, move points, move bounds, move step_points)?
+    let stepper = calibre.Policy.Stepper.new(move policy, state.count(), columns, move points, move bounds, move step_points)?
     calibre.rollout(state, demand, stock.holding, stock.shortage, .Some(stock.order_steps), mut stepper, { mut p, t, move now => p.step(t, now)? }, { mut _, _, move _, move _ => {} })?
 }
 
@@ -111,7 +111,7 @@ priv fn run_closed(mut w: Words, mut out: std.bytes.Bytes) needs { std.tasks.Tas
     let count = state.count()
     let origins = points.len() / (count * horizon * std.num.max(s.quantiles.len(), 1))
     let forecasts = calibre.Forecasts { points: move points, count, horizon, origins: [origin + o for o in 0..origins], quantiles: s.quantiles.clone() }
-    let seed: Option<calibre.Seed> = if errors.len() == 0 { .None } else { .Some(calibre.Seed { errors: move errors, origins: move error_origins }) }
+    let seed: Option<calibre.Seed> = if errors.is_empty() { .None } else { .Some(calibre.Seed { errors: move errors, origins: move error_origins }) }
     let policy = policy_of(rule, stock.lead_time)?
     let r = calibre.rollout_closed_loop(state, forecasts, demand, move policy, s.levels, score, method_of(s), stock.holding, stock.shortage, seed, .Some(stock.order_steps))?
     let all: Vec<f32> = []
@@ -160,14 +160,14 @@ priv fn run_interval(mut w: Words, mut out: std.bytes.Bytes) fails { calibre.Inv
         _ => .Rmse
     }
     let unit = w.count()
-    let labels: Vec<u32> = [g.to_u32() for g in w.counts()]
+    let labels = labels_of(w.counts())
     let level = w.milli()
     let block_size = w.count()
     let n_boot = w.count()
     let _ = w.count()
     let draws = w.counts()
 
-    let baseline: Option<calibre.Baseline> = if others.len() == 0 { .None } else { .Some(calibre.Baseline { values: move others, relative }) }
+    let baseline: Option<calibre.Baseline> = if others.is_empty() { .None } else { .Some(calibre.Baseline { values: move others, relative }) }
     // A vector has one value per unit.
     let periods = if columns > 0 { columns } else if unit == 2 { values.len() } else { 1 }
     let resample: calibre.Resample = match unit {
@@ -206,13 +206,11 @@ priv fn run_vn2(mut w: Words, mut out: std.bytes.Bytes) needs { std.tasks.Tasks 
     let policy = policy_of(rule, stock.lead_time)?
     let line = calibre.Timeline.new(bottoms.periods, first_order, orders, stock.lead_time, calibration_origins, horizon, rule.review)?
     let span = line.origins()
-    let origins: Vec<u64> = [span.first + o for o in 0..span.count]
-    let attributes: Vec<calibre.Attribute> = []
-    for a in 0..codes.len() / count { attributes.push(calibre.Attribute { name: "a${a}", values: ["v${100000 + codes[a * count + i]}" for i in 0..count] }) }
+    let origins = [span.first + o for o in 0..span.count]
+    let attributes = [calibre.Attribute { name: "a$a", values: ["v${100000 + codes[a * count + i]}" for i in 0..count] } for a in 0..codes.len() / count]
     let tree = calibre.Hierarchy.from_attributes(bottoms.series, attributes, [[a] for a in 0..attributes.len()], true)?
     let truth = tree.aggregate(bottoms)?
-    let models: Vec<calibre.Forecasts> = []
-    for window in windows { models.push(calibre.Model.WindowAverage { window }.forecast(truth, origins, horizon)?) }
+    let models = [calibre.Model.WindowAverage { window }.forecast(truth, origins, horizon)? for window in windows]
     let mixed = choice.combine(models, truth, tree.level)?
     let history = calibre.residual_window(mixed, truth, choice.fit_origins(truth.periods, span.first, first_order)?)?
     let nodes = calibre.reconcile(mixed, tree, .MinTShrink { history: move history })?
@@ -226,7 +224,7 @@ priv fn run_vn2(mut w: Words, mut out: std.bytes.Bytes) needs { std.tasks.Tasks 
     let upper: Vec<f32> = []
     for b in 0..count { upper.append_move(last_origins(bounds.of(b, .Upper), origins.len(), orders)) }
     // The orders read column 0.
-    for b in 0..count { all.append_copy(upper.slice(b * bounds.columns * orders, (b * bounds.columns + 1) * orders)) }
+    for b in 0..count { all.append_move(upper.slice(b * bounds.columns * orders, (b * bounds.columns + 1) * orders)) }
     let points = last_origins(bounds.points.view_of()[0..count * bounds.columns * origins.len()], origins.len(), orders)
     coherent.truncate(count * horizon * orders)
     let settled = line.settled()
@@ -250,7 +248,7 @@ pub fn run_inventory(mut w: Words, mut out: std.bytes.Bytes) needs { std.tasks.T
         2 => run_timeline(mut w, mut out)
         3 => run_interval(mut w, mut out)?
         4 => run_vn2(mut w, mut out)?
-        kind => fail calibre.Invalid { reason: "there is no kind ${kind}" }
+        kind => fail calibre.Invalid { reason: "there is no kind $kind" }
     }
 }
 

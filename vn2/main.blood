@@ -1,6 +1,6 @@
 namespace vn2
 
-const USAGE: str = "usage: vn2.main FOLDER [ORDERS] [--setup averages|trees]"
+priv const USAGE: str = "usage: vn2.main FOLDER [ORDERS] [--setup averages|trees]"
 
 priv struct Arguments {
     folder: str
@@ -9,8 +9,11 @@ priv struct Arguments {
     setup: Setup
 }
 
+/// Boosted trees that `--setup trees` fits.
+priv const TREES: u64 = 100
+
 /// `.None` when they do not follow `USAGE`.
-priv fn parse_arguments(args: [str]) -> Option<Arguments> {
+priv fn parse_arguments(args: [str], trees: u64) -> Option<Arguments> {
     let paths: Vec<str> = []
     let setup: Setup = .Averages
     let i: u64 = 0
@@ -20,7 +23,7 @@ priv fn parse_arguments(args: [str]) -> Option<Arguments> {
             if i == args.len() { return .None }
             setup = match args[i] {
                 "averages" => .Averages
-                "trees" => .Trees
+                "trees" => .Trees { trees }
                 _ => { return .None }
             }
         } else if args[i].starts_with("--") {
@@ -48,12 +51,12 @@ priv fn report(r: calibre.RolloutResult) -> str {
 /// `vn2.main FOLDER [ORDERS] [--setup averages|trees]`: print the cost of the orders on the CSV files
 /// of FOLDER, and write the orders to the file ORDERS.
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
-    provide { std.tasks.PoolTasks } { run_command(std.os.args()) }
+    provide { std.tasks.PoolTasks } { run_command(std.os.args(), TREES) }
 }
 
 /// The program on its arguments. It returns the exit status.
-pub fn run_command(words: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
-    let .Some(args) = parse_arguments(words) else {
+priv fn run_command(words: [str], trees: u64) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let .Some(args) = parse_arguments(words, trees) else {
         std.sys.Stdio.eprintln(USAGE)
         return 2
     }
@@ -63,8 +66,8 @@ pub fn run_command(words: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.ta
         std.sys.Stdio.write_out(report(done.rollout))?
         0
     } catch {
-        BadFile { path, reason } => { std.sys.Stdio.eprintln("vn2: ${path}: ${reason}"); 1 }
-        calibre.Invalid { reason } => { std.sys.Stdio.eprintln("vn2: ${reason}"); 1 }
-        std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("vn2: ${path}: ${kind}"); 1 }
+        BadFile { path, reason } => { std.sys.Stdio.eprintln("vn2: $path: $reason"); 1 }
+        calibre.Invalid { reason } => { std.sys.Stdio.eprintln("vn2: $reason"); 1 }
+        std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("vn2: $path: $kind"); 1 }
     }
 }

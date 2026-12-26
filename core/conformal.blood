@@ -54,7 +54,7 @@ priv fn check_target(t: Target, f: Forecasts) -> u64 fails { Invalid } {
         if first == 0 || first > last || last > f.horizon || columns == 0 || columns - 1 > f.horizon - last {
             fail Invalid { reason: "a span needs 1 <= first <= last, a column, and a last column inside the horizon" }
         }
-        if f.quantiles.len() > 0 && first != last { fail Invalid { reason: "a sum of quantiles is no quantile of the sum: these columns need one step" } }
+        if !f.quantiles.is_empty() && first != last { fail Invalid { reason: "a sum of quantiles is no quantile of the sum: these columns need one step" } }
     }
     columns
 }
@@ -145,11 +145,12 @@ pub enum Field {
     LowThreshold,
 }
 
-/// Fields with one threshold per cell.
-const FIELDS: u64 = 5
+/// Fields of a node: only a score with a threshold for each tail has `LowThreshold`.
+priv fn fields_of(score: Score) -> u64 { if score is .Asymmetric { 6 } else { 5 } }
 
-priv fn Field.index(f: Field) -> u64 {
-    match f {
+/// First value of a field in the block of a node, for fields of `size` values.
+priv fn place_of(field: Field, size: u64) -> u64 {
+    let index: u64 = match field {
         .Truth => 0
         .Score => 1
         .Threshold => 2
@@ -157,6 +158,7 @@ priv fn Field.index(f: Field) -> u64 {
         .Upper => 4
         .LowThreshold => 5
     }
+    index * size
 }
 
 /// Values `[C, O]` of one field of a node.
@@ -164,8 +166,8 @@ pub fn Bounds.of(b: Bounds, node: u64, field: Field) -> [f32] {
     let size = b.columns * b.origins
     let row = b.cells.len() / b.count
     // A row without a threshold for each tail ends before `LowThreshold`.
-    let index = if field.index() * size < row { field.index() } else { Field.Threshold.index() }
-    let at = node * row + index * size
+    let own = place_of(field, size)
+    let at = node * row + (if own < row { own } else { place_of(.Threshold, size) })
     b.cells.view_of()[at..at + size]
 }
 
@@ -185,18 +187,18 @@ priv fn observe(p: Panel, node: u64, origins: [u64], step: u64, mut out: [f32]) 
 /// Sum over `steps` of the rows that `read` writes. NaN in one step makes the total NaN.
 priv fn total(mut out: [f32], first: u64, last: u64, read: (u64, mut [f32]) -> ()) {
     let n = out.len()
-    let sum: Vec<f64> = Vec.filled<f64>(n, 0.0)
+    let sum = Vec.filled<f64>(n, 0.0)
     for step in first..=last {
         read(step, mut out[0..n])
-        accumulate(mut sum.items.slice_mut(0, n), out)
+        accumulate(mut sum, out)
     }
     for o in 0..n { out[o] = sum[o].to_f32() }
 }
 
 /// True when one of the steps `first..=last` after `origin` is censored.
-priv fn is_censored(p: Panel, node: u64, origin: u64, first: u64, last: u64) -> bool {
+priv fn any_censored(p: Panel, node: u64, origin: u64, first: u64, last: u64) -> bool {
     for step in first..=last {
-        if p.flagged(node, origin + step) { return true }
+        if p.is_censored(node, origin + step) { return true }
     }
     false
 }
@@ -206,18 +208,18 @@ priv fn check_method(m: Calibrator, levels: [f64], score: Score) fails { Invalid
     let count = levels.len()
     match m {
         .Split { window, groups } => {
-            if window == 0 { fail Invalid { reason: "the window must be at least 1" } }
-            if groups is .Some(labels) && labels.len() != count { fail Invalid { reason: "a pool needs one label per node" } }
+            check_window(window)?
+            if groups is .Some(labels) { check_labels(labels, count)? }
         }
         .Adaptive { gamma, window, .. } => {
-            if window == 0 { fail Invalid { reason: "the window must be at least 1" } }
+            check_window(window)?
             check_single(score)?
             check_step(gamma)?
         }
         .Recent { rho, window } => check_recent(rho, window, levels, score)?
         .Shortest { window, grid } => {
-            if window == 0 { fail Invalid { reason: "the window must be at least 1" } }
-            check_interval(grid, score)?
+            check_window(window)?
+            check_shortest(grid, score)?
         }
         .Forest { forest } => check_forest(forest, score)?
         .Experts { gammas, interval, window, .. } => {
@@ -237,17 +239,28 @@ priv fn check_method(m: Calibrator, levels: [f64], score: Score) fails { Invalid
     }
 }
 
+/// Refuse a plan over the columns when the nodes of a column do not share their delay. `delays` has a row
+/// of `columns` delays per node, or one row for all.
+priv fn check_delays(m: Calibrator, delays: [u64], columns: u64) fails { Invalid } {
+    if !(m is .Censored { method: .Bellman { .. }, .. }) { return }
+    for at in columns..delays.len() {
+        if delays[at] != delays[at - columns] { fail Invalid { reason: "one plan needs the same delay for every node of a column" } }
+    }
+}
+
 /// Refuse a pair of thresholds.
 priv fn check_single(score: Score) fails { Invalid } {
     if score is .Asymmetric { fail Invalid { reason: "this method moves one threshold, not a pair" } }
 }
 
+priv fn check_level(level: f64) fails { Invalid } {
+    if !(level > 0.0 && level < 1.0) { fail Invalid { reason: "a level must be strictly between 0 and 1" } }
+}
+
 /// Refuse levels that are not one value per node, between 0 and 1.
 priv fn check_levels(levels: [f64], count: u64) fails { Invalid } {
     if levels.len() != count { fail Invalid { reason: "each node needs a level" } }
-    for level in levels {
-        if !(level > 0.0 && level < 1.0) { fail Invalid { reason: "a level must be strictly between 0 and 1" } }
-    }
+    for level in levels { check_level(level)? }
 }
 
 /// Refuse the settings of a method for censored sales that do not fit its law, the levels of the nodes
@@ -294,13 +307,13 @@ priv fn check_scores(law: Law, count: u64, score: Score) fails { Invalid } {
 }
 
 priv fn check_step(gamma: f64) fails { Invalid } {
-    if !positive(gamma) { fail Invalid { reason: "gamma must be finite and above 0" } }
+    if !is_positive(gamma) { fail Invalid { reason: "gamma must be finite and above 0" } }
 }
 
 /// Refuse forecasts that do not fit the score, or without a value per node, step, origin and quantile.
 priv fn check_forecasts(f: Forecasts, score: Score) fails { Invalid } {
     check_quantiles(f.quantiles, score)?
-    let depth = std.num.max(f.quantiles.len(), 1)
+    let depth = depth_of(f.quantiles)
     if f.points.len() != f.count * f.horizon * f.origins.len() * depth { fail Invalid { reason: "forecasts need a value per node, step, origin and quantile" } }
 }
 
@@ -308,7 +321,7 @@ priv fn check_forecasts(f: Forecasts, score: Score) fails { Invalid } {
 priv fn check_seed(seed: Seed, f: Forecasts, score: Score) fails { Invalid } {
     if reads_quantiles(score) { fail Invalid { reason: "the errors of a seed need a score on point forecasts" } }
     let k = seed.origins.len()
-    if k == 0 || !increasing(seed.origins) { fail Invalid { reason: "a seed needs an origin, and strictly increasing origins" } }
+    if k == 0 || !is_increasing(seed.origins) { fail Invalid { reason: "a seed needs an origin, and strictly increasing origins" } }
     if seed.errors.len() != f.count * f.horizon * k { fail Invalid { reason: "a seed needs an error per node, step and origin" } }
     for x in seed.errors {
         if x.is_infinite() { fail Invalid { reason: "the errors of a seed must be finite or NaN" } }
@@ -318,19 +331,19 @@ priv fn check_seed(seed: Seed, f: Forecasts, score: Score) fails { Invalid } {
 /// Scores `[N, C, K]` of the errors of a seed.
 priv fn seed_scores(seed: Seed, f: Forecasts, target: Target, columns: u64, score: Score) -> Vec<f32> {
     let k = seed.origins.len()
-    let out: Vec<f32> = Vec.filled<f32>(f.count * columns * k, 0.0)
-    let sums: Vec<f32> = Vec.filled<f32>(k, 0.0)
+    let out = Vec.filled<f32>(f.count * columns * k, 0.0)
+    let sums = Vec.filled<f32>(k, 0.0)
     // An error is the truth of a forecast of 0.
-    let zeros: Vec<f32> = Vec.filled<f32>(k, 0.0)
+    let zeros = Vec.filled<f32>(k, 0.0)
     for node in 0..f.count {
         for c in 0..columns {
             let (first, last) = covered(target, node, c)
-            total(mut sums.items.slice_mut(0, k), first, last) { step, mut row =>
+            total(mut sums, first, last) { step, mut row =>
                 let at = (node * f.horizon + step - 1) * k
                 let _ = std.slice.copy_from(mut row, seed.errors.view_of()[at..at + k])
             }
             let at = (node * columns + c) * k
-            score_row(score, [], zeros, sums, mut out.items.slice_mut(at, at + k))
+            score_row(score, [], zeros, sums, mut out.slice_mut(at, at + k))
         }
     }
     out
@@ -340,9 +353,9 @@ priv fn seed_scores(seed: Seed, f: Forecasts, target: Target, columns: u64, scor
 /// order. A cell without one of its quantiles has none.
 priv fn target_points(f: Forecasts, target: Target, columns: u64) -> Vec<f32> needs { std.tasks.Tasks } {
     let n = f.origins.len()
-    let depth = std.num.max(f.quantiles.len(), 1)
+    let depth = depth_of(f.quantiles)
     let row = n * depth
-    let points: Vec<f32> = Vec.filled<f32>(f.count * columns * row, 0.0)
+    let points = Vec.filled<f32>(f.count * columns * row, 0.0)
     std.tasks.par_for_chunks_mut(mut points, columns * row) { node, mut out =>
         for c in 0..columns {
             let (first, last) = covered(target, node, c)
@@ -366,17 +379,19 @@ priv fn target_points(f: Forecasts, target: Target, columns: u64) -> Vec<f32> ne
 /// Write the thresholds `[O]` of a column, or the lower and the upper ones `[2, O]` of a `pair`.
 priv fn write_thresholds(thresholds: [f32], pair: bool, c: u64, size: u64, mut block: [f32]) {
     let n = if pair { thresholds.len() / 2 } else { thresholds.len() }
-    if pair { let _ = std.slice.copy_from(mut block[5 * size + c * n..5 * size + (c + 1) * n], thresholds[0..n]) }
-    let _ = std.slice.copy_from(mut block[2 * size + c * n..2 * size + (c + 1) * n], thresholds[thresholds.len() - n..])
+    let low = place_of(.LowThreshold, size) + c * n
+    let high = place_of(.Threshold, size) + c * n
+    if pair { let _ = std.slice.copy_from(mut block[low..low + n], thresholds[0..n]) }
+    let _ = std.slice.copy_from(mut block[high..high + n], thresholds[thresholds.len() - n..])
 }
 
 /// Write the bounds of a column from its forecasts and thresholds.
 priv fn write_bounds(score: Score, quantiles: [f64], cells: [f32], c: u64, size: u64, mut block: [f32]) {
-    let depth = std.num.max(quantiles.len(), 1)
+    let depth = depth_of(quantiles)
     let n = cells.len() / depth
-    let limits = 2 * size + c * n
-    let lower = 3 * size + c * n
-    let upper = 4 * size + c * n
+    let limits = place_of(.Threshold, size) + c * n
+    let lower = place_of(.Lower, size) + c * n
+    let upper = place_of(.Upper, size) + c * n
     match score {
         .Signed | .Absolute => {
             for o in 0..n {
@@ -386,8 +401,9 @@ priv fn write_bounds(score: Score, quantiles: [f64], cells: [f32], c: u64, size:
             }
         }
         .Asymmetric => {
+            let low = place_of(.LowThreshold, size) + c * n
             for o in 0..n {
-                block[lower + o] = cells[o] + block[5 * size + c * n + o]
+                block[lower + o] = cells[o] + block[low + o]
                 block[upper + o] = cells[o] + block[limits + o]
             }
         }
@@ -416,10 +432,10 @@ priv fn upper_bound(score: Score, quantiles: [f64], cell: [f32], thresholds: [f3
         let knots: Vec<f64> = []
         return if load_knots(cell, mut knots) { curve_bounds(score, knots, quantiles, thresholds[0].to_f64()).1 } else { std.f64.NAN }
     }
-    let block: Vec<f32> = Vec.filled<f32>(FIELDS + 1, 0.0)
+    let block = Vec.filled<f32>(fields_of(score), 0.0)
     write_thresholds(thresholds, score is .Asymmetric, 0, 1, mut block)
     write_bounds(score, quantiles, cell, 0, 1, mut block)
-    block[Field.Upper.index()].to_f64()
+    block[place_of(.Upper, 1)].to_f64()
 }
 
 /// Replay the calibration in real time: the bound of an origin reads only the targets that
@@ -434,10 +450,14 @@ pub fn replay(f: Forecasts, truth: Panel, target: Target, levels: [f64], score: 
     check_levels(levels, f.count)?
     check_forecasts(f, score)?
     let n = f.origins.len()
-    let depth = std.num.max(f.quantiles.len(), 1)
+    let depth = depth_of(f.quantiles)
     check_method(method, levels, score)?
     let columns = check_target(target, f)?
-    if method is .Censored { method: .Bellman { .. }, .. } && target is .Spans { last, .. } && !same_values(last) { fail Invalid { reason: "one plan needs the same delay for every node of a column" } }
+    let delays: Vec<u64> = []
+    for node in 0..(if target is .Spans { .. } { f.count } else { 1 }) {
+        for c in 0..columns { delays.push(covered(target, node, c).1) }
+    }
+    check_delays(method, delays, columns)?
     let seed_origins: [u64] = []
     let seeds: Vec<f32> = []
     if seed is .Some(past) {
@@ -448,10 +468,6 @@ pub fn replay(f: Forecasts, truth: Panel, target: Target, levels: [f64], score: 
         seeds = seed_scores(past, f, target, columns, score)
     }
     let seed_width = seed_origins.len()
-    let delays: Vec<u64> = []
-    for node in 0..(if target is .Spans { .. } { f.count } else { 1 }) {
-        for c in 0..columns { delays.push(covered(target, node, c).1) }
-    }
     let calendar = schedules(move delays, f.origins, seed_origins, is_pending(method))
     if method is .Risk { .. } {
         for when in calendar {
@@ -465,18 +481,18 @@ pub fn replay(f: Forecasts, truth: Panel, target: Target, levels: [f64], score: 
     let points: Vec<f32> = if in_place { [] } else { target_points(f, target, columns) }
     let centers: [f32] = if in_place { f.points } else { points }
     let pair = score is .Asymmetric
-    let row = (if pair { FIELDS + 1 } else { FIELDS }) * size
+    let row = fields_of(score) * size
     let alone = is_solo(method)
     let capped = method is .Adaptive { cap: true, .. } | .Experts { cap: true, .. }
     let tallies = std.sync.Mutex.new(Vec.filled<Tally>(columns * calendar.len(), Tally {}))
-    let cells: Vec<f32> = Vec.filled<f32>(f.count * row, 0.0)
+    let cells = Vec.filled<f32>(f.count * row, 0.0)
     std.tasks.par_for_chunks_mut(mut cells, row) { node, mut block =>
         let solo = new_solo(method, seed_width + n)
         let both: Vec<f32> = if pair { Vec.filled<f32>(2 * n, 0.0) } else { [] }
         for c in 0..columns {
-            let truths = c * n
-            let scores = size + c * n
-            let limits = 2 * size + c * n
+            let truths = place_of(.Truth, size) + c * n
+            let scores = place_of(.Score, size) + c * n
+            let limits = place_of(.Threshold, size) + c * n
             let cell = centers[(node * size + c * n) * depth..(node * size + (c + 1) * n) * depth]
             let (first, last) = covered(target, node, c)
             if first == last {
@@ -486,16 +502,16 @@ pub fn replay(f: Forecasts, truth: Panel, target: Target, levels: [f64], score: 
             }
             let slot = schedule_at(calendar, last)
             let past = calendar[slot].seeds
-            score_row(score, f.quantiles, cell, block[truths..truths + n], mut solo.scores.items.slice_mut(past, past + n))
+            score_row(score, f.quantiles, cell, block[truths..truths + n], mut solo.scores.slice_mut(past, past + n))
             let _ = std.slice.copy_from(mut block[scores..scores + n], solo.scores.view_of()[past..past + n])
             // A team needs the scores of other nodes or columns: its thresholds come below.
             if !alone { continue }
             let at = (node * columns + c) * seed_width
-            let _ = std.slice.copy_from(mut solo.scores.items.slice_mut(0, past), seeds.view_of()[at..at + past])
+            let _ = std.slice.copy_from(mut solo.scores.slice_mut(0, past), seeds.view_of()[at..at + past])
             if method is .Risk { loss, grid } { load_candidates(mut solo.candidates, loss, grid, node, f.count, score, f.quantiles, cell, block[truths..truths + n]) }
             start_solo(mut solo, method, calendar[slot], levels[node], pair)
             if pair {
-                step_solo(mut solo, method, calendar[slot], 0, n, mut both.items.slice_mut(0, 2 * n))
+                step_solo(mut solo, method, calendar[slot], 0, n, mut both)
                 write_thresholds(both, true, c, size, mut block)
             } else {
                 step_solo(mut solo, method, calendar[slot], 0, n, mut block[limits..limits + n])
@@ -510,22 +526,22 @@ pub fn replay(f: Forecasts, truth: Panel, target: Target, levels: [f64], score: 
         std.tasks.par_for_chunks_mut(mut censored, size) { node, mut flags =>
             for c in 0..columns {
                 let (first, last) = covered(target, node, c)
-                for o in 0..n { flags[c * n + o] = is_censored(truth, node, f.origins[o], first, last) && !cells[node * row + c * n + o].is_nan() }
+                for o in 0..n { flags[c * n + o] = any_censored(truth, node, f.origins[o], first, last) && !cells[node * row + c * n + o].is_nan() }
             }
         }
     }
     let slices = std.sync.Mutex.into_inner(move tallies)
     if !alone {
-        let slots: Vec<u32> = Vec.with_capacity<u32>(f.count * columns)
+        let slots = Vec.with_capacity<u32>(f.count * columns)
         for node in 0..f.count {
             for c in 0..columns { slots.push(schedule_at(calendar, covered(target, node, c).1).to_u32()) }
         }
         let read = Trajectory {
             score, quantiles: f.quantiles, levels, columns, origins: n, points: centers
-            scores: cells.view_of()[size..], stride: row, censored
+            scores: cells.view_of()[place_of(.Score, size)..], stride: row, censored
             seeds, seed_censored: Vec.filled<bool>(seeds.len(), false), seed_width, schedules: calendar, slots
         }
-        let tails: u64 = if pair { 2 } else { 1 }
+        let tails = tails_of(score)
         let run = run_teams(read, method, tails)
         std.tasks.par_for_chunks_mut(mut cells, row) { node, mut block =>
             for c in 0..columns {
@@ -543,11 +559,4 @@ pub fn replay(f: Forecasts, truth: Panel, target: Target, levels: [f64], score: 
 
 priv fn count_tally(slices: view std.sync.Mutex<Vec<Tally>>, at: u64, more: Tally) {
     slices.with { mut held => add_tally(mut held[at], more) }
-}
-
-priv fn same_values(xs: [u64]) -> bool {
-    for x in xs {
-        if x != xs[0] { return false }
-    }
-    true
 }

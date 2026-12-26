@@ -1,14 +1,14 @@
 // The shortest interval that holds enough of the last errors, as in EnbPI (Xu and Xie, 2021).
 namespace calibre
 
-priv fn check_interval(grid: u64, score: Score) fails { Invalid } {
+priv fn check_shortest(grid: u64, score: Score) fails { Invalid } {
     if !(score is .Asymmetric) { fail Invalid { reason: "this method needs the asymmetric score" } }
     if grid < 2 { fail Invalid { reason: "an interval needs at least 2 splits of the miss rate" } }
 }
 
 /// Shortest interval between two quantiles that are `level` apart. `grid` splits of the miss rate between
 /// the two tails compete, from none below to none above, and the first one wins a tie.
-priv fn shortest(level: f64, grid: u64, quantile: |f64| -> f64) -> (f32, f32) {
+priv fn shortest(level: f64, grid: u64, quantile: f64 -> f64) -> (f32, f32) {
     let step = 1.0 / (grid - 1).to_f64()
     let lower = std.f64.NEG_INFINITY
     let upper = std.f64.INFINITY
@@ -29,7 +29,7 @@ priv fn replay_shortest(mut s: Solo, window: u64, grid: u64, when: Schedule, mut
     let n = when.known.len()
     for o in 0..n {
         slide_finite(mut s, window, when.known[o])
-        let (lower, upper) = if s.ranks.count() == 0 { (std.f32.NEG_INFINITY, std.f32.INFINITY) } else { shortest(s.level, grid) { q => s.ranks.empirical(q).to_f64() } }
+        let (lower, upper) = if s.ranks.len() == 0 { (std.f32.NEG_INFINITY, std.f32.INFINITY) } else { shortest(s.level, grid) { q => s.ranks.empirical(q).to_f64() } }
         out[o] = lower
         out[n + o] = upper
     }

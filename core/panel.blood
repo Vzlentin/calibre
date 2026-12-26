@@ -12,16 +12,17 @@ pub struct Panel {
     pub series: Vec<str>
     pub periods: u64
     pub data: Vec<f32>
-    pub indptr: Vec<u64>
+    priv indptr: Vec<u64>
     pub starts: Vec<u64>
     /// True where an observation is only a lower limit, as the sales of a stockout.
     pub censored: Option<Vec<bool>>
 }
 
-priv fn unique(names: [str]) -> bool {
-    let seen = Set.new<str>()
-    for name in names {
-        if !seen.insert(name.clone()) { return false }
+/// True when no value of `xs` comes twice.
+priv fn is_unique<T: std.Eq + std.Hash + std.Clone>(xs: [T]) -> bool {
+    let seen = Set.new<T>()
+    for x in xs {
+        if !seen.insert(x.clone()) { return false }
     }
     true
 }
@@ -37,7 +38,10 @@ priv fn largest_bits(xs: [f32]) -> u32 {
 }
 
 /// True when a value of `xs` is NaN.
-pub fn has_nan(xs: [f32]) -> bool { largest_bits(xs) > 0x7f80_0000 }
+priv fn has_nan(xs: [f32]) -> bool { largest_bits(xs) > 0x7f80_0000 }
+
+/// True when no value of `xs` is NaN or infinite.
+priv fn all_finite(xs: [f32]) -> bool { largest_bits(xs) < 0x7f80_0000 }
 
 pub fn Panel.new(
     move series: Vec<str>,
@@ -56,10 +60,14 @@ pub fn Panel.new(
         if indptr[s + 1] <= indptr[s] { fail Invalid { reason: "each series needs an observation" } }
         if starts[s] + (indptr[s + 1] - indptr[s]) > periods { fail Invalid { reason: "a series runs past the calendar" } }
     }
-    if !unique(series) { fail Invalid { reason: "series ids must be unique" } }
-    if largest_bits(data) >= 0x7f80_0000 { fail Invalid { reason: "panel values must be finite" } }
+    if !is_unique(series) { fail Invalid { reason: "series ids must be unique" } }
+    check_values(data)?
     if censored is .Some(flags) && flags.len() != data.len() { fail Invalid { reason: "censoring flags must match the observations" } }
     Panel { series: move series, periods, data: move data, indptr: move indptr, starts: move starts, censored: move censored }
+}
+
+priv fn check_values(values: [f32]) fails { Invalid } {
+    if !all_finite(values) { fail Invalid { reason: "panel values must be finite" } }
 }
 
 pub fn Panel.count(p: Panel) -> u64 { p.series.len() }
@@ -83,7 +91,7 @@ pub fn Panel.at(p: Panel, s: u64, period: u64) -> f32 {
 
 /// True when the observation of a series at a period is censored.
 @inline
-pub fn Panel.flagged(p: Panel, s: u64, period: u64) -> bool {
+pub fn Panel.is_censored(p: Panel, s: u64, period: u64) -> bool {
     let .Some(flags) = p.censored else { return false }
     let start = p.starts[s]
     let from = p.indptr[s]
@@ -91,11 +99,7 @@ pub fn Panel.flagged(p: Panel, s: u64, period: u64) -> bool {
 }
 
 /// Origins must be strictly increasing periods of the calendar.
-pub fn check_origins(p: Panel, origins: [u64]) fails { Invalid } {
-    if origins.len() == 0 { fail Invalid { reason: "at least one origin is needed" } }
-    for o in 0..origins.len() {
-        if origins[o] >= p.periods || (o > 0 && origins[o] <= origins[o - 1]) {
-            fail Invalid { reason: "origins must be strictly increasing periods of the panel" }
-        }
-    }
+priv fn check_origins(p: Panel, origins: [u64]) fails { Invalid } {
+    if origins.is_empty() { fail Invalid { reason: "at least one origin is needed" } }
+    if !is_increasing(origins) || origins[origins.len() - 1] >= p.periods { fail Invalid { reason: "origins must be strictly increasing periods of the panel" } }
 }

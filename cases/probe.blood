@@ -7,8 +7,8 @@ priv struct Probe { target: f64, level: f64 }
 
 /// Weighted mean of the values of each row that are not NaN, 0 when all are. Column `c` weighs `1 / (c + 1)`.
 priv fn row_means(x: calibre.Table) -> Vec<f64> {
-    let sums: Vec<f64> = Vec.filled<f64>(x.rows(), 0.0)
-    let weights: Vec<f64> = Vec.filled<f64>(x.rows(), 0.0)
+    let sums = Vec.filled<f64>(x.rows(), 0.0)
+    let weights = Vec.filled<f64>(x.rows(), 0.0)
     for c in 0..x.columns() {
         let weight = 1.0 / (c + 1).to_f64()
         let column = x.column(c)
@@ -30,7 +30,7 @@ priv fn mean(xs: [f64]) -> f64 {
 }
 
 priv fn fit_probe(x: calibre.Table, y: [f32]) -> Probe {
-    let targets: Vec<f64> = [v.to_f64() for v in y]
+    let targets = [v.to_f64() for v in y]
     Probe { target: mean(targets), level: mean(row_means(x)) }
 }
 

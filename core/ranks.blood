@@ -2,7 +2,7 @@ namespace calibre
 
 /// Exact conformal rank `ceil(level * (count + 1))` in 1-based order.
 /// It is 0 for `level <= 0`, and `count + 1` (no finite bound) for `level >= 1`.
-pub fn conformal_rank(count: u64, level: f64) -> u64 {
+priv fn conformal_rank(count: u64, level: f64) -> u64 {
     if level >= 1.0 { return count + 1 }
     if level <= 0.0 { return 0 }
     // The slack removes float drift: 5/6 of 6 scores is rank 5, not 6.
@@ -22,7 +22,7 @@ pub fn Ranks.new(capacity: u64) -> Ranks { Ranks { x: Vec.filled<f32>(capacity +
 
 pub fn Ranks.clear(mut r: Ranks) { r.count = 0 }
 
-pub fn Ranks.count(r: Ranks) -> u64 { r.count }
+pub fn Ranks.len(r: Ranks) -> u64 { r.count }
 
 /// How many held scores are below `score`. A plain count has no branch to predict.
 @inline
@@ -33,26 +33,26 @@ priv fn below(x: [f32], score: f32) -> u64 {
 }
 
 /// Add a finite score.
-pub fn Ranks.add(mut r: Ranks, score: f32) {
+pub fn Ranks.insert(mut r: Ranks, score: f32) {
     let n = r.count
     let at = below(r.x.view_of()[0..n], score)
-    std.slice.copy_within(mut r.x.items.slice_mut(0, n + 1), at + 1, at, n - at)
+    std.slice.copy_within(mut r.x.slice_mut(0, n + 1), at + 1, at, n - at)
     r.x[at] = score
     r.count = n + 1
 }
 
 /// Remove a score that is held.
-pub fn Ranks.drop(mut r: Ranks, score: f32) {
+pub fn Ranks.remove(mut r: Ranks, score: f32) {
     let n = r.count
     let at = below(r.x.view_of()[0..n], score)
-    std.slice.copy_within(mut r.x.items.slice_mut(0, n), at, at + 1, n - at - 1)
+    std.slice.copy_within(mut r.x.slice_mut(0, n), at, at + 1, n - at - 1)
     r.count = n - 1
 }
 
 /// Exchange a held score for a new one: only the scores between the two move.
 pub fn Ranks.replace(mut r: Ranks, old: f32, new: f32) {
     let n = r.count
-    let x = r.x.items.slice_mut(0, n)
+    let x = r.x.slice_mut(0, n)
     let from = below(x, old)
     let to = below(x, new)
     if to > from {

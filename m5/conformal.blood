@@ -1,7 +1,7 @@
 namespace m5
 
 /// Candidates of risk control, one unit apart. The Python calibre has no default for them.
-const CANDIDATES: u64 = 100
+priv const CANDIDATES: u64 = 100
 
 /// Time the calibrators that count a stockout as a day without demand. The settings are the defaults of
 /// the Python calibre where it has them.
@@ -22,7 +22,7 @@ priv fn run_conformal(move sales: Sales, out: Option<str>) -> str needs { std.ta
         let name = ["nexcp", "enbpi", "dtaci", "conformal_pid", "quantile_tracker", "risk_control"][m]
         lines.push(timed(b, name, .Span { first: 1, last: 7 }, if name == "enbpi" { .Asymmetric } else { .Signed }, methods[m], out)?)
     }
-    seconds_of(b, lines)
+    report(b, lines)
 }
 
 // `blood build m5.conformal` needs `main` to be the only function here.

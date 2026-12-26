@@ -54,11 +54,9 @@ pub enum Loss {
     Linear { scale: f64 },
 }
 
-pub fn Loss.cost(l: Loss, upper: f64, truth: f64) -> f64 { l.of(truth - upper) }
-
 /// Cost of a truth at this distance outside its bounds.
 @inline
-pub fn Loss.of(l: Loss, shortfall: f64) -> f64 {
+pub fn Loss.cost(l: Loss, shortfall: f64) -> f64 {
     if !(shortfall > 0.0) { return 0.0 }
     match l {
         .Miss => 1.0
@@ -68,31 +66,40 @@ pub fn Loss.of(l: Loss, shortfall: f64) -> f64 {
 }
 
 /// True for a finite number above 0.
-priv fn positive(x: f64) -> bool { x.is_finite() && x > 0.0 }
+priv fn is_positive(x: f64) -> bool { x.is_finite() && x > 0.0 }
+
+priv fn check_window(window: u64) fails { Invalid } {
+    if window == 0 { fail Invalid { reason: "the window must be at least 1" } }
+}
+
+/// Refuse the labels of a pool that are not one per node.
+priv fn check_labels(labels: [u32], count: u64) fails { Invalid } {
+    if labels.len() != count { fail Invalid { reason: "a pool needs one label per node" } }
+}
 
 /// Refuse a vector that does not hold one finite value above 0 per node.
 priv fn check_per_node(values: [f64], count: u64) fails { Invalid } {
     if values.len() != count { fail Invalid { reason: "a setting per node needs one value per node" } }
     for x in values {
-        if !positive(x) { fail Invalid { reason: "a weight must be finite and above 0" } }
+        if !is_positive(x) { fail Invalid { reason: "a weight must be finite and above 0" } }
     }
 }
 
 /// Refuse a law that does not fit `count` nodes or the score.
 priv fn check_law(law: Law, count: u64, score: Score) fails { Invalid } {
-    if law.window == 0 { fail Invalid { reason: "the window must be at least 1" } }
+    check_window(law.window)?
     check_single(score)?
     if law.censoring is .KaplanMeier && !is_monotone(score) {
         fail Invalid { reason: "a censored sale is no limit of this score" }
     }
     let valid = match law.scale {
         .Unit => true
-        .Forecast { power, floor } => power.is_finite() && power >= 0.0 && positive(floor)
-        .Residual { window, floor } => window > 0 && positive(floor)
+        .Forecast { power, floor } => power.is_finite() && power >= 0.0 && is_positive(floor)
+        .Residual { window, floor } => window > 0 && is_positive(floor)
     }
     if !valid { fail Invalid { reason: "a scale needs a floor above 0, a power of at least 0 and a window of at least 1" } }
     if law.pool is .Some(pool) {
-        if pool.groups.len() != count { fail Invalid { reason: "a pool needs one label per node" } }
+        check_labels(pool.groups, count)?
         check_per_node(pool.weights, count)?
     }
 }
@@ -100,8 +107,8 @@ priv fn check_law(law: Law, count: u64, score: Score) fails { Invalid } {
 priv fn check_loss(loss: Loss) fails { Invalid } {
     let valid = match loss {
         .Miss => true
-        .Exponential { rate } => positive(rate)
-        .Linear { scale } => positive(scale)
+        .Exponential { rate } => is_positive(rate)
+        .Linear { scale } => is_positive(scale)
     }
     if !valid { fail Invalid { reason: "the rate or the scale of a loss must be finite and above 0" } }
 }

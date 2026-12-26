@@ -1,12 +1,12 @@
 namespace calibre
 
-/// The arguments of a rollout with a `PolicyStepper`. Each test changes some of them.
+/// The arguments of a rollout with a `Policy.Stepper`. Each test changes some of them.
 priv struct Setup {
     on_hand: Vec<f32>
     in_transit: Vec<f32>
     /// Slots of `in_transit` per series.
     slots: u64
-    kind: PolicyKind
+    kind: Policy.Kind
     lead_time: u64
     review: u64
     max_order: Option<Vec<f32>>
@@ -24,7 +24,7 @@ priv struct Setup {
 
 /// Two series, a lead time of 1, and an order in each of 3 periods. Both policies take it: column 1
 /// is the arrival step of a projection.
-priv fn sound(kind: PolicyKind) -> Setup {
+priv fn sound(kind: Policy.Kind) -> Setup {
     Setup {
         on_hand: [3.0, 0.0]
         in_transit: [1.0, 2.0]
@@ -45,12 +45,12 @@ priv fn sound(kind: PolicyKind) -> Setup {
     }
 }
 
-priv const KINDS: [PolicyKind; 2] = [PolicyKind.OrderUpTo, PolicyKind.ProjectedOrderUpTo]
+priv const KINDS: [Policy.Kind; 2] = [Policy.Kind.OrderUpTo, Policy.Kind.ProjectedOrderUpTo]
 
 priv fn Setup.run(s: Setup) -> RolloutResult fails { Invalid } {
     let state = InventoryState.new(s.on_hand.clone(), s.in_transit.clone(), s.slots)?
     let policy = Policy.new(s.kind, s.lead_time, s.review, s.max_order.clone(), s.round_orders, s.lookahead_steps)?
-    let stepper = PolicyStepper.new(move policy, s.count, s.columns, s.points.clone(), s.bounds.clone(), s.step_points.clone())?
+    let stepper = Policy.Stepper.new(move policy, s.count, s.columns, s.points.clone(), s.bounds.clone(), s.step_points.clone())?
     rollout(state, s.demand, 0.2, 1.0, s.order_steps, mut stepper, { mut p, t, move state => p.step(t, state)? }, { mut _, _, move _, move _ => {} })?
 }
 
@@ -73,7 +73,7 @@ test "a rollout refuses the settings that no policy can follow" {
             Setup { points: [], bounds: [], step_points: .Some([]), order_steps: .Some(0), ..sound(kind) },
         ]
         for i in 0..good.len() {
-            if !good[i].runs() { std.test.fail_msg("the good setup ${i} is refused") }
+            if !good[i].runs() { std.test.fail_msg("the good setup $i is refused") }
         }
         let bad: Vec<Setup> = [
             Setup { review: 0, ..sound(kind) },
@@ -103,9 +103,9 @@ test "a rollout refuses the settings that no policy can follow" {
             bad.push(Setup { demand: [2.0, 2.0, 2.0, 2.0, 2.0, x], ..sound(kind) })
         }
         for i in 0..bad.len() {
-            if bad[i].runs() { std.test.fail_msg("the bad setup ${i} is accepted") }
+            if bad[i].runs() { std.test.fail_msg("the bad setup $i is accepted") }
         }
-        // `PolicyStepper.new` also refuses an empty maximum, so only the constructor shows this check.
+        // `Policy.Stepper.new` also refuses an empty maximum, so only the constructor shows this check.
         assert (try Policy.new(kind, 1, 1, .Some([]), false, 1)).is_err()
     }
 }
@@ -158,7 +158,7 @@ test "a settlement refuses orders and demand that do not fit, and keeps the stat
 test "a rounded order can be above the maximum, and an empty interval orders nothing" {
     for kind in KINDS {
         let policy = Policy.new(kind, 0, 1, .Some([3.5]), true, 1)?
-        let stepper = PolicyStepper.new(move policy, 4, 1, [0.0, 0.0, 0.0, 0.0], [9.0, 2.5, std.f32.NEG_INFINITY, std.f32.NAN], .None)?
+        let stepper = Policy.Stepper.new(move policy, 4, 1, [0.0, 0.0, 0.0, 0.0], [9.0, 2.5, std.f32.NEG_INFINITY, std.f32.NAN], .None)?
         let placed = stepper.step(0, InventoryState.new([0.0, 0.0, 0.0, 0.0], [], 0)?)?
         assert placed.orders == [4.0, 2.0, 0.0, 4.0]
         assert placed.capped == [true, false, false, true]
@@ -197,7 +197,7 @@ test "a projection needs a forecast of each step before the arrival" {
 }
 
 /// `sound` with one origin, where the first series has these forecasts in its column 0.
-priv fn lone(kind: PolicyKind, point: f32, bound: f32, max_order: Option<Vec<f32>>) -> Setup {
+priv fn lone(kind: Policy.Kind, point: f32, bound: f32, max_order: Option<Vec<f32>>) -> Setup {
     Setup {
         columns: 1
         points: [point, 4.0]
@@ -312,17 +312,17 @@ priv struct Refill {
 }
 
 priv fn Refill.step(r: Refill, t: u64, state: InventoryState) -> OrderResult needs { std.tasks.Tasks } fails { Invalid } {
-    if r.broken_step == .Some(t) { fail Invalid { reason: "no order in ${t}" } }
-    if r.settled != t || state.on_hand != r.stock { fail Invalid { reason: "the step ${t} does not follow the period before it" } }
-    let orders: Vec<f32> = Vec.filled<f32>(r.sold.len(), 0.0)
+    if r.broken_step == .Some(t) { fail Invalid { reason: "no order in $t" } }
+    if r.settled != t || state.on_hand != r.stock { fail Invalid { reason: "the step $t does not follow the period before it" } }
+    let orders = Vec.filled<f32>(r.sold.len(), 0.0)
     std.tasks.par_for_chunks_mut(mut orders, 1) { s, mut out => out[0] = r.sold[s] }
     OrderResult { orders: move orders, capped: Vec.filled<bool>(r.sold.len(), false) }
 }
 
 priv fn Refill.record(mut r: Refill, t: u64, sales: [f32], state: InventoryState) needs { std.tasks.Tasks } fails { Invalid } {
-    if r.broken_record == .Some(t) { fail Invalid { reason: "no sales in ${t}" } }
-    if r.settled != t { fail Invalid { reason: "the period ${t} settles out of order" } }
-    std.tasks.par_for_chunks_mut(mut r.sold, 1) { s, mut out => out[0] = out[0] + sales[s] }
+    if r.broken_record == .Some(t) { fail Invalid { reason: "no sales in $t" } }
+    if r.settled != t { fail Invalid { reason: "the period $t settles out of order" } }
+    std.tasks.par_for_chunks_mut(mut r.sold, 1) { s, mut out => out[0] += sales[s] }
     r.settled = t + 1
     r.stock = state.on_hand.clone()
 }
@@ -416,7 +416,7 @@ test "a timeline refuses decisions and settings outside the calendar" {
         Dates { review: 2, horizon: 4, ..base },
     ]
     for i in 0..bad.len() {
-        if bad[i].starts() || bad[i].ends() { std.test.fail_msg("the bad dates ${i} are accepted") }
+        if bad[i].starts() || bad[i].ends() { std.test.fail_msg("the bad dates $i are accepted") }
     }
 }
 
@@ -470,7 +470,7 @@ priv struct Loop {
     in_transit: Vec<f32>
     /// Slots of `in_transit` per series.
     slots: u64
-    kind: PolicyKind
+    kind: Policy.Kind
     lead_time: u64
     review: u64
     max_order: Option<Vec<f32>>
@@ -486,7 +486,7 @@ priv struct Loop {
 
 /// Two series, a lead time of 1, 12 periods and 10 origins. The target of both policies has 2 columns,
 /// and the last one ends 3 periods after its origin.
-priv fn closed(kind: PolicyKind) -> Loop {
+priv fn closed(kind: Policy.Kind) -> Loop {
     Loop {
         on_hand: [3.0, 0.0]
         in_transit: [1.0, 2.0]
@@ -530,10 +530,10 @@ priv fn Loop.run(l: Loop) -> ClosedLoopResult needs { std.tasks.Tasks } fails { 
 /// Check that the closed loop takes each setup of `good`, and none of `bad`.
 priv fn check_loops(good: Vec<Loop>, bad: Vec<Loop>) needs { std.tasks.Tasks, std.test.Asserts } {
     for i in 0..good.len() {
-        if (try good[i].run()).is_err() { std.test.fail_msg("the good loop ${i} is refused") }
+        if (try good[i].run()).is_err() { std.test.fail_msg("the good loop $i is refused") }
     }
     for i in 0..bad.len() {
-        if (try bad[i].run()).is_ok() { std.test.fail_msg("the bad loop ${i} is accepted") }
+        if (try bad[i].run()).is_ok() { std.test.fail_msg("the bad loop $i is accepted") }
     }
 }
 
@@ -568,7 +568,7 @@ test "a closed loop never reads the demand that the stock hid" {
                 let early: u64 = 0
                 for i in 0..demand.len() {
                     if seen.rollout.end_inventory[i] == 0.0 {
-                        demand[i] = demand[i] + 5.0
+                        demand[i] += 5.0
                         // The targets of this period end before the last order.
                         if i % 12 < 7 { early += 1 }
                     }
@@ -722,7 +722,7 @@ test "a closed loop refuses a method without steps" {
         for trial in batch_trials() {
             // `replay` takes the method with this score.
             assert taken(trial.score, trial.method)?
-            let forecasts = if on_quantiles(trial.score) { banded() } else { level(3, [o for o in 4..14u64]) }
+            let forecasts = if reads_quantiles(trial.score) { banded() } else { level(3, [o for o in 4..14u64]) }
             let base = Loop { score: trial.score, forecasts: move forecasts, ..closed(.ProjectedOrderUpTo) }
             check_loops([Loop { method: .Split { window: 6 }, ..base.clone() }], [Loop { method: trial.method.clone(), ..base.clone() }])
         }
@@ -782,7 +782,7 @@ test "a closed loop refuses a seed that does not fit its score or its origins" {
 
 /// One series without stock or lead time, and 3 orders from the origins 4 to 6. The errors of the seed are
 /// 1, 2 and 3 at the origins 1 to 3, and 50 at the origins `later`.
-priv fn seeded(kind: PolicyKind, later: [u64]) -> Loop {
+priv fn seeded(kind: Policy.Kind, later: [u64]) -> Loop {
     let errors: Vec<f32> = [1.0, 2.0, 3.0]
     let origins: Vec<u64> = [1, 2, 3]
     for origin in later {

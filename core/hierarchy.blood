@@ -6,8 +6,8 @@ namespace calibre
 pub struct Hierarchy {
     pub nodes: Vec<str>
     pub level: Vec<u32>
-    pub indptr: Vec<u64>
-    pub members: Vec<u32>
+    priv indptr: Vec<u64>
+    priv members: Vec<u32>
     pub bottoms: u64
 }
 
@@ -34,7 +34,7 @@ priv fn factorize(values: [str]) -> Factor {
     }
     let names: Vec<str> = found.keys_view().to_vec()
     names.sort()
-    let rank: Vec<u32> = Vec.filled<u32>(names.len(), 0)
+    let rank = Vec.filled<u32>(names.len(), 0)
     for i in 0..names.len() {
         let code = found.lookup(names[i]) ?? 0
         rank[code.to_u64()] = i.to_u32()
@@ -60,7 +60,7 @@ pub fn Hierarchy.from_attributes(
         if a.values.len() != n { fail Invalid { reason: "an attribute must have one value per series" } }
     }
     let total = include_total && n > 1
-    let factors: Vec<Factor> = [factorize(a.values) for a in attributes]
+    let factors = [factorize(a.values) for a in attributes]
     let h = Hierarchy {
         nodes: series.to_vec()
         level: Vec.filled<u32>(n, 0)
@@ -70,9 +70,9 @@ pub fn Hierarchy.from_attributes(
     }
     let seen: Set<Vec<u32>> = Set.new()
     let next: u32 = 1
-    let keys: Vec<u64> = Vec.filled<u64>(n, 0)
+    let keys = Vec.filled<u64>(n, 0)
     for columns in levels {
-        if columns.len() == 0 { fail Invalid { reason: "a level needs an attribute" } }
+        if columns.is_empty() { fail Invalid { reason: "a level needs an attribute" } }
         for c in columns {
             if c >= attributes.len() { fail Invalid { reason: "a level names an unknown attribute" } }
         }
@@ -82,7 +82,7 @@ pub fn Hierarchy.from_attributes(
             // The series breaks ties, so the members of a group stay in order.
             keys[i] = (key << 32) | i
         }
-        std.slice.sort_u64(mut keys.items.slice_mut(0, n))
+        std.slice.sort_u64(mut keys)
         let added = false
         let from: u64 = 0
         while from < n {
@@ -90,7 +90,7 @@ pub fn Hierarchy.from_attributes(
             let to = from
             while to < n && keys[to] >> 32 == group { to += 1 }
             let size = to - from
-            let sums: Vec<u32> = [(keys[i] & 0xffff_ffff).to_u32() for i in from..to]
+            let sums = [(keys[i] & 0xffff_ffff).to_u32() for i in from..to]
             from = to
             if size == 1 || (total && size == n) || seen.contains(sums) { continue }
             h.nodes.push(node_name(attributes, factors, columns, group))
@@ -105,10 +105,10 @@ pub fn Hierarchy.from_attributes(
     if total {
         h.nodes.push("total")
         h.level.push(next)
-        for i in 0..n { h.members.push(i.to_u32()) }
+        h.members.append_move([i.to_u32() for i in 0..n])
         h.indptr.push(h.members.len())
     }
-    if !unique(h.nodes) { fail Invalid { reason: "node labels must be unique" } }
+    if !is_unique(h.nodes) { fail Invalid { reason: "node labels must be unique" } }
     h
 }
 
@@ -120,7 +120,7 @@ priv fn node_name(attributes: [Attribute], factors: [Factor], columns: [u64], gr
         let c = columns[columns.len() - 1 - i]
         let size = factors[c].names.len()
         parts.push("${attributes[c].name}=${factors[c].names[rest % size]}")
-        rest = rest / size
+        rest /= size
     }
     parts.reverse()
     std.text.join(parts, "/")
@@ -153,22 +153,22 @@ pub fn Hierarchy.aggregate(h: Hierarchy, p: Panel) -> Panel needs { std.tasks.Ta
     }
     let n = h.count()
     let periods = p.periods
-    let dense: Vec<f32> = Vec.filled<f32>(n * periods, 0.0)
+    let dense = Vec.filled<f32>(n * periods, 0.0)
     std.tasks.par_for_chunks_mut(mut dense, periods) { node, mut row =>
         if node < h.bottoms {
             let _ = std.slice.copy_from(mut row[p.starts[node]..p.starts[node] + p.row(node).len()], p.row(node))
         } else {
-            let sum: Vec<f64> = Vec.filled<f64>(periods, 0.0)
+            let sum = Vec.filled<f64>(periods, 0.0)
             for s in h.children(node) {
                 let x = p.row(s.to_u64())
                 let a = p.starts[s.to_u64()]
-                accumulate(mut sum.items.slice_mut(a, a + x.len()), x)
+                accumulate(mut sum.slice_mut(a, a + x.len()), x)
             }
             for t in 0..periods { row[t] = sum[t].to_f32() }
         }
     }
     // The series are finite, but a sum can pass the range of float32.
-    if largest_bits(dense.view_of()[h.bottoms * periods..n * periods]) >= 0x7f80_0000 { fail Invalid { reason: "panel values must be finite" } }
+    check_values(dense.view_of()[h.bottoms * periods..n * periods])?
     let starts: Vec<u64> = Vec.with_capacity(n)
     let indptr: Vec<u64> = [0]
     for node in 0..n {
@@ -184,7 +184,7 @@ pub fn Hierarchy.aggregate(h: Hierarchy, p: Panel) -> Panel needs { std.tasks.Ta
     }
     let censored: Option<Vec<bool>> = .None
     if p.censored is .Some(flags) {
-        let any: Vec<bool> = Vec.filled<bool>(n * periods, false)
+        let any = Vec.filled<bool>(n * periods, false)
         std.tasks.par_for_chunks_mut(mut any, periods) { node, mut row =>
             for s in h.children(node) {
                 let i = s.to_u64()

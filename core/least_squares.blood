@@ -1,10 +1,10 @@
 namespace calibre
 
 /// Singular values at or below this share of the largest one are 0, as in `LinearRegression` of scikit-learn.
-const RANK_SHARE: f64 = 1e-6
+priv const RANK_SHARE: f64 = 1e-6
 
 /// Sweeps of the Jacobi method. It needs about ten.
-const SWEEPS: u64 = 60
+priv const SWEEPS: u64 = 60
 
 /// The `b [L]` with the smallest norm that minimizes `|x b - y|`, for `y [R]` and the columns
 /// `x [L, R]`, which it overwrites.
@@ -15,7 +15,7 @@ priv fn least_squares(mut x: Vec<f64>, y: [f64]) -> Vec<f64> {
     let rows = y.len()
     let columns = x.len() / rows
     // The turns `[L, L]`, one row per column of `x`.
-    let turns: Vec<f64> = Vec.filled<f64>(columns * columns, 0.0)
+    let turns = Vec.filled<f64>(columns * columns, 0.0)
     for l in 0..columns { turns[l * columns + l] = 1.0 }
     for _ in 0..SWEEPS {
         let done = true
@@ -35,7 +35,7 @@ priv fn least_squares(mut x: Vec<f64>, y: [f64]) -> Vec<f64> {
     }
     let largest: f64 = 0.0
     for l in 0..columns { largest = std.f64.max(largest, dot_columns(x, rows, l, l)) }
-    let out: Vec<f64> = Vec.filled<f64>(columns, 0.0)
+    let out = Vec.filled<f64>(columns, 0.0)
     for l in 0..columns {
         let square = dot_columns(x, rows, l, l)
         if !(square > RANK_SHARE * RANK_SHARE * largest) { continue }

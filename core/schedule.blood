@@ -16,10 +16,10 @@ priv struct Schedule {
 
 priv fn is_complete(origin: u64, delay: u64, now: u64) -> bool { origin < now && now - origin >= delay }
 
-/// True for origins that increase strictly.
-priv fn increasing(origins: [u64]) -> bool {
-    for i in 1..origins.len() {
-        if origins[i] <= origins[i - 1] { return false }
+/// True for values that increase strictly.
+priv fn is_increasing<T: std.Ord>(xs: [T]) -> bool {
+    for i in 1..xs.len() {
+        if xs[i] <= xs[i - 1] { return false }
     }
     true
 }
@@ -35,12 +35,12 @@ priv fn schedules(move delays: Vec<u64>, origins: [u64], seed_origins: [u64], pe
         let seeds: u64 = 0
         while seeds < seed_origins.len() && (pending || is_complete(seed_origins[seeds], delay, origins[0])) { seeds += 1 }
         let settled: u64 = 0
-        let seed_known: Vec<u64> = Vec.with_capacity<u64>(seeds)
+        let seed_known = Vec.with_capacity<u64>(seeds)
         for now in seed_origins[0..seeds] {
             while is_complete(seed_origins[settled], delay, now) { settled += 1 }
             seed_known.push(settled)
         }
-        let known: Vec<u64> = Vec.with_capacity<u64>(origins.len())
+        let known = Vec.with_capacity<u64>(origins.len())
         let complete: u64 = 0
         for now in origins {
             while settled < seeds && is_complete(seed_origins[settled], delay, now) { settled += 1 }

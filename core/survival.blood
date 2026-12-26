@@ -1,7 +1,7 @@
 namespace calibre
 
 /// Slack on survival comparisons, so that float drift in the product limit cannot move a rank.
-const SLACK: f64 = 1e-10
+priv const SLACK: f64 = 1e-10
 
 @derive(Copy)
 priv struct Entry {
@@ -38,7 +38,7 @@ pub fn Survival.clear(mut s: Survival) {
 }
 
 /// Number of scores in the window.
-pub fn Survival.count(s: Survival) -> u64 { s.entries.len() }
+pub fn Survival.len(s: Survival) -> u64 { s.entries.len() }
 
 pub fn Survival.largest(s: Survival) -> f64 { s.entries[s.entries.len() - 1].score }
 
@@ -46,7 +46,7 @@ pub fn Survival.largest(s: Survival) -> f64 { s.entries[s.entries.len() - 1].sco
 pub fn Survival.pick(s: Survival, rank: u64) -> f64 { s.entries[rank - 1].score }
 
 /// Give a finite score to the next `turn`.
-pub fn Survival.add(mut s: Survival, score: f64, censored: bool, weight: f64, origin: u64) {
+pub fn Survival.insert(mut s: Survival, score: f64, censored: bool, weight: f64, origin: u64) {
     s.fresh.push(Entry { score, weight, origin: origin.to_u32(), censored })
 }
 
@@ -131,9 +131,9 @@ pub fn Survival.quantile(s: Survival, tau: f64) -> f64 {
 /// Conformal quantile: the law gets one more score at `+inf`. Without censoring and with equal
 /// weights, it is the score of `conformal_rank`.
 pub fn Survival.conformal_quantile(s: Survival, level: f64) -> f64 {
-    if s.count() == 0 || level >= 1.0 { return std.f64.INFINITY }
+    if s.len() == 0 || level >= 1.0 { return std.f64.INFINITY }
     if level <= 0.0 { return std.f64.NEG_INFINITY }
-    s.quantile(level * (1.0 + 1.0 / s.count().to_f64()))
+    s.quantile(level * (1.0 + 1.0 / s.len().to_f64()))
 }
 
 /// Quantiles at the increasing `probs`, inside the scores of the window, and the mass above each
@@ -163,7 +163,7 @@ pub fn Survival.tails(s: Survival, theta: [f64], mut tail: [f64]) {
 
 /// Sum of `at(i)` for `first <= i < to`, with the bits that `numpy.sum` gives for the values `from..to`
 /// when those before `first` are 0: 8 running sums in each block of at most 128 values.
-priv fn numpy_sum(from: u64, to: u64, first: u64, at: (u64) -> f64) -> f64 {
+priv fn numpy_sum(from: u64, to: u64, first: u64, at: u64 -> f64) -> f64 {
     if to <= first { return 0.0 }
     let n = to - from
     if n > 128 {
@@ -200,9 +200,9 @@ pub fn Survival.expected_loss(mut s: Survival, loss: Loss, theta: f64, score: f6
     let tail = s.above[0]
     let mass = s.mass_from(first) + tail
     // No mass is left: a score above the threshold is a sure miss, and nothing is known below it.
-    if mass <= SLACK { return if score > theta { loss.cost(upper, kappa * score) } else { 1.0 } }
+    if mass <= SLACK { return if score > theta { loss.cost(kappa * score - upper) } else { 1.0 } }
     // The jumps up to the bound cost nothing.
     let missed = std.num.max(first, n - std.slice.partition_point(s.jumps) { jump => kappa * jump > upper })
-    let cost = if loss is .Miss { s.mass_from(missed) } else { numpy_sum(0, n, missed) { i => s.masses[i] * loss.cost(upper, kappa * s.jumps[n - 1 - i]) } }
+    let cost = if loss is .Miss { s.mass_from(missed) } else { numpy_sum(0, n, missed) { i => s.masses[i] * loss.cost(kappa * s.jumps[n - 1 - i] - upper) } }
     (cost + tail) / mass
 }

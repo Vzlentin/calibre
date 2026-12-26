@@ -27,15 +27,15 @@ pub fn bottom_up_errors(e: FitErrors, h: Hierarchy) -> FitErrors needs { std.tas
 /// Values `[N, size]` of the nodes from those of the bottom series. With `skip`, a node leaves out
 /// the NaN values of its series.
 priv fn sum_bottoms(bottoms: [f32], size: u64, h: Hierarchy, skip: bool) -> Vec<f32> needs { std.tasks.Tasks } {
-    let nodes: Vec<f32> = Vec.filled<f32>(h.count() * size, 0.0)
+    let nodes = Vec.filled<f32>(h.count() * size, 0.0)
     std.tasks.par_for_chunks_mut(mut nodes, size) { node, mut out =>
         if node < h.bottoms {
             let _ = std.slice.copy_from(mut out, bottoms[node * size..(node + 1) * size])
         } else if skip {
             sum_known(bottoms, h.children(node), mut out)
         } else {
-            let sum: Vec<f64> = Vec.filled<f64>(size, 0.0)
-            for s in h.children(node) { accumulate(mut sum.items.slice_mut(0, size), bottoms[s.to_u64() * size..(s.to_u64() + 1) * size]) }
+            let sum = Vec.filled<f64>(size, 0.0)
+            for s in h.children(node) { accumulate(mut sum, bottoms[s.to_u64() * size..(s.to_u64() + 1) * size]) }
             for i in 0..size { out[i] = sum[i].to_f32() }
         }
     }

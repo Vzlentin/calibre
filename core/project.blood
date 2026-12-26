@@ -1,14 +1,14 @@
 namespace calibre
 
 /// Right sides that one task solves together. It is a multiple of `LANES`.
-const SIDES: u64 = 64
+priv const SIDES: u64 = 64
 
 /// Below this pivot of the scaled matrix, a projection takes `PASSES` passes in the place of one.
-const SAFE_PIVOT: f64 = 1e-6
-const PASSES: u64 = 4
+priv const SAFE_PIVOT: f64 = 1e-6
+priv const PASSES: u64 = 4
 
 /// Least variance of a node, as in calibre.
-const LEAST_VARIANCE: f64 = 1e-12
+priv const LEAST_VARIANCE: f64 = 1e-12
 
 /// How a reconciler weighs the errors of the nodes. Bottom-up is `bottom_up`.
 ///
@@ -81,12 +81,12 @@ pub fn Reconciler.fit(r: Reconciler, h: Hierarchy) -> Projection from { h } need
     }
     let gaps = common_gaps(w, rows, m.rows.len())
     if w.columns > 0 {
-        let opposite: Vec<f64> = [-x for x in gaps]
+        let opposite = [-x for x in gaps]
         let size = w.columns * TILE
         std.tasks.par_for_chunks_mut(mut m.rows, 1) { i, mut row =>
             let left = Strided { x: opposite.view_of()[i * size..(i + 1) * size], row: 1, inner: TILE }
             for j in 0..row[0].len() / (TILE * TILE) {
-                subtract_product(mut row[0].items.slice_mut(j * TILE * TILE, (j + 1) * TILE * TILE), left, gaps.view_of()[(i + j) * size..(i + j + 1) * size], TILE)
+                subtract_product(mut row[0].slice_mut(j * TILE * TILE, (j + 1) * TILE * TILE), left, gaps.view_of()[(i + j) * size..(i + j + 1) * size], TILE)
             }
         }
     }
@@ -98,7 +98,7 @@ pub fn Reconciler.fit(r: Reconciler, h: Hierarchy) -> Projection from { h } need
 pub fn Projection.reconcile(p: Projection, f: Forecasts) -> Forecasts needs { std.tasks.Tasks } fails { Invalid } {
     check_points(f)?
     if f.count != p.tree.count() { fail Invalid { reason: "the reconciler needs the forecasts of every node" } }
-    if largest_bits(f.points) >= 0x7f80_0000 { fail Invalid { reason: "the reconciler needs finite forecasts" } }
+    if !all_finite(f.points) { fail Invalid { reason: "the reconciler needs finite forecasts" } }
     let size = f.horizon * f.origins.len()
     let points = sum_bottoms(project(p, f.points, size), size, p.tree, false)
     Forecasts { points: move points, count: f.count, horizon: f.horizon, origins: f.origins.clone() }
@@ -111,7 +111,7 @@ pub fn Projection.reconcile(p: Projection, f: Forecasts) -> Forecasts needs { st
 pub fn Projection.reconcile_errors(p: Projection, e: FitErrors) -> FitErrors needs { std.tasks.Tasks } fails { Invalid } {
     if e.count != p.tree.count() { fail Invalid { reason: "the reconciler needs the errors of every node" } }
     let size = e.horizon * e.origins.len()
-    let known: Vec<bool> = Vec.filled<bool>(size, true)
+    let known = Vec.filled<bool>(size, true)
     for node in 0..e.count {
         for i in 0..size { known[i] = known[i] && e.errors[node * size + i].is_finite() }
     }
@@ -126,9 +126,9 @@ pub fn Projection.reconcile_errors(p: Projection, e: FitErrors) -> FitErrors nee
 /// Reconciled values `[B, size]` of the bottom series from the values `[N, size]` of the nodes.
 priv fn project(p: Projection, values: [f32], size: u64) -> Vec<f32> needs { std.tasks.Tasks } {
     let bottoms = p.tree.bottoms
-    let starts: Vec<u64> = [i * SIDES for i in 0..(size + SIDES - 1) / SIDES]
+    let starts = [i * SIDES for i in 0..(size + SIDES - 1) / SIDES]
     let parts = std.tasks.par_map_dynamic(starts, 1) { from => project_columns(p, values, size, from, std.num.min(SIDES, size - from)) }
-    let out: Vec<f32> = Vec.filled<f32>(bottoms * size, 0.0)
+    let out = Vec.filled<f32>(bottoms * size, 0.0)
     std.tasks.par_for_chunks_mut(mut out, size) { s, mut row =>
         for i in 0..starts.len() {
             let width = std.num.min(SIDES, size - starts[i])
@@ -144,35 +144,35 @@ priv fn project_columns(p: Projection, values: [f32], size: u64, from: u64, widt
     let t = p.w.columns
     let tiles = p.factor.upper.rows.len()
     // The columns after `width` stay 0.
-    let x: Vec<f64> = Vec.filled<f64>(h.count() * SIDES, 0.0)
+    let x = Vec.filled<f64>(h.count() * SIDES, 0.0)
     for node in 0..h.count() {
         for i in 0..width { x[node * SIDES + i] = values[node * size + from + i].to_f64() }
     }
     // Rounding leaves small gaps when the matrix is close to singular, and a next pass closes them.
     for _ in 0..(if p.factor.least < SAFE_PIVOT { PASSES } else { 1 }) {
         // The multipliers `(C W C')^-1 C x`, `[A, SIDES]`.
-        let z: Vec<f64> = Vec.filled<f64>(tiles * TILE * SIDES, 0.0)
+        let z = Vec.filled<f64>(tiles * TILE * SIDES, 0.0)
         for i in 0..p.rows.len() {
-            let gap = z.items.slice_mut(i * SIDES, (i + 1) * SIDES)
+            let gap = z.slice_mut(i * SIDES, (i + 1) * SIDES)
             for term in p.rows[i] { add_scaled(mut gap, term.weight, x.view_of()[term.at * SIDES..(term.at + 1) * SIDES]) }
         }
-        solve(p.factor, mut z.items.slice_mut(0, z.len()), SIDES)
+        solve(p.factor, mut z, SIDES)
         if t > 0 {
             // `(C common)' z`, `[T, SIDES]`.
-            let common: Vec<f64> = Vec.filled<f64>(t * SIDES, 0.0)
+            let common = Vec.filled<f64>(t * SIDES, 0.0)
             for i in 0..tiles {
                 let gaps = Strided { x: p.gaps.view_of()[i * t * TILE..(i + 1) * t * TILE], row: TILE, inner: 1 }
-                subtract_product(mut common.items.slice_mut(0, t * SIDES), gaps, z.view_of()[i * TILE * SIDES..(i + 1) * TILE * SIDES], SIDES)
+                subtract_product(mut common, gaps, z.view_of()[i * TILE * SIDES..(i + 1) * TILE * SIDES], SIDES)
             }
-            subtract_product(mut x.items.slice_mut(0, x.len()), Strided { x: p.w.common, row: t, inner: 1 }, common, SIDES)
+            subtract_product(mut x, Strided { x: p.w.common, row: t, inner: 1 }, common, SIDES)
         }
         for node in 0..h.count() {
             for term in p.columns[node] {
-                add_scaled(mut x.items.slice_mut(node * SIDES, (node + 1) * SIDES), -p.w.own[node] * term.weight, z.view_of()[term.at * SIDES..(term.at + 1) * SIDES])
+                add_scaled(mut x.slice_mut(node * SIDES, (node + 1) * SIDES), -p.w.own[node] * term.weight, z.view_of()[term.at * SIDES..(term.at + 1) * SIDES])
             }
         }
     }
-    let out: Vec<f32> = Vec.with_capacity<f32>(h.bottoms * width)
+    let out = Vec.with_capacity<f32>(h.bottoms * width)
     for s in 0..h.bottoms {
         for i in 0..width { out.push(x[s * SIDES + i].to_f32()) }
     }
@@ -187,7 +187,7 @@ priv fn add_scaled(mut to: [f64], w: f64, x: [f64]) {
 /// `-(C common)'` as tiles `[T, TILE]`.
 priv fn common_gaps(w: Covariance, rows: [Vec<Term>], tiles: u64) -> Vec<f64> {
     let t = w.columns
-    let out: Vec<f64> = Vec.filled<f64>(tiles * t * TILE, 0.0)
+    let out = Vec.filled<f64>(tiles * t * TILE, 0.0)
     for row in 0..rows.len() {
         let at = row / TILE * t * TILE + row % TILE
         for term in rows[row] {
@@ -226,15 +226,15 @@ priv fn mean_squares(history: FitErrors) -> Vec<f64> fails { Invalid } {
 priv fn shrunk_covariance(history: FitErrors) -> Covariance needs { std.tasks.Tasks } fails { Invalid } {
     let nodes = history.count
     let columns = history.origins.len()
-    let complete: Vec<bool> = Vec.filled<bool>(columns, true)
+    let complete = Vec.filled<bool>(columns, true)
     for node in 0..nodes {
         for i in 0..columns { complete[i] = complete[i] && history.errors[node * columns + i].is_finite() }
     }
-    let kept: Vec<u64> = [i for i in 0..columns if complete[i]]
+    let kept = [i for i in 0..columns if complete[i]]
     let t = kept.len()
     if t < 2 { fail Invalid { reason: "MinTShrink needs two periods where every node has an error" } }
-    let errors: Vec<f64> = Vec.with_capacity<f64>(nodes * t)
-    let variances: Vec<f64> = Vec.with_capacity<f64>(nodes)
+    let errors = Vec.with_capacity<f64>(nodes * t)
+    let variances = Vec.with_capacity<f64>(nodes)
     for node in 0..nodes {
         let sum: f64 = 0.0
         for i in kept {
@@ -246,11 +246,11 @@ priv fn shrunk_covariance(history: FitErrors) -> Covariance needs { std.tasks.Ta
     }
     let shrinkage = shrinkage_of(errors, variances, t)
     let floor = variance_floor(variances)
-    let own: Vec<f64> = [std.f64.max(v, floor) - (1.0 - shrinkage) * v for v in variances]
+    let own = [std.f64.max(v, floor) - (1.0 - shrinkage) * v for v in variances]
     if is_singular(own, variances, errors) { fail Invalid { reason: "the covariance of the errors is singular" } }
     let share = ((1.0 - shrinkage) / t.to_f64()).sqrt()
     if share == 0.0 { return diagonal_covariance(move own) }
-    for x in mut errors { x = share * x }
+    for x in mut errors { x *= share }
     Covariance { own: move own, common: move errors, columns: t }
 }
 
@@ -261,7 +261,7 @@ priv fn shrunk_covariance(history: FitErrors) -> Covariance needs { std.tasks.Ta
 /// or more, all have the same errors up to scale, and the first two tell. With two nodes, errors
 /// such as (1, 2) and (2, 1) are not singular.
 priv fn is_singular(own: [f64], variances: [f64], errors: [f64]) -> bool {
-    let bare: Vec<u64> = [node for node in 0..own.len() if own[node] <= 10.0 * std.f64.EPSILON * variances[node]]
+    let bare = [node for node in 0..own.len() if own[node] <= 10.0 * std.f64.EPSILON * variances[node]]
     if bare.len() < 2 { return false }
     let (a, b) = (bare[0], bare[1])
     let t = errors.len() / own.len()
@@ -272,12 +272,10 @@ priv fn is_singular(own: [f64], variances: [f64], errors: [f64]) -> bool {
 
 /// Least diagonal value of a shrunk covariance.
 priv fn variance_floor(variances: [f64]) -> f64 {
-    let positive: Vec<f64> = [v for v in variances if v > 0.0]
-    let n = positive.len()
-    if n == 0 { return 1e-8 }
+    let positive = [v for v in variances if v > 0.0]
+    if positive.is_empty() { return 1e-8 }
     positive.sort()
-    let median = if n % 2 == 1 { positive[n / 2] } else { (positive[n / 2 - 1] + positive[n / 2]) / 2.0 }
-    std.f64.max(median * 1e-8, LEAST_VARIANCE)
+    std.f64.max(median(positive) * 1e-8, LEAST_VARIANCE)
 }
 
 /// Share of the target of Schafer and Strimmer: the variance of the correlations over their squares,
@@ -286,9 +284,9 @@ priv fn variance_floor(variances: [f64]) -> f64 {
 /// The sums over pairs are sums over the products of columns `[T, T]`, less those of a node with itself.
 priv fn shrinkage_of(errors: [f64], variances: [f64], t: u64) -> f64 needs { std.tasks.Tasks } {
     let nodes = variances.len()
-    let z: Vec<f64> = Vec.with_capacity<f64>(errors.len())
+    let z = Vec.with_capacity<f64>(errors.len())
     // The sum of the squares of each column.
-    let energy: Vec<f64> = Vec.filled<f64>(t, 0.0)
+    let energy = Vec.filled<f64>(t, 0.0)
     let own_squares: f64 = 0.0
     let own_fourths: f64 = 0.0
     for node in 0..nodes {
@@ -304,13 +302,13 @@ priv fn shrinkage_of(errors: [f64], variances: [f64], t: u64) -> f64 needs { std
         own_squares += sum * sum
     }
     let chunk = nodes / 16 + 1
-    let starts: Vec<u64> = [i * chunk for i in 0..(nodes + chunk - 1) / chunk]
+    let starts = [i * chunk for i in 0..(nodes + chunk - 1) / chunk]
     let products = std.tasks.par_map_dynamic(starts, 1) { from =>
-        let part: Vec<f64> = Vec.filled<f64>(t * t, 0.0)
+        let part = Vec.filled<f64>(t * t, 0.0)
         for node in from..std.num.min(from + chunk, nodes) {
             let row = z.view_of()[node * t..(node + 1) * t]
             for i in 0..t {
-                let to = part.items.slice_mut(i * t, (i + 1) * t)
+                let to = part.slice_mut(i * t, (i + 1) * t)
                 let x = row[i]
                 for j in 0..t { to[j] += x * row[j] }
             }

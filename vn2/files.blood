@@ -1,9 +1,9 @@
 namespace vn2
 
-const DAYS_PER_WEEK: i64 = 7
+priv const DAYS_PER_WEEK: i64 = 7
 
 /// A file that does not have the layout of the competition.
-pub struct BadFile { pub path: str, pub reason: str }
+priv struct BadFile { path: str, reason: str }
 
 /// What the files say of each series, in the order of the sales file.
 priv struct Data {
@@ -43,7 +43,7 @@ priv fn read_table(folder: str, name: str) -> Table needs { std.sys.Fs } fails {
         let cells = lines[i].split(",")
         if cells.len() != columns.len() { fail BadFile { path: move path, reason: "line ${i + 1} has ${cells.len()} cells for ${columns.len()} columns" } }
         let key = "${cells[0]},${cells[1]}"
-        if rows.contains(key) { fail BadFile { path: move path, reason: "line ${i + 1} repeats the series ${key}" } }
+        if rows.contains(key) { fail BadFile { path: move path, reason: "line ${i + 1} repeats the series $key" } }
         rows.insert(move key, move cells)
     }
     Table { path: move path, columns: move columns, rows: move rows }
@@ -51,19 +51,19 @@ priv fn read_table(folder: str, name: str) -> Table needs { std.sys.Fs } fails {
 
 /// Position of a column.
 priv fn Table.column(t: Table, name: str) -> u64 fails { BadFile } {
-    let .Some(at) = t.columns.find_index({ c => c == name }) else { fail BadFile { path: t.path.clone(), reason: "there is no column ${name}" } }
+    let .Some(at) = t.columns.find_index({ c => c == name }) else { fail BadFile { path: t.path.clone(), reason: "there is no column $name" } }
     at
 }
 
 priv fn Table.cell(t: Table, series: str, column: u64) -> str fails { BadFile } {
-    let .Some(row) = t.rows.get_view(series) else { fail BadFile { path: t.path.clone(), reason: "there is no row for the series ${series}" } }
+    let .Some(row) = t.rows.get_view(series) else { fail BadFile { path: t.path.clone(), reason: "there is no row for the series $series" } }
     row[column].clone()
 }
 
 priv fn Table.number(t: Table, series: str, column: u64) -> f32 fails { BadFile } {
     let text = t.cell(series, column)?
     let x = std.num.parse_f32(text) ?? std.f32.NAN
-    if !x.is_finite() { fail BadFile { path: t.path.clone(), reason: "${t.columns[column]} of the series ${series} is not a number: ${text}" } }
+    if !x.is_finite() { fail BadFile { path: t.path.clone(), reason: "${t.columns[column]} of the series $series is not a number: $text" } }
     x
 }
 
@@ -92,7 +92,7 @@ priv fn read_data(folder: str) -> Data needs { std.sys.Fs } fails { std.sys.IoEr
     let days = sold.weeks()?
     let stock = state.column("End Inventory")?
     let transit = [state.column("In Transit W+1")?, state.column("In Transit W+2")?]
-    let sales: Vec<f32> = Vec.with_capacity<f32>(series.len() * days.len())
+    let sales = Vec.with_capacity<f32>(series.len() * days.len())
     let on_hand: Vec<f32> = []
     let in_transit: Vec<f32> = []
     for s in series {
@@ -103,9 +103,7 @@ priv fn read_data(folder: str) -> Data needs { std.sys.Fs } fails { std.sys.IoEr
     let attributes: Vec<calibre.Attribute> = []
     for name in ATTRIBUTES {
         let c = master.column(name)?
-        let values: Vec<str> = []
-        for s in series { values.push(master.cell(s, c)?) }
-        attributes.push(calibre.Attribute { name: name.clone(), values: move values })
+        attributes.push(calibre.Attribute { name: name.clone(), values: [master.cell(s, c)? for s in series] })
     }
     Data { series: move series, days: move days, sales: move sales, on_hand: move on_hand, in_transit: move in_transit, attributes: move attributes }
 }

@@ -1,6 +1,6 @@
 namespace calibre
 
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Hash, Show)
 pub enum DateFeature {
     /// ISO week, so the first days of January can be in week 52 or 53.
     Week,
@@ -51,11 +51,9 @@ pub fn Known.new(move days: Vec<i64>, series: u64, move covariates: Vec<f32>) ->
     let n = days.len()
     if n == 0 || series == 0 { fail Invalid { reason: "a calendar needs a period and a series" } }
     if days[0] < std.time.CIVIL_MIN_DAY + 7 || days[n - 1] > std.time.CIVIL_MAX_DAY - 7 { fail Invalid { reason: "a date is out of range" } }
-    for t in 1..n {
-        if days[t] <= days[t - 1] { fail Invalid { reason: "dates must be strictly increasing" } }
-    }
+    if !is_increasing(days) { fail Invalid { reason: "dates must be strictly increasing" } }
     if covariates.len() % (series * n) != 0 { fail Invalid { reason: "a covariate needs a value for each series and period" } }
-    if largest_bits(covariates) >= 0x7f80_0000 { fail Invalid { reason: "covariates must be finite" } }
+    if !all_finite(covariates) { fail Invalid { reason: "covariates must be finite" } }
     Known { days: move days, covariates: move covariates, series }
 }
 

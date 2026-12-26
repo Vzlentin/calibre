@@ -1,36 +1,36 @@
 namespace vn2
 
 // The backtest: each week orders for the third week after it.
-const ORDERS: u64 = 6
-const LEAD_TIME: u64 = 2
-const REVIEW: u64 = 1
-const HORIZON: u64 = 3
-const CALIBRATION_ORIGINS: u64 = 104
+priv const ORDERS: u64 = 6
+priv const LEAD_TIME: u64 = 2
+priv const REVIEW: u64 = 1
+priv const HORIZON: u64 = 3
+priv const CALIBRATION_ORIGINS: u64 = 104
 
 /// Cost of a unit in stock at the end of a week, and of a unit of lost sales.
-const HOLDING: f64 = 0.2
-const SHORTAGE: f64 = 1.0
+priv const HOLDING: f64 = 0.2
+priv const SHORTAGE: f64 = 1.0
 
 /// The attributes of the series. Each one gives a level of the hierarchy.
-const ATTRIBUTES: [str; 5] = ["Store", "ProductGroup", "Division", "Department", "DepartmentGroup"]
+priv const ATTRIBUTES: [str; 5] = ["Store", "ProductGroup", "Division", "Department", "DepartmentGroup"]
 
 /// Weeks of each window average.
-const WINDOWS: [u64; 2] = [4, 13]
+priv const WINDOWS: [u64; 2] = [4, 13]
 
 // Each level takes the model with the least error on these weeks.
-const VALIDATION_END: std.time.Date = std.time.Date { year: 2023, month: 4, day: 3 }
-const VALIDATION_WEEKS: u64 = 51
+priv const VALIDATION_END: std.time.Date = std.time.Date { year: 2023, month: 4, day: 3 }
+priv const VALIDATION_WEEKS: u64 = 51
 
 /// Weeks between two fits of the trees.
-const REFIT_EVERY: u64 = 13
+priv const REFIT_EVERY: u64 = 13
 
 /// The models that each level can take.
 @derive(Copy, Eq, Show)
-pub enum Setup {
+priv enum Setup {
     /// The window averages.
     Averages,
-    /// The window averages, and boosted trees that learn from every node.
-    Trees,
+    /// The window averages, and that many boosted trees that learn from every node.
+    Trees { trees: u64 },
 }
 
 /// The orders of the six decisions and what they cost.
@@ -43,7 +43,7 @@ pub struct Backtest {
 /// Read the files of `folder`, forecast every node, bound the demand, and order week by week.
 ///
 /// An order reads the sales up to its week. The sales after it only settle the stock.
-pub fn run(folder: str, setup: Setup) -> Backtest needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, BadFile, calibre.Invalid } {
+priv fn run(folder: str, setup: Setup) -> Backtest needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, BadFile, calibre.Invalid } {
     let Data { series, days, sales, on_hand, in_transit, attributes } = read_data(folder)?
     let count = series.len()
     let weeks = days.len()
@@ -58,9 +58,8 @@ pub fn run(folder: str, setup: Setup) -> Backtest needs { std.sys.Fs, std.tasks.
     let origins = periods_of(line.origins())
 
     // Every model forecasts every node, then each level keeps one of them.
-    let models: Vec<calibre.Forecasts> = []
-    for window in WINDOWS { models.push(calibre.Model.WindowAverage { window }.forecast(truth, origins, HORIZON)?) }
-    if setup is .Trees { models.append_move(forecast_trees(truth, days, origins)?) }
+    let models = [calibre.Model.WindowAverage { window }.forecast(truth, origins, HORIZON)? for window in WINDOWS]
+    if setup is .Trees { trees } { models.append_move(forecast_trees(truth, days, origins, trees)?) }
     let choice = calibre.FrozenBestPerStratum { validation_end: validation_week(days)?, window: VALIDATION_WEEKS, eligible: .None }
     let mixed = choice.combine(models, truth, tree.level)?
 
@@ -80,7 +79,7 @@ pub fn run(folder: str, setup: Setup) -> Backtest needs { std.sys.Fs, std.tasks.
     let points = decided(bounds.points.view_of()[0..count * columns * origins.len()], origins.len())
     let uppers: Vec<f32> = []
     for s in 0..count { uppers.append_move(decided(bounds.of(s, .Upper), origins.len())) }
-    let stepper = calibre.PolicyStepper.new(move policy, count, columns, move points, move uppers, .Some(move steps))?
+    let stepper = calibre.Policy.Stepper.new(move policy, count, columns, move points, move uppers, .Some(move steps))?
 
     let state = calibre.InventoryState.new(move on_hand, move in_transit, LEAD_TIME)?
     let settled = periods_of(line.settled())
@@ -90,9 +89,9 @@ pub fn run(folder: str, setup: Setup) -> Backtest needs { std.sys.Fs, std.tasks.
 }
 
 /// One model: boosted trees with a Tweedie loss, on every node.
-priv fn forecast_trees(truth: calibre.Panel, days: [i64], origins: [u64]) -> Vec<calibre.Forecasts> needs { std.tasks.Tasks } fails { calibre.Invalid } {
+priv fn forecast_trees(truth: calibre.Panel, days: [i64], origins: [u64], trees: u64) -> Vec<calibre.Forecasts> needs { std.tasks.Tasks } fails { calibre.Invalid } {
     let booster = calibre.Booster {
-        loss: .Tweedie { power: 1.3 }, trees: 100, rate: 0.05, leaves: 31, depth: 0, min_leaf: 20
+        loss: .Tweedie { power: 1.3 }, trees, rate: 0.05, leaves: 31, depth: 0, min_leaf: 20
         rows: 0.8, columns: 0.8, l2: 0.0, seed: 0
     }
     let features = calibre.Features {
@@ -100,7 +99,7 @@ priv fn forecast_trees(truth: calibre.Panel, days: [i64], origins: [u64]) -> Vec
         means: [.Rolling { lag: 1, window: 4 }, .Rolling { lag: 1, window: 13 }, .Expanding { lag: 1 }]
         dates: [.Week, .Month]
     }
-    let forecaster = calibre.GlobalForecaster.new(calibre.GlobalSettings { features: move features, refit_every: REFIT_EVERY, dropna: false, count_targets: true })?
+    let forecaster = calibre.GlobalForecaster.new(calibre.GlobalForecaster.Config { features: move features, refit_every: REFIT_EVERY, dropna: false, count_targets: true })?
     let known = calibre.Known.new(days.to_vec(), truth.count(), [])?
     forecaster.forecast<calibre.Boosted>(truth, known, origins, HORIZON, 1, { x, y => try { [booster.fit(x, y)?] } }, { trees, x => trees.predict(x) })?
 }
@@ -123,7 +122,7 @@ priv fn decided(values: [f32], origins: u64) -> Vec<f32> {
 pub fn Backtest.to_csv(b: Backtest) -> str {
     let r = b.rollout
     let text = "Store,Product"
-    for d in 0..r.decisions { text.push(",${d}") }
+    for d in 0..r.decisions { text.push(",$d") }
     text.push("\r\n")
     for s in 0..r.count {
         text.push(b.series[s])

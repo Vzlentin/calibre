@@ -1,6 +1,6 @@
 namespace m5
 
-const LAW_WINDOW: u64 = 52
+priv const LAW_WINDOW: u64 = 52
 
 /// Every node of the hierarchy, and what the calibrators read.
 priv struct Bench {
@@ -14,12 +14,12 @@ priv struct Bench {
 priv fn prepare(move sales: Sales) -> Bench needs { std.tasks.Tasks } fails { calibre.Invalid } {
     let Sales { series, attributes, values, days } = move sales
     let n = series.len()
-    let stockouts: Vec<bool> = [x == 0.0 for x in values]
+    let stockouts = [x == 0.0 for x in values]
     let panel = calibre.Panel.new(move series, days, move values, [s * days for s in 0..n + 1], Vec.filled<u64>(n, 0), .Some(move stockouts))?
     let hierarchy = calibre.Hierarchy.from_attributes(panel.series, attributes, levels(), true)?
     let truth = hierarchy.aggregate(panel)?
     let forecasts = calibre.Model.WindowAverage { window: WINDOW }.forecast(truth, [FIRST_ORIGIN + o for o in 0..ORIGINS], 9)?
-    let level: Vec<f64> = Vec.filled<f64>(hierarchy.count(), LEVEL)
+    let level = Vec.filled<f64>(hierarchy.count(), LEVEL)
     Bench { hierarchy: move hierarchy, truth: move truth, forecasts: move forecasts, level: move level }
 }
 
@@ -27,12 +27,12 @@ priv fn prepare(move sales: Sales) -> Bench needs { std.tasks.Tasks } fails { ca
 priv fn timed(b: Bench, name: str, target: calibre.Target, score: calibre.Score, method: calibre.Calibrator, out: Option<str>) -> str needs { std.tasks.Tasks, std.sys.Fs } fails { calibre.Invalid, std.sys.IoError } {
     let start = std.perf.now_ns()
     let bounds = calibre.replay(b.forecasts, b.truth, target, b.level, score, method)?
-    let line = "    \"${name}\": ${milliseconds((std.perf.now_ns() - start).to_f64() / 1e9)}"
+    let line = "    \"$name\": ${seconds(std.perf.now_ns() - start)}"
     if out is .Some(dir) { dump_field(dir, name, bounds, .Threshold)? }
     line
 }
 
-priv fn seconds_of(b: Bench, lines: Vec<str>) -> str { "{\n  \"nodes\": ${b.hierarchy.count()},\n  \"seconds\": {\n${std.text.join(lines, ",\n")}\n  }\n}\n" }
+priv fn report(b: Bench, lines: Vec<str>) -> str { "{\n  \"nodes\": ${b.hierarchy.count()},\n  \"seconds\": {\n${std.text.join(lines, ",\n")}\n  }\n}\n" }
 
 /// Time the calibrators for censored sales.
 priv fn run_censored(move sales: Sales, out: Option<str>) -> str needs { std.tasks.Tasks, std.sys.Fs } fails { calibre.Invalid, std.sys.IoError } {
@@ -53,7 +53,7 @@ priv fn run_censored(move sales: Sales, out: Option<str>) -> str needs { std.tas
         let columns: u64 = if name == "bci" { 3 } else { 1 }
         lines.push(timed(b, name, .Span { first: 1, last: 7, columns }, .Signed, methods[m], out)?)
     }
-    seconds_of(b, lines)
+    report(b, lines)
 }
 
 // `blood build m5.censored` needs `main` to be the only function here.

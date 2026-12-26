@@ -86,17 +86,17 @@ priv fn slide_finite(mut s: Solo, window: u64, to: u64) {
         s.stale = false
         s.ranks.clear()
         s.oldest = s.known
-        while s.oldest > 0 && s.ranks.count() < window {
+        while s.oldest > 0 && s.ranks.len() < window {
             s.oldest -= 1
-            if s.scores[s.oldest].is_finite() { s.ranks.add(s.scores[s.oldest]) }
+            if s.scores[s.oldest].is_finite() { s.ranks.insert(s.scores[s.oldest]) }
         }
     }
     while s.known < to {
         let score = s.scores[s.known]
         s.known += 1
         if !score.is_finite() { continue }
-        if s.ranks.count() < window {
-            s.ranks.add(score)
+        if s.ranks.len() < window {
+            s.ranks.insert(score)
             continue
         }
         while !s.scores[s.oldest].is_finite() { s.oldest += 1 }
@@ -112,25 +112,25 @@ priv fn slide_known(mut s: Solo, window: u64, to: u64) {
         s.stale = false
         s.ranks.clear()
         for j in window_start(s.known, window)..s.known {
-            if !s.scores[j].is_nan() { s.ranks.add(s.scores[j]) }
+            if !s.scores[j].is_nan() { s.ranks.insert(s.scores[j]) }
         }
     }
     while s.known < to {
         let score = s.scores[s.known]
-        if s.known >= window && !s.scores[s.known - window].is_nan() { s.ranks.drop(s.scores[s.known - window]) }
-        if !score.is_nan() { s.ranks.add(score) }
+        if s.known >= window && !s.scores[s.known - window].is_nan() { s.ranks.remove(s.scores[s.known - window]) }
+        if !score.is_nan() { s.ranks.insert(score) }
         s.known += 1
     }
 }
 
 priv fn step_split(mut s: Solo, window: u64, when: Schedule, from: u64, to: u64, mut out: [f32]) {
     let high = out.len() - when.known.len()
-    let ranked = s.ranks.count()
+    let ranked = s.ranks.len()
     let rank = conformal_rank(ranked, s.level)
     for o in from..to {
         slide_finite(mut s, window, when.known[o])
-        if s.ranks.count() != ranked {
-            ranked = s.ranks.count()
+        if s.ranks.len() != ranked {
+            ranked = s.ranks.len()
             rank = conformal_rank(ranked, s.level)
         }
         out[high + o] = s.ranks.pick(rank)
@@ -141,7 +141,7 @@ priv fn step_split(mut s: Solo, window: u64, when: Schedule, from: u64, to: u64,
 /// Conformal quantile of the window. With `cap`, the largest score replaces `+inf`.
 @inline
 priv fn issue(mut s: Solo, level: f64, cap: bool) -> f32 {
-    let count = s.ranks.count()
+    let count = s.ranks.len()
     let threshold = s.ranks.pick(conformal_rank(count, level))
     if !cap || count == 0 { return threshold }
     s.tally.issued += 1
@@ -159,7 +159,7 @@ priv fn step_adaptive(mut s: Solo, gamma: f64, window: u64, cap: bool, when: Sch
             let score = s.scores[j]
             if !score.is_finite() { continue }
             let miss: f64 = if score > out[j - when.seeds] { 1.0 } else { 0.0 }
-            s.alpha = s.alpha + gamma * (target - miss)
+            s.alpha += gamma * (target - miss)
         }
         slide_known(mut s, window, when.known[o])
         out[o] = issue(mut s, 1.0 - s.alpha, cap)

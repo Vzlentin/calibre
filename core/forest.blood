@@ -6,7 +6,7 @@
 namespace calibre
 
 /// Two values of a feature closer than this are equal.
-const FEATURE_GAP: f32 = 1e-7
+priv const FEATURE_GAP: f32 = 1e-7
 
 /// Training rows of each tree.
 pub enum TreeRows {
@@ -38,7 +38,7 @@ pub struct Forest {
 }
 
 priv fn check_forest(f: Forest, score: Score) fails { Invalid } {
-    check_interval(f.grid, score)?
+    check_shortest(f.grid, score)?
     if f.lags == 0 || f.min_train == 0 || f.lags >= f.window || f.min_train > f.window - f.lags {
         fail Invalid { reason: "a forest needs a lag, a training row, and a window that holds both" }
     }
@@ -189,7 +189,7 @@ priv struct Mass { score: f64, weight: f64 }
 /// Shortest interval of the targets, weighted by how often they share the leaf of the last errors.
 priv fn forest_interval(t: Training, f: Forest, level: f64) -> (f32, f32) {
     let size = t.targets.len()
-    let shares: Vec<f64> = Vec.filled<f64>(size, 0.0)
+    let shares = Vec.filled<f64>(size, 0.0)
     let trees = if f.rows is .Every { 1 } else { f.trees }
     let draws: Vec<f64> = []
     let held: Vec<u64> = []
@@ -201,7 +201,7 @@ priv fn forest_interval(t: Training, f: Forest, level: f64) -> (f32, f32) {
         // All the training rows of the leaf count, also those that the tree did not draw.
         for row in held { shares[row] += 1.0 / held.len().to_f64() }
     }
-    let law: Vec<Mass> = [Mass { score: t.targets[row], weight: shares[row] / trees.to_f64() } for row in 0..size if shares[row] > 0.0]
+    let law = [Mass { score: t.targets[row], weight: shares[row] / trees.to_f64() } for row in 0..size if shares[row] > 0.0]
     law.sort_by { a, b => a.score.cmp(b.score) }
     let count = law.len()
     let largest: f64 = 0.0

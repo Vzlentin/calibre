@@ -3,7 +3,7 @@
 namespace calibre
 
 /// Smallest slope of the two ends of a quantile curve, so that the curve increases.
-const LEAST_SLOPE: f64 = 1e-6
+priv const LEAST_SLOPE: f64 = 1e-6
 
 /// True for a score on quantile forecasts.
 priv fn reads_quantiles(score: Score) -> bool { score is .Cqr | .UpperQuantiles | .NestedQuantiles }
@@ -18,7 +18,7 @@ priv fn is_monotone(score: Score) -> bool { score is .Signed | .UpperQuantiles }
 /// Refuse quantile levels that do not fit the score. Only a score on quantiles has some.
 priv fn check_quantiles(quantiles: [f64], score: Score) fails { Invalid } {
     if !reads_quantiles(score) {
-        if quantiles.len() > 0 { fail Invalid { reason: "this score needs point forecasts" } }
+        if !quantiles.is_empty() { fail Invalid { reason: "this score needs point forecasts" } }
         return
     }
     if quantiles.len() < 2 { fail Invalid { reason: "this score needs forecasts of at least 2 quantiles" } }

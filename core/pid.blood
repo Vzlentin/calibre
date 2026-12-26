@@ -2,7 +2,7 @@
 namespace calibre
 
 /// Smallest scale of the scores.
-const LEAST_SCALE: f64 = 1e-8
+priv const LEAST_SCALE: f64 = 1e-8
 
 /// Forecast of one row of scores.
 @derive(Copy)
@@ -60,9 +60,9 @@ priv struct Control {
 }
 
 priv fn check_pid(p: Pid) fails { Invalid } {
-    if p.window == 0 { fail Invalid { reason: "the window must be at least 1" } }
+    check_window(p.window)?
     if !(p.lr.is_finite() && p.lr >= 0.0 && p.ki.is_finite() && p.ki >= 0.0) { fail Invalid { reason: "lr and ki must be finite and at least 0" } }
-    if !positive(p.c_sat) { fail Invalid { reason: "c_sat must be finite and above 0" } }
+    if !is_positive(p.c_sat) { fail Invalid { reason: "c_sat must be finite and above 0" } }
     let .Some(cast) = p.scorecast else { return }
     if cast.window == 0 { fail Invalid { reason: "a scorecaster needs a window of at least 1" } }
     let (valid, least) = match cast.model {
@@ -79,7 +79,7 @@ priv fn is_pending(method: Calibrator) -> bool { method is .Pid { pid } && pid.p
 
 /// Refuse a pending seed that is not before the first origin.
 priv fn check_pending(method: Calibrator, seed_origins: [u64], origins: [u64]) fails { Invalid } {
-    if is_pending(method) && seed_origins.len() > 0 && seed_origins[seed_origins.len() - 1] >= origins[0] {
+    if is_pending(method) && !seed_origins.is_empty() && seed_origins[seed_origins.len() - 1] >= origins[0] {
         fail Invalid { reason: "the origins of a pending seed must be before the first origin" }
     }
 }
@@ -144,8 +144,12 @@ priv fn start_pid(mut s: Solo, p: Pid, when: Schedule) {
     for _ in 0..when.known.len() { s.control.scales.push(std.f64.NAN) }
     let known = when.known[0]
     slide_finite(mut s, p.window, known)
-    let count = s.ranks.count()
-    if count == 0 { s.known = 0; s.oldest = 0; return }
+    let count = s.ranks.len()
+    if count == 0 {
+        s.known = 0
+        s.oldest = 0
+        return
+    }
     let start = s.ranks.empirical(s.level).to_f64()
     s.control.recent.clear()
     for rank in 1..=count { s.control.recent.push(s.ranks.pick(rank).to_f64()) }
@@ -162,8 +166,8 @@ priv fn correct(mut s: Solo, lr: f64, score: f32, threshold: f32, j: u64) {
     let scale = s.control.scales[j]
     if !score.is_finite() || scale.is_nan() { return }
     let error = (if score > threshold { 1.0 } else { 0.0 }) - s.alpha
-    s.control.proportional = s.control.proportional + lr * scale * error
-    s.control.errors = s.control.errors + error
+    s.control.proportional += lr * scale * error
+    s.control.errors += error
     s.control.updates += 1
 }
 
@@ -183,7 +187,7 @@ priv fn step_pid(mut s: Solo, p: Pid, when: Schedule, from: u64, to: u64, mut ou
         out[o] = std.f32.INFINITY
         if known == 0 { continue }
         let forecast = scorecast(mut s, p, known, when.delay)
-        let count = s.ranks.count()
+        let count = s.ranks.len()
         if s.control.proportional.is_nan() {
             let start = if p.empirical_start { s.ranks.empirical(s.level) } else { s.ranks.pick(conformal_rank(count, s.level)) }
             if !start.is_finite() { continue }

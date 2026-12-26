@@ -10,7 +10,7 @@ pub fn pinball(truth: f32, bound: f32, tau: f64) -> f64 {
 /// Mean pinball loss over the cells where both values are finite, NaN when there is none.
 pub fn pinball_loss(truths: [f32], bounds: [f32], tau: f64) -> f64 fails { Invalid } {
     if truths.len() != bounds.len() { fail Invalid { reason: "each truth needs a bound" } }
-    if !(tau > 0.0 && tau < 1.0) { fail Invalid { reason: "a level must be strictly between 0 and 1" } }
+    check_level(tau)?
     let sum: f64 = 0.0
     let count: u64 = 0
     for i in 0..truths.len() {

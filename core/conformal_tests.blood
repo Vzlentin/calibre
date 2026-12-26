@@ -10,14 +10,12 @@ priv fn fan(cell: [f32], quantiles: [f64]) -> Forecasts {
     Forecasts { points: move points, count: 2, horizon: 4, origins: [o for o in 5..36u64], quantiles: quantiles.to_vec() }
 }
 
-priv fn on_quantiles(score: Score) -> bool { score is .Cqr | .UpperQuantiles | .NestedQuantiles }
-
 /// The kind of forecast that a score needs.
-priv fn forecasts_of(score: Score) -> Forecasts { if on_quantiles(score) { fan([3.0, 9.0], [0.25, 0.75]) } else { flat() } }
+priv fn forecasts_of(score: Score) -> Forecasts { if reads_quantiles(score) { fan([3.0, 9.0], [0.25, 0.75]) } else { flat() } }
 
 /// Two columns, on one step for quantiles and on a total of three steps for points.
 priv fn target_of(score: Score) -> Target {
-    if on_quantiles(score) { .Span { first: 2, last: 2, columns: 2 } } else { .Span { first: 1, last: 3, columns: 2 } }
+    if reads_quantiles(score) { .Span { first: 2, last: 2, columns: 2 } } else { .Span { first: 1, last: 3, columns: 2 } }
 }
 
 /// Two nodes and two columns, whose targets end 3 and 4 periods after the origins 5 to 35.
@@ -74,10 +72,10 @@ priv fn taken(score: Score, method: Calibrator) -> bool needs { std.tasks.Tasks 
 /// Check that `replay` takes each method of `good`, and none of `bad`.
 priv fn check_limits(score: Score, good: Vec<Calibrator>, bad: Vec<Calibrator>) needs { std.tasks.Tasks, std.test.Asserts } fails { Invalid } {
     for i in 0..good.len() {
-        if !taken(score, good[i])? { std.test.fail_msg("the good method ${i} is refused") }
+        if !taken(score, good[i])? { std.test.fail_msg("the good method $i is refused") }
     }
     for i in 0..bad.len() {
-        if taken(score, bad[i])? { std.test.fail_msg("the bad method ${i} is accepted") }
+        if taken(score, bad[i])? { std.test.fail_msg("the bad method $i is accepted") }
     }
 }
 
@@ -148,12 +146,12 @@ test "the split and the adaptive method refuse settings outside their range" {
         ]
         for gamma in [0.0f64, -0.2, std.f64.INFINITY, std.f64.NAN] { bad.push(.Adaptive { gamma, window: 6 }) }
         for i in 0..good.len() {
-            if !replayed(.Signed, good[i], .None)? { std.test.fail_msg("replay refuses the good method ${i}") }
-            if !(try Stepper.new(columns_of(.Signed), [0.6, 0.8], .Signed, good[i])).is_ok() { std.test.fail_msg("the stepper refuses the good method ${i}") }
+            if !replayed(.Signed, good[i], .None)? { std.test.fail_msg("replay refuses the good method $i") }
+            if !(try Stepper.new(columns_of(.Signed), [0.6, 0.8], .Signed, good[i])).is_ok() { std.test.fail_msg("the stepper refuses the good method $i") }
         }
         for i in 0..bad.len() {
-            if replayed(.Signed, bad[i], .None)? { std.test.fail_msg("replay takes the bad method ${i}") }
-            if (try Stepper.new(columns_of(.Signed), [0.6, 0.8], .Signed, bad[i])).is_ok() { std.test.fail_msg("the stepper takes the bad method ${i}") }
+            if replayed(.Signed, bad[i], .None)? { std.test.fail_msg("replay takes the bad method $i") }
+            if (try Stepper.new(columns_of(.Signed), [0.6, 0.8], .Signed, bad[i])).is_ok() { std.test.fail_msg("the stepper takes the bad method $i") }
         }
     }
 }
@@ -423,7 +421,7 @@ test "a replay refuses quantile forecasts that do not fit the score or the targe
         ]
         for i in 0..bad.len() {
             for score in [Score.Cqr, Score.UpperQuantiles, Score.NestedQuantiles] {
-                if (try replay(bad[i], truth, step, levels, score, split)).is_ok() { std.test.fail_msg("the bad quantile forecast ${i} is accepted") }
+                if (try replay(bad[i], truth, step, levels, score, split)).is_ok() { std.test.fail_msg("the bad quantile forecast $i is accepted") }
             }
         }
     }
@@ -433,7 +431,7 @@ test "a replay refuses a seed that does not fit the forecasts or the method" {
     provide { std.tasks.PoolTasks } {
         // The errors of points are no scores of quantiles.
         for one in all_trials() {
-            assert replayed(one.score, one.method, .Some(seed([])))? == !(on_quantiles(one.score) || one.method is .Risk { .. })
+            assert replayed(one.score, one.method, .Some(seed([])))? == !(reads_quantiles(one.score) || one.method is .Risk { .. })
         }
 
         let good: Vec<Seed> = [
@@ -453,7 +451,7 @@ test "a replay refuses a seed that does not fit the forecasts or the method" {
             Seed { errors: Vec.filled<f32>(8, std.f32.NEG_INFINITY), origins: [0] },
         ]
         for i in 0..bad.len() {
-            if replayed(.Signed, .Split { window: 6 }, .Some(bad[i].clone()))? { std.test.fail_msg("the bad seed ${i} is accepted") }
+            if replayed(.Signed, .Split { window: 6 }, .Some(bad[i].clone()))? { std.test.fail_msg("the bad seed $i is accepted") }
         }
     }
 }
@@ -471,16 +469,16 @@ test "a bound on points or on quantiles never reads a target that is not complet
             for cut in 12..=30u64 {
                 let y = replay(f, pair(cut)?, target_of(score), [0.6, 0.6], score, trials[i].method)?
                 // The first series never changes.
-                if bits(x, 0) != bits(y, 0) { std.test.fail_msg("method ${i} mixes the nodes") }
+                if bits(x, 0) != bits(y, 0) { std.test.fail_msg("method $i mixes the nodes") }
                 let before = bits(x, 1)
                 let after = bits(y, 1)
                 for at in 0..before.len() {
                     if before[at] == after[at] { continue }
-                    if f.origins[at % n] <= cut { std.test.fail_msg("method ${i} reads past the period ${cut}") }
+                    if f.origins[at % n] <= cut { std.test.fail_msg("method $i reads past the period $cut") }
                     reacts = true
                 }
             }
-            if !reacts { std.test.fail_msg("method ${i} does not react to the truth") }
+            if !reacts { std.test.fail_msg("method $i does not react to the truth") }
         }
     }
 }
@@ -489,7 +487,7 @@ test "a bound never reads a seed whose target is not complete" {
     provide { std.tasks.PoolTasks } {
         let trials = all_trials()
         // Risk control takes no seed.
-        trials.retain { one => !on_quantiles(one.score) && !(one.method is .Risk { .. }) }
+        trials.retain { one => !reads_quantiles(one.score) && !(one.method is .Risk { .. }) }
         let truth = pair(40)?
         let span: Target = .Span { first: 1, last: 3, columns: 2 }
         for i in 0..trials.len() {
@@ -501,8 +499,8 @@ test "a bound never reads a seed whose target is not complete" {
             let late = replay(flat(), truth, span, low, score, trials[i].method, .Some(seed([3, 4])))?
             let known = replay(flat(), truth, span, low, score, trials[i].method, .Some(seed([0, 1])))?
             for node in 0..2u64 {
-                if bits(bounds, node) != bits(late, node) { std.test.fail_msg("method ${i} reads a seed too early") }
-                if bits(bounds, node) == bits(known, node) { std.test.fail_msg("method ${i} does not react to its seed") }
+                if bits(bounds, node) != bits(late, node) { std.test.fail_msg("method $i reads a seed too early") }
+                if bits(bounds, node) == bits(known, node) { std.test.fail_msg("method $i does not react to its seed") }
             }
         }
     }
@@ -532,13 +530,13 @@ test "a score that comes early waits for the end of its target" {
                     let x: Vec<u32> = [t.to_bits() for t in on_time.step(origin - 5)?]
                     let y: Vec<u32> = [t.to_bits() for t in early.step(origin - 5)?]
                     let half = x.len() / 2
-                    if x.view_of()[0..half] != y.view_of()[0..half] { std.test.fail_msg("method ${i} reads an early score, or mixes the nodes") }
+                    if x.view_of()[0..half] != y.view_of()[0..half] { std.test.fail_msg("method $i reads an early score, or mixes the nodes") }
                     if x == y { continue }
-                    if origin <= cut { std.test.fail_msg("method ${i} reads a score before the end of its target") }
+                    if origin <= cut { std.test.fail_msg("method $i reads a score before the end of its target") }
                     reacts = true
                 }
             }
-            if !reacts { std.test.fail_msg("method ${i} does not react to its scores") }
+            if !reacts { std.test.fail_msg("method $i does not react to its scores") }
         }
     }
 }
@@ -555,7 +553,7 @@ test "a stepper with the scores of a replay gives its thresholds and its claim" 
             let score = trials[i].score
             let b = replay(forecasts_of(score), pair(40)?, target_of(score), [0.6, 0.95], score, trials[i].method)?
             // The first column ends 2 periods after the origin for quantiles, and 3 for points.
-            let first: u64 = if on_quantiles(score) { 2 } else { 3 }
+            let first: u64 = if reads_quantiles(score) { 2 } else { 3 }
             let columns = Columns { points: b.points.clone(), delays: [first, first + 1, first, first + 1], origins: [o for o in 5..36u64], quantiles: forecasts_of(score).quantiles }
             let stepper = Stepper.new(columns, [0.6, 0.95], score, trials[i].method)?
             for j in 0..31u64 {
@@ -570,7 +568,7 @@ test "a stepper with the scores of a replay gives its thresholds and its claim" 
             for at in 0..124u64 {
                 let node = at / 62
                 let same = thresholds[(at + 1) * tails - 1] == b.of(node, .Threshold)[at % 62] && (tails == 1 || thresholds[at * tails] == b.of(node, .LowThreshold)[at % 62])
-                if !same { std.test.fail_msg("method ${i} steps to another threshold") }
+                if !same { std.test.fail_msg("method $i steps to another threshold") }
             }
             assert claim.capped == b.claim.capped
             assert claim.covers == b.claim.covers
@@ -611,7 +609,7 @@ test "a stepper refuses columns and seeds of the wrong shape" {
             columns_of(.UpperQuantiles),
         ]
         for i in 0..bad.len() {
-            if (try Stepper.new(bad[i], levels, .Signed, split)).is_ok() { std.test.fail_msg("the bad columns ${i} are accepted") }
+            if (try Stepper.new(bad[i], levels, .Signed, split)).is_ok() { std.test.fail_msg("the bad columns $i are accepted") }
         }
         let curve = columns_of(.UpperQuantiles)
         assert (try Stepper.new(plain, levels, .UpperQuantiles, split)).is_err()
@@ -637,7 +635,7 @@ test "a stepper refuses columns and seeds of the wrong shape" {
             SeedScores { origins: [4, 3], ..past.clone() },
         ]
         for i in 0..seeds.len() {
-            if (try Stepper.new(plain, levels, .Signed, split, .Some(seeds[i].clone()))).is_ok() { std.test.fail_msg("the bad seed ${i} is accepted") }
+            if (try Stepper.new(plain, levels, .Signed, split, .Some(seeds[i].clone()))).is_ok() { std.test.fail_msg("the bad seed $i is accepted") }
         }
     }
 }

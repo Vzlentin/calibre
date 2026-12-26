@@ -2,7 +2,7 @@
 namespace calibre
 
 priv fn check_tracker(lr: f64, start: f64) fails { Invalid } {
-    if !positive(lr) { fail Invalid { reason: "lr must be finite and above 0" } }
+    if !is_positive(lr) { fail Invalid { reason: "lr must be finite and above 0" } }
     if !start.is_finite() { fail Invalid { reason: "the first threshold must be finite" } }
 }
 
@@ -10,7 +10,7 @@ priv fn check_tracker(lr: f64, start: f64) fails { Invalid } {
 /// tail is the upper one of the opposite scores.
 priv fn start_tracker(mut s: Solo, start: f64, seeds: u64) {
     slide_finite(mut s, std.u64.MAX, seeds)
-    let count = s.ranks.count()
+    let count = s.ranks.len()
     let rank = conformal_rank(count, s.level)
     s.tracks = if count > 0 && rank <= count { (s.ranks.pick(rank).to_f64(), -s.ranks.pick_down(rank).to_f64()) } else { (start, start) }
 }

@@ -40,9 +40,9 @@ priv fn ClosedLoop.step(mut l: ClosedLoop, t: u64, state: InventoryState) -> Ord
 }
 
 /// Score the targets whose last period is `t`, from its sales and the stock after them.
-priv fn ClosedLoop.record(mut l: ClosedLoop, t: u64, sales: Vec<f32>, state: InventoryState) fails { Invalid } {
+priv fn ClosedLoop.record(mut l: ClosedLoop, t: u64, move sales: Vec<f32>, state: InventoryState) fails { Invalid } {
     let count = state.count()
-    l.sales.append_copy(sales)
+    l.sales.append_move(move sales)
     l.stock.append_copy(state.on_hand)
     let columns = l.calibration.book.width
     let origins = l.calibration.book.columns.origins.len()
@@ -50,19 +50,19 @@ priv fn ClosedLoop.record(mut l: ClosedLoop, t: u64, sales: Vec<f32>, state: Inv
         let (first, last) = covered(l.planner.policy.target(), 0, c)
         if t + 1 < last || t + 1 - last >= origins { continue }
         let j = t + 1 - last
-        let scores: Vec<f32> = Vec.filled<f32>(count, 0.0)
-        let censored: Vec<bool> = Vec.filled<bool>(count, false)
+        let scores = Vec.filled<f32>(count, 0.0)
+        let censored = Vec.filled<bool>(count, false)
         for s in 0..count {
             let sold: f64 = 0.0
             for p in j + first - 1..=t {
                 sold += l.sales[p * count + s].to_f64()
                 if l.stock[(p + 1) * count + s] == 0.0 { censored[s] = true }
             }
-            if c == 0 && l.projected.len() > 0 { sold += l.projected[j * count + s] - l.stock[(j + state.lead_time) * count + s].to_f64() }
+            if c == 0 && !l.projected.is_empty() { sold += l.projected[j * count + s] - l.stock[(j + state.lead_time) * count + s].to_f64() }
             let truth = sold.to_f32()
             l.truths[(s * columns + c) * origins + j] = truth
             let read = trajectory_of(l.calibration.book)
-            score_row(read.score, read.quantiles, cell_of(read, s, c, j), [truth], mut scores.items.slice_mut(s, s + 1))
+            score_row(read.score, read.quantiles, cell_of(read, s, c, j), [truth], mut scores.slice_mut(s, s + 1))
         }
         l.calibration.record(j, c, scores, censored)?
     }
@@ -89,12 +89,12 @@ priv fn join_origins(seed: [u64], origins: [u64]) -> (Vec<u64>, u64) fails { Inv
 
 /// The forecasts of the first `n` origins.
 priv fn first_origins(f: Forecasts, n: u64) -> Forecasts {
-    let depth = std.num.max(f.quantiles.len(), 1)
+    let depth = depth_of(f.quantiles)
     let row = f.origins.len() * depth
     let kept = n * depth
-    let points: Vec<f32> = Vec.filled<f32>(f.count * f.horizon * kept, 0.0)
+    let points = Vec.filled<f32>(f.count * f.horizon * kept, 0.0)
     for i in 0..f.count * f.horizon {
-        let _ = std.slice.copy_from(mut points.items.slice_mut(i * kept, (i + 1) * kept), f.points.view_of()[i * row..i * row + kept])
+        let _ = std.slice.copy_from(mut points.slice_mut(i * kept, (i + 1) * kept), f.points.view_of()[i * row..i * row + kept])
     }
     Forecasts { points: move points, count: f.count, horizon: f.horizon, origins: f.origins.view_of()[0..n].to_vec(), quantiles: f.quantiles.clone() }
 }
@@ -102,7 +102,7 @@ priv fn first_origins(f: Forecasts, n: u64) -> Forecasts {
 /// The points of a policy: the middle of the outer quantiles of each cell, or its point forecast.
 priv fn midpoints(points: [f32], depth: u64) -> Vec<f32> {
     if depth == 1 { return points.to_vec() }
-    [0.5f32 * (points[at * depth] + points[(at + 1) * depth - 1]) for at in 0..points.len() / depth]
+    [0.5 * (points[at * depth] + points[(at + 1) * depth - 1]) for at in 0..points.len() / depth]
 }
 
 /// Calibrate, order and settle each period of `demand [B, T]`, on the sales that the orders allow.
@@ -128,10 +128,10 @@ pub fn rollout_closed_loop(
     order_steps: Option<u64> = .None,
 ) -> ClosedLoopResult needs { std.tasks.Tasks } fails { Invalid } {
     let count = initial.count()
-    if forecasts.count != count { fail Invalid { reason: "the state and the forecasts must have the same series" } }
+    check_series(initial, forecasts.count)?
     check_levels(levels, count)?
     check_forecasts(forecasts, score)?
-    if !increasing(forecasts.origins) { fail Invalid { reason: "the forecast origins must increase strictly" } }
+    if !is_increasing(forecasts.origins) { fail Invalid { reason: "the forecast origins must increase strictly" } }
     let origins = forecasts.origins.len()
     let decisions = order_steps ?? origins
     if decisions == 0 || decisions > std.num.min(origins, demand.len() / count) { fail Invalid { reason: "each order needs an origin and a period, and a closed loop needs an order" } }
@@ -149,7 +149,7 @@ pub fn rollout_closed_loop(
     }
 
     let f = first_origins(forecasts, decisions)
-    let depth = std.num.max(f.quantiles.len(), 1)
+    let depth = depth_of(f.quantiles)
     let points = target_points(f, target, columns)
     let middles = midpoints(points, depth)
     // As a target, each step has its quantiles in order.
@@ -158,14 +158,14 @@ pub fn rollout_closed_loop(
     for _ in 0..count {
         for c in 0..columns { delays.push(covered(target, 0, c).1) }
     }
-    let times: Vec<u64> = [start + o for o in 0..decisions]
+    let times = [start + o for o in 0..decisions]
     let calibration = Stepper.new(Columns { points: move points, delays: move delays, origins: move times, quantiles: f.quantiles.clone() }, levels, score, method, past)?
     let stepper = ClosedLoop {
         planner: planner_of(move policy, count, columns, move middles, .Some(move steps))?, calibration: move calibration
         truths: Vec.filled<f32>(count * columns * decisions, std.f32.NAN)
         projected: [], stock: initial.on_hand.clone(), sales: []
     }
-    let settled = rollout(initial, demand, holding, shortage, .Some(decisions), mut stepper, { mut l, t, move state => l.step(t, state)? }, { mut l, t, move sales, move state => l.record(t, sales, state)? })?
+    let settled = rollout(initial, demand, holding, shortage, .Some(decisions), mut stepper, { mut l, t, move state => l.step(t, state)? }, { mut l, t, move sales, move state => l.record(t, move sales, state)? })?
     let ClosedLoop { calibration: learned, truths, .. } = move stepper
     ClosedLoopResult { rollout: move settled, replay: into_bounds(move learned, truths) }
 }

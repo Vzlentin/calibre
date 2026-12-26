@@ -6,7 +6,7 @@ namespace calibre
 priv struct Aged { score: f32, turn: u64 }
 
 priv fn check_recent(rho: f64, window: u64, levels: [f64], score: Score) fails { Invalid } {
-    if window == 0 { fail Invalid { reason: "the window must be at least 1" } }
+    check_window(window)?
     if !(rho > 0.0 && rho <= 1.0) { fail Invalid { reason: "rho must be above 0 and at most 1" } }
     for level in levels {
         // The weights of any history add up to less than a share `rho` of the law.
@@ -35,7 +35,7 @@ priv fn replay_recent(s: Solo, rho: f64, window: u64, when: Schedule, mut out: [
             let at = std.slice.partition_point(held) { x => x.score <= score }
             let count = held.len()
             held.push(Aged { score, turn })
-            std.slice.copy_within(mut held.items.slice_mut(0, count + 1), at + 1, at, count - at)
+            std.slice.copy_within(mut held, at + 1, at, count - at)
             held[at] = Aged { score, turn }
             turn += 1
         }
@@ -48,7 +48,10 @@ priv fn replay_recent(s: Solo, rho: f64, window: u64, when: Schedule, mut out: [
             let mass: f64 = 0.0
             for x in held {
                 mass += powers[turn - x.turn]
-                if mass >= least { upper = x.score; break }
+                if mass >= least {
+                    upper = x.score
+                    break
+                }
             }
             if high > 0 {
                 lower = std.f32.NEG_INFINITY
@@ -57,7 +60,10 @@ priv fn replay_recent(s: Solo, rho: f64, window: u64, when: Schedule, mut out: [
                 while i > 0 {
                     i -= 1
                     mass += powers[turn - held[i].turn]
-                    if mass >= least { lower = held[i].score; break }
+                    if mass >= least {
+                        lower = held[i].score
+                        break
+                    }
                 }
             }
         }

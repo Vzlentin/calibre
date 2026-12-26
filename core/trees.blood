@@ -64,7 +64,7 @@ priv enum Node {
 
 /// The value of the leaf that a row reaches. `left_at` says whether the row goes left.
 @inline
-priv fn descend(nodes: [Node], left_at: (BinSplit) -> bool) -> f64 {
+priv fn descend(nodes: [Node], left_at: BinSplit -> bool) -> f64 {
     let at: u64 = 0
     loop {
         match nodes[at] {
@@ -275,7 +275,7 @@ priv fn pass(mut blocks: Vec<Block>, x: Binned, drawn: [u64], units: Units, rows
         if cut is .Some(c) { for b in mut group { b.divide(x, c) } }
         if tallied is .Some(leaf) {
             let cells = borrow_cells(parts) ?? Vec.filled<Sums>(drawn.len() * CODES, NOTHING)
-            for b in group { b.tally(x, drawn, units, leaf, mut cells.view_of_mut()) }
+            for b in group { b.tally(x, drawn, units, leaf, mut cells) }
             return_cells(parts, move cells)
         }
     }
@@ -343,7 +343,7 @@ priv fn Block.settle(mut b: Block, x: Binned, nodes: [Node], values: [f64]) {
     for i in b.drawn..b.rows.len() {
         let r = b.rows[i].to_u64()
         let codes = x.codes.view_of()[from + r * x.columns..from + (r + 1) * x.columns]
-        b.scores[r] += descend(nodes, { s => s.takes_code(codes[s.column.to_u64()]) })
+        b.scores[r] += descend(nodes) { s => s.takes_code(codes[s.column.to_u64()]) }
     }
 }
 

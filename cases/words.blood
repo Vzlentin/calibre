@@ -13,10 +13,10 @@ pub fn Words.count(mut w: Words) -> u64 { w.next().to_u64() }
 
 pub fn Words.counts(mut w: Words) -> Vec<u64> {
     let n = w.count()
-    let out: Vec<u64> = []
-    for _ in 0..n { out.push(w.count()) }
-    out
+    [w.count() for _ in 0..n]
 }
+
+pub fn Words.flags(mut w: Words) -> Vec<bool> { [x > 0 for x in w.counts()] }
 
 /// A thousandth of a word.
 pub fn Words.milli(mut w: Words) -> f64 { w.count().to_f64() / 1000.0 }
@@ -33,15 +33,18 @@ pub fn Words.reals(mut w: Words) -> Vec<f32> {
     [std.f32.from_bits(std.bytes.load_u32_le(bytes, 4 * i)) for i in 0..n]
 }
 
-pub fn put(mut out: std.bytes.Bytes, values: [f32]) {
+priv fn put(mut out: std.bytes.Bytes, values: [f32]) {
     out.push_u32_le(values.len().to_u32())
     for x in values { out.push_u32_le(x.to_bits()) }
 }
 
 /// `PROGRAM INPUT OUTPUT`: read the number of cases from INPUT, run each one, and write OUTPUT.
-pub fn over_cases(run: |mut Words, mut std.bytes.Bytes| -> Result<(), calibre.Invalid>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+pub fn over_cases(run: (mut Words, mut std.bytes.Bytes) -> Result<(), calibre.Invalid>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     let args = std.os.args()
-    if args.len() != 2 { return 2 }
+    if args.len() != 2 {
+        std.sys.Stdio.eprintln("usage: PROGRAM INPUT OUTPUT")
+        return 2
+    }
     try {
         let w = Words { bytes: std.sys.Fs.read(args[0])?, at: 0 }
         let out = std.bytes.Bytes.new()
@@ -51,6 +54,6 @@ pub fn over_cases(run: |mut Words, mut std.bytes.Bytes| -> Result<(), calibre.In
         0
     } catch {
         calibre.Invalid { reason } => { std.sys.Stdio.eprintln(reason); 1 }
-        std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln(path); 1 }
+        std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("$path: $kind"); 1 }
     }
 }

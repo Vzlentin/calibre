@@ -13,7 +13,7 @@ test "a model refuses a window, a season or a limit outside its range" {
             assert fits(.WindowAverage { window: size }, .None)? == valid
             assert fits(.SeasonalNaive { season: size }, .None)? == valid
             assert fits(.SeasonalArima { season: size }, .None)? == valid
-            assert fits(.AR1 { slope_limit: 0.5 }, .Some(size))? == valid
+            assert fits(.Ar1 { slope_limit: 0.5 }, .Some(size))? == valid
             assert (try Model.SeasonalNaive { season: 1 }.forecast(full([1.0, 3.0], 1)?, [1], size)).is_ok() == valid
         }
     }
@@ -34,8 +34,8 @@ test "the window average counts its samples in the limit, and reads the mean pas
 test "AR1 forgets the sales before its history, and a constant history stays constant" {
     provide { std.tasks.PoolTasks } {
         let p = full([90.0, 5.0, 5.0, 5.0], 1)?
-        assert Model.AR1 { slope_limit: 0.9 }.forecast_within(p, [3], 2, .Some(3))?.points == [5.0, 5.0]
-        assert Model.AR1 { slope_limit: 0.9 }.forecast_within(p, [3], 1, .Some(2))?.points[0].is_nan()
+        assert Model.Ar1 { slope_limit: 0.9 }.forecast_within(p, [3], 2, .Some(3))?.points == [5.0, 5.0]
+        assert Model.Ar1 { slope_limit: 0.9 }.forecast_within(p, [3], 1, .Some(2))?.points[0].is_nan()
     }
 }
 

@@ -12,12 +12,10 @@ pub struct FitErrors {
 }
 
 pub fn FitErrors.new(move errors: Vec<f32>, count: u64, horizon: u64, move origins: Vec<u64>) -> FitErrors fails { Invalid } {
-    if errors.len() == 0 || errors.len() != count * horizon * origins.len() { fail Invalid { reason: "the errors need a value for each series, step and origin" } }
-    for i in 1..origins.len() {
-        if origins[i] <= origins[i - 1] { fail Invalid { reason: "the origins of the errors must be strictly increasing" } }
-    }
+    if errors.is_empty() || errors.len() != count * horizon * origins.len() { fail Invalid { reason: "the errors need a value for each series, step and origin" } }
+    if !is_increasing(origins) { fail Invalid { reason: "the origins of the errors must be strictly increasing" } }
     for x in errors {
-        if !x.is_finite() && !x.is_nan() { fail Invalid { reason: "an error is finite, or NaN when it is unknown" } }
+        if x.is_infinite() { fail Invalid { reason: "an error is finite, or NaN when it is unknown" } }
     }
     FitErrors { errors: move errors, count, horizon, origins: move origins }
 }
@@ -40,7 +38,7 @@ pub fn residual_window(f: Forecasts, truth: Panel, origins: [u64]) -> FitErrors 
         if origin + 1 >= truth.periods { fail Invalid { reason: "the target of a residual must be a period of the panel" } }
     }
     let t = origins.len()
-    let out: Vec<f32> = Vec.filled<f32>(f.count * t, 0.0)
+    let out = Vec.filled<f32>(f.count * t, 0.0)
     std.tasks.par_for_chunks_mut(mut out, t) { s, mut row =>
         let points = f.block(s)
         for i in 0..t {
@@ -69,7 +67,7 @@ priv fn find_origins(f: Forecasts, origins: [u64]) -> Vec<u64> fails { Invalid }
 /// `.None` when a selected model has no errors. With one model, `PassThrough`, `BestPerStratum` and
 /// `ExpWeights` select it for every series. A mix of several models has no errors.
 pub fn selected_errors(errors: [Option<FitErrors>], selected: [Option<u64>]) -> Option<FitErrors> fails { Invalid } {
-    let used: Vec<bool> = Vec.filled<bool>(errors.len(), false)
+    let used = Vec.filled<bool>(errors.len(), false)
     for choice in selected {
         if choice is .Some(m) {
             if m >= errors.len() { fail Invalid { reason: "each model needs an entry in the errors" } }
@@ -89,11 +87,11 @@ pub fn selected_errors(errors: [Option<FitErrors>], selected: [Option<u64>]) -> 
     origins.sort()
     origins.dedup()
     let k = origins.len()
-    let out: Vec<f32> = Vec.filled<f32>(selected.len() * horizon * k, std.f32.NAN)
+    let out = Vec.filled<f32>(selected.len() * horizon * k, std.f32.NAN)
     for m in 0..errors.len() {
         if !used[m] { continue }
         let .Some(e) = errors[m] else { continue }
-        let places: Vec<u64> = [std.slice.partition_point(origins) { x => x < origin } for origin in e.origins]
+        let places = [std.slice.partition_point(origins) { x => x < origin } for origin in e.origins]
         for s in 0..selected.len() {
             if selected[s] != .Some(m) { continue }
             for h in 0..horizon {

@@ -1,10 +1,10 @@
 namespace calibre
 
 /// A row changes the node that it fixes when another one has a variance this many times larger.
-const SPREAD: f64 = 100.0
+priv const SPREAD: f64 = 100.0
 
 /// The coefficients are ratios of whole numbers, and below this size they are a rounding error.
-const LEAST_WEIGHT: f64 = 1e-9
+priv const LEAST_WEIGHT: f64 = 1e-9
 
 /// The term `weight * x[at]` of a sum.
 @derive(Copy)
@@ -21,7 +21,7 @@ priv struct Term { at: u64, weight: f64 }
 /// of the determinant of the fixed nodes, times their variances, by more than `SPREAD`, so it ends.
 priv fn constraints(h: Hierarchy, own: [f64]) -> Vec<Vec<Term>> {
     let rows: Vec<Vec<Term>> = []
-    let fixed: Vec<u64> = [node for node in h.bottoms..h.count()]
+    let fixed = [node for node in h.bottoms..h.count()]
     // The rows that hold each node, and maybe some that do not any more.
     let holders: Vec<Vec<u64>> = [[] for _ in 0..h.count()]
     for node in fixed {
@@ -77,7 +77,7 @@ priv fn weight_of(row: [Term], node: u64) -> f64 {
 
 /// `a - weight * b`.
 priv fn subtract_terms(a: [Term], weight: f64, b: [Term]) -> Vec<Term> {
-    let out: Vec<Term> = Vec.with_capacity<Term>(a.len() + b.len())
+    let out = Vec.with_capacity<Term>(a.len() + b.len())
     let i: u64 = 0
     for term in b {
         while i < a.len() && a[i].at < term.at {
@@ -97,7 +97,7 @@ priv fn subtract_terms(a: [Term], weight: f64, b: [Term]) -> Vec<Term> {
 
 /// The same matrix by column: the rows that hold each of the `count` nodes, in increasing order.
 priv fn transpose(rows: [Vec<Term>], count: u64) -> Vec<Vec<Term>> {
-    let out: Vec<Vec<Term>> = [[] for _ in 0..count]
+    let out = [[] for _ in 0..count]
     for i in 0..rows.len() {
         for term in rows[i] { out[term.at].push(Term { at: i, weight: term.weight }) }
     }

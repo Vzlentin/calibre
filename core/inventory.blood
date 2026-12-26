@@ -3,7 +3,7 @@ namespace calibre
 /// Service level `shortage / (holding + shortage)` that balances the two unit costs. It is the
 /// level to give to `replay`.
 pub fn critical_ratio(holding: f64, shortage: f64) -> f64 fails { Invalid } {
-    if !positive(holding) || !positive(shortage) { fail Invalid { reason: "the unit costs of a ratio must be finite and above 0" } }
+    if !is_positive(holding) || !is_positive(shortage) { fail Invalid { reason: "the unit costs of a ratio must be finite and above 0" } }
     shortage / (holding + shortage)
 }
 
@@ -28,7 +28,7 @@ priv fn all_units(xs: [f32]) -> bool {
 }
 
 pub fn InventoryState.new(move on_hand: Vec<f32>, move in_transit: Vec<f32>, lead_time: u64) -> InventoryState fails { Invalid } {
-    if on_hand.len() == 0 { fail Invalid { reason: "a state needs a series" } }
+    if on_hand.is_empty() { fail Invalid { reason: "a state needs a series" } }
     if in_transit.len() != std.u64.saturating_mul(on_hand.len(), lead_time) { fail Invalid { reason: "the units in transit need one value per series and slot" } }
     if !all_units(on_hand) || !all_units(in_transit) { fail Invalid { reason: "stock and transit must be finite and at least 0" } }
     InventoryState { on_hand: move on_hand, in_transit: move in_transit, lead_time }
@@ -66,11 +66,16 @@ priv fn check_unit_costs(holding: f64, shortage: f64) fails { Invalid } {
 
 /// A negative demand is valid: it adds stock.
 priv fn check_demand(demand: [f32]) fails { Invalid } {
-    if largest_bits(demand) >= 0x7f80_0000 { fail Invalid { reason: "the demand must be finite" } }
+    if !all_finite(demand) { fail Invalid { reason: "the demand must be finite" } }
 }
 
 priv fn check_orders(orders: [f32], count: u64) fails { Invalid } {
     if orders.len() != count || !all_units(orders) { fail Invalid { reason: "each series needs an order that is finite and at least 0" } }
+}
+
+/// Refuse forecasts of another number of series than the state.
+priv fn check_series(state: InventoryState, count: u64) fails { Invalid } {
+    if state.count() != count { fail Invalid { reason: "the state and the forecasts must have the same series" } }
 }
 
 /// Settle one period with lost sales: receive slot 0, sell, then put `orders` in transit.

@@ -25,7 +25,7 @@ priv struct Losses {
 /// Mean absolute or squared error of each origin over the series of each stratum, into `[K, O]`.
 priv fn pooled_errors(f: Forecasts, p: Panel, strata: [u32], h: u64, loss: ModelLoss, mut mean: [f64]) {
     let n = f.origins.len()
-    let counts: Vec<u64> = Vec.filled<u64>(mean.len(), 0)
+    let counts = Vec.filled<u64>(mean.len(), 0)
     for s in 0..f.count {
         let points = f.block(s)[h * n..(h + 1) * n]
         let row = strata[s].to_u64() * n
@@ -46,7 +46,7 @@ priv fn pooled_errors(f: Forecasts, p: Panel, strata: [u32], h: u64, loss: Model
 /// `RollingMean` of coreforecast does for calibre.
 priv fn delayed_mean(errors: [f64], origins: [u64], h: u64, window: u64, mut known: [f64]) {
     let n = errors.len()
-    let rolled: Vec<f64> = Vec.with_capacity<f64>(n)
+    let rolled = Vec.with_capacity<f64>(n)
     let sum: f64 = 0.0
     let lead: u64 = 0
     while lead < n && errors[lead].is_nan() {
@@ -84,11 +84,11 @@ priv fn causal_losses(models: [Forecasts], truth: Panel, strata: [u32], window: 
     for k in strata { groups = std.num.max(groups, k.to_u64() + 1) }
     let row = groups * n
     // Every (model, step) pair reads the series in the same order.
-    let losses: Vec<f64> = Vec.filled<f64>(m * horizon * row, 0.0)
+    let losses = Vec.filled<f64>(m * horizon * row, 0.0)
     std.tasks.par_for_chunks_mut(mut losses, row) { i, mut out =>
         let h = i % horizon
-        let errors: Vec<f64> = Vec.filled<f64>(row, 0.0)
-        pooled_errors(models[i / horizon], truth, strata, h, loss, mut errors.items.slice_mut(0, row))
+        let errors = Vec.filled<f64>(row, 0.0)
+        pooled_errors(models[i / horizon], truth, strata, h, loss, mut errors)
         for k in 0..groups { delayed_mean(errors[k * n..(k + 1) * n], first.origins, h, last, mut out[k * n..(k + 1) * n]) }
         if loss is .Rmse {
             // A sliding sum can end a little below 0, and an unknown loss stays NaN.
@@ -100,7 +100,7 @@ priv fn causal_losses(models: [Forecasts], truth: Panel, strata: [u32], window: 
 
 /// Models that a combiner compares: at least one, on the same series, steps and origins.
 priv fn check_models(models: [Forecasts], truth: Panel, strata: [u32]) fails { Invalid } {
-    if models.len() == 0 { fail Invalid { reason: "a combiner needs a model" } }
+    if models.is_empty() { fail Invalid { reason: "a combiner needs a model" } }
     let first = models[0]
     for f in models {
         check_points(f)?
@@ -124,12 +124,12 @@ priv fn cap_weights(mut w: [f64], limit: f64) {
         for x in w { if x > limit { excess += x - limit } else if x > 0.0 { free += x } }
         if excess == 0.0 { break }
         for i in 0..m {
-            if w[i] > limit { w[i] = limit } else if w[i] > 0.0 && free > 0.0 { w[i] = w[i] + excess * (w[i] / free) }
+            if w[i] > limit { w[i] = limit } else if w[i] > 0.0 && free > 0.0 { w[i] += excess * (w[i] / free) }
         }
     }
     let sum: f64 = 0.0
     for x in w { sum += x }
-    for i in 0..m { w[i] = w[i] / sum }
+    for i in 0..m { w[i] /= sum }
 }
 
 /// Weights of the models from their losses, equal when no loss is known. A model with no known
@@ -154,7 +154,7 @@ priv fn ExpWeights.weigh(set: ExpWeights, mut w: [f64]) {
         total += x
     }
     // Each weight is at least `exp(-500)`, so the total is above 0.
-    for x in mut w { x = x / total }
+    for x in mut w { x /= total }
     cap_weights(mut w, set.max_weight)
 }
 
@@ -173,13 +173,13 @@ pub fn ExpWeights.combine(set: ExpWeights, models: [Forecasts], truth: Panel, st
     let groups = losses.strata
     let row = groups * n
     // Weights `[H, K, O, M]`, next to each other per cell.
-    let weights: Vec<f64> = Vec.filled<f64>(horizon * row * m, 0.0)
+    let weights = Vec.filled<f64>(horizon * row * m, 0.0)
     for cell in 0..horizon * row {
         for i in 0..m { weights[cell * m + i] = losses.values[i * horizon * row + cell] }
-        set.weigh(mut weights.items.slice_mut(cell * m, (cell + 1) * m))
+        set.weigh(mut weights.slice_mut(cell * m, (cell + 1) * m))
     }
     let size = horizon * n
-    let points: Vec<f32> = Vec.filled<f32>(count * size, 0.0)
+    let points = Vec.filled<f32>(count * size, 0.0)
     std.tasks.par_for_chunks_mut(mut points, size) { s, mut out =>
         for h in 0..horizon {
             let at = (h * groups + strata[s].to_u64()) * n * m

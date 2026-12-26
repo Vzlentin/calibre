@@ -12,7 +12,7 @@ priv fn run_reconcile(move sales: Sales, name: str) -> str needs { std.tasks.Tas
     let base = naive.forecast(truth, [FIRST_ORIGIN + o for o in 0..ORIGINS], HORIZON)?
     let start = std.perf.now_ns()
     // The target of the last of these origins is the sale of `FIRST_ORIGIN`.
-    let before: Vec<u64> = [FIRST_ORIGIN - ORIGINS + o for o in 0..ORIGINS]
+    let before = [FIRST_ORIGIN - ORIGINS + o for o in 0..ORIGINS]
     let history = calibre.residual_window(naive.forecast(truth, before, 1)?, truth, before)?
     let method: calibre.Reconciler = match name {
         "ols" => .Ols
@@ -25,8 +25,7 @@ priv fn run_reconcile(move sales: Sales, name: str) -> str needs { std.tasks.Tas
     let fit = std.perf.now_ns()
     let nodes = fitted.reconcile(base)?
     let end = std.perf.now_ns()
-    let seconds = [milliseconds((fit - start).to_f64() / 1e9), milliseconds((end - fit).to_f64() / 1e9)]
-    "{\n  \"nodes\": ${nodes.count},\n  \"${name}\": {\n    \"fit_s\": ${seconds[0]},\n    \"reconcile_s\": ${seconds[1]}\n  }\n}\n"
+    "{\n  \"nodes\": ${nodes.count},\n  \"$name\": {\n    \"fit_s\": ${seconds(fit - start)},\n    \"reconcile_s\": ${seconds(end - fit)}\n  }\n}\n"
 }
 
 // `blood build m5.reconcile` needs `main` to be the only function here.

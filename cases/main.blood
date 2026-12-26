@@ -8,13 +8,11 @@ priv fn put_bounds(mut out: std.bytes.Bytes, b: calibre.Bounds) {
 /// Lists of numbers, each with its length.
 priv fn lists(mut w: Words) -> Vec<Vec<u64>> {
     let n = w.count()
-    let out: Vec<Vec<u64>> = []
-    for _ in 0..n { out.push(w.counts()) }
-    out
+    [w.counts() for _ in 0..n]
 }
 
 /// One case: its number of words, 1 when the core refuses it, then the array of each stage before that.
-pub fn run(mut w: Words, mut out: std.bytes.Bytes, fill: |mut Words, mut std.bytes.Bytes| -> Result<(), calibre.Invalid>) {
+pub fn run(mut w: Words, mut out: std.bytes.Bytes, fill: (mut Words, mut std.bytes.Bytes) -> Result<(), calibre.Invalid>) {
     let stages = std.bytes.Bytes.new()
     let refused = fill(mut w, mut stages).is_err()
     out.push_u32_le((stages.len() / 4).to_u32() + 1)
@@ -28,12 +26,9 @@ priv fn put_stages(mut w: Words, mut out: std.bytes.Bytes) needs { std.tasks.Tas
     let starts = w.counts()
     let lengths = w.counts()
     let n = starts.len()
-    let indptr: Vec<u64> = [0]
-    for i in 0..n { indptr.push(indptr[i] + lengths[i]) }
-    let data: Vec<f32> = []
-    for _ in 0..indptr[n] { data.push(w.real()) }
-    let attributes: Vec<calibre.Attribute> = []
-    for name in ["a", "b"] { attributes.push(calibre.Attribute { name: name.clone(), values: [ "v${c}" for c in w.counts() ] }) }
+    let indptr = indptr_of(lengths)
+    let data = [w.real() for _ in 0..indptr[n]]
+    let attributes = [calibre.Attribute { name: name.clone(), values: ["v$c" for c in w.counts()] } for name in ["a", "b"]]
     let origins = w.counts()
     let horizon = w.count()
     let seasons = w.counts()
@@ -45,12 +40,12 @@ priv fn put_stages(mut w: Words, mut out: std.bytes.Bytes) needs { std.tasks.Tas
     let gamma = w.milli()
     let eta = w.real().to_f64()
     let max_weight = w.milli()
-    let strata: Vec<u32> = [k.to_u32() for k in w.counts()]
+    let strata = labels_of(w.counts())
     let crossings = lists(mut w)
     let total = w.count() == 1
     let clash = w.count() == 1
     let holes = w.counts()
-    let names: Vec<str> = [if clash && i == 0 { "total" } else { "s${1000 + i}" } for i in 0..n]
+    let names = [if clash && i == 0 { "total" } else { "s${1000 + i}" } for i in 0..n]
     let panel = calibre.Panel.new(move names, periods, move data, move indptr, move starts, .None)?
     let hierarchy = calibre.Hierarchy.from_attributes(panel.series, attributes, crossings, total)?
     let truth = hierarchy.aggregate(panel)?

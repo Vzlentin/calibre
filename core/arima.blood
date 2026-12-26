@@ -35,7 +35,7 @@ priv fn Arma.ahead(m: Arma, w: [f64]) -> f64 {
 /// Gradient by central differences.
 priv fn slope(at: [f64; 3], loss: [f64; 3] -> f64) -> [f64; 3] {
     let g: [f64; 3] = [0.0, 0.0, 0.0]
-    for i in 0..3u64 {
+    for i in 0..3 {
         let up = at
         let down = at
         up[i] += 1e-5
@@ -57,7 +57,7 @@ priv fn minimize(start: [f64; 3], loss: [f64; 3] -> f64) -> Option<[f64; 3]> {
     let inverse: [[f64; 3]; 3] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
     // Loss of the point before `x`: a guess at first, for a first step of about 1 in length.
     let before = fx + dot(g, g).sqrt() / 2.0
-    for _ in 0..100u64 {
+    for _ in 0..100 {
         let size = dot(g, g).sqrt()
         // The negation also stops at NaN.
         if !(size > 1e-7) || !size.is_finite() { return .Some(x) }
@@ -71,7 +71,7 @@ priv fn minimize(start: [f64; 3], loss: [f64; 3] -> f64) -> Option<[f64; 3]> {
         let next = x
         let fnext = fx
         let gnext = g
-        for _ in 0..40u64 {
+        for _ in 0..40 {
             next = [x[0] + t * step[0], x[1] + t * step[1], x[2] + t * step[2]]
             fnext = loss(next)
             if !(fnext <= fx + 1e-4 * t * descent) {
@@ -93,8 +93,8 @@ priv fn minimize(start: [f64; 3], loss: [f64; 3] -> f64) -> Option<[f64; 3]> {
         if !(sy > 0.0) { return .Some(x) }
         let hy: [f64; 3] = [dot(inverse[0], y), dot(inverse[1], y), dot(inverse[2], y)]
         let grown = (1.0 + dot(y, hy) / sy) / sy
-        for i in 0..3u64 {
-            for j in 0..3u64 { inverse[i][j] += grown * s[i] * s[j] - (hy[i] * s[j] + s[i] * hy[j]) / sy }
+        for i in 0..3 {
+            for j in 0..3 { inverse[i][j] += grown * s[i] * s[j] - (hy[i] * s[j] + s[i] * hy[j]) / sy }
         }
         x = next
         before = fx
@@ -111,9 +111,7 @@ priv fn minimize(start: [f64; 3], loss: [f64; 3] -> f64) -> Option<[f64; 3]> {
 /// Its fit can leave the stationary region, where it then fails. This one stays inside.
 priv fn fit_arma(w: [f64], season: u64) -> Arma {
     let n = w.len().to_f64()
-    let sum: f64 = 0.0
-    for x in w { sum += x }
-    let mean = sum / n
+    let mean = mean_of(w)
     let squares: f64 = 0.0
     for x in w { squares += (x - mean) * (x - mean) }
     // The search moves the drift per period, as `statsforecast` does, so that both tend to the same local minimum.
@@ -127,7 +125,7 @@ priv fn fit_arma(w: [f64], season: u64) -> Arma {
 /// Forecasts `[H]` after the history `y`, which has a value past the first season.
 priv fn arima_after(y: [f32], season: u64, horizon: u64) -> Vec<f64> {
     let n = y.len()
-    let w: Vec<f64> = [y[t].to_f64() - y[t - season].to_f64() for t in season..n]
+    let w = [y[t].to_f64() - y[t - season].to_f64() for t in season..n]
     let model = fit_arma(w, season)
     // Distance of the next difference from the mean.
     let away = model.ahead(w)

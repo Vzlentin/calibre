@@ -1,6 +1,6 @@
 namespace calibre
 
-/// Forecasts `[H, O]` of `Model.AR1` for the series `s`.
+/// Forecasts `[H, O]` of `Model.Ar1` for the series `s`.
 priv fn autoregression(p: Panel, s: u64, origins: [u64], slope_limit: f64, most: u64, mut block: [f32]) {
     let n = origins.len()
     let horizon = block.len() / n
@@ -15,7 +15,7 @@ priv fn autoregression(p: Panel, s: u64, origins: [u64], slope_limit: f64, most:
         let (level, slope) = fit_line(row, slope_limit)
         let gap = row[size - 1].to_f64() - level
         for h in 0..horizon {
-            gap = gap * slope
+            gap *= slope
             block[h * n + o] = (level + gap).to_f32()
         }
     }

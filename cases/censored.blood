@@ -9,7 +9,7 @@ pub fn put_censored(mut w: Words, mut out: std.bytes.Bytes) needs { std.tasks.Ta
     let starts = w.counts()
     let lengths = w.counts()
     let sales = w.reals()
-    let flags: Vec<bool> = [x > 0 for x in w.counts()]
+    let censored = none_if_empty(w.flags())
     let origins = w.counts()
     let horizon = w.count()
     let points = w.reals()
@@ -25,7 +25,7 @@ pub fn put_censored(mut w: Words, mut out: std.bytes.Bytes) needs { std.tasks.Ta
     let power = w.milli()
     let floor = w.milli()
     let scale_window = window_of(w.count())
-    let groups: Vec<u32> = [g.to_u32() for g in w.counts()]
+    let groups = labels_of(w.counts())
     let weights = w.millis()
     let node_state = w.count() == 1
     let as_observed = w.count() == 1
@@ -47,7 +47,7 @@ pub fn put_censored(mut w: Words, mut out: std.bytes.Bytes) needs { std.tasks.Ta
             1 => .Forecast { power, floor }
             _ => .Residual { window: scale_window, floor }
         }
-        pool: if groups.len() == 0 { .None } else { .Some(calibre.Pool { groups: move groups, weights: move weights, state: if node_state { .Node } else { .Pool } }) }
+        pool: if groups.is_empty() { .None } else { .Some(calibre.Pool { groups: move groups, weights: move weights, state: if node_state { .Node } else { .Pool } }) }
         censoring: if as_observed { .AsObserved } else { .KaplanMeier }
     }
     let loss: calibre.Loss = match loss_kind {
@@ -63,11 +63,8 @@ pub fn put_censored(mut w: Words, mut out: std.bytes.Bytes) needs { std.tasks.Ta
     }
 
     let n = starts.len()
-    let names: Vec<str> = ["s${1000 + i}" for i in 0..n]
-    let indptr: Vec<u64> = [0]
-    for i in 0..n { indptr.push(indptr[i] + lengths[i]) }
-    let censored: Option<Vec<bool>> = if flags.len() == 0 { .None } else { .Some(move flags) }
-    let panel = calibre.Panel.new(move names, periods, move sales, move indptr, move starts, move censored)?
+    let names = ["s${1000 + i}" for i in 0..n]
+    let panel = calibre.Panel.new(move names, periods, move sales, indptr_of(lengths), move starts, move censored)?
     let nodes = calibre.Hierarchy.from_attributes(panel.series, [], [], true)?.aggregate(panel)?
     put(mut out, nodes.data)
     let marks: Vec<f32> = if nodes.censored is .Some(xs) { [if x { 1.0 } else { 0.0 } for x in xs] } else { [] }
@@ -75,7 +72,7 @@ pub fn put_censored(mut w: Words, mut out: std.bytes.Bytes) needs { std.tasks.Ta
     let bounds = calibre.replay(calibre.Forecasts { points: move points, count: n, horizon, origins: move origins }, panel, target, levels, score, .Censored { law: move law, method: move steps })?
     for field in [calibre.Field.Truth, calibre.Field.Score, calibre.Field.Threshold, calibre.Field.Lower, calibre.Field.Upper] {
         let all: Vec<f32> = []
-        for node in 0..n { all.append_copy(bounds.of(node, field).to_vec()) }
+        put_field(mut all, bounds, field)
         put(mut out, all)
     }
 }

@@ -16,7 +16,7 @@ priv fn average_of(xs: [f32]) -> f32 {
 }
 
 /// Forecasts of lag 1 plus the mean target of the fit, for two series on 6 periods and 2 more.
-priv fn echo(data: [f32], set: GlobalSettings, origins: [u64]) -> Vec<f32> needs { std.tasks.Tasks } fails { Invalid } {
+priv fn echo(data: [f32], set: GlobalForecaster.Config, origins: [u64]) -> Vec<f32> needs { std.tasks.Tasks } fails { Invalid } {
     let p = Panel.new(["a", "b"], 6, data.to_vec(), [0, 6, 12], [0, 0], .None)?
     let known = Known.new([d for d in 0..8i64], 2, [])?
     let forecaster = GlobalForecaster.new(set.clone())?
@@ -24,7 +24,7 @@ priv fn echo(data: [f32], set: GlobalSettings, origins: [u64]) -> Vec<f32> needs
     out[0].points.clone()
 }
 
-priv fn lag_one() -> GlobalSettings { GlobalSettings { features: Features { lags: [1], means: [], dates: [] } } }
+priv fn lag_one() -> GlobalForecaster.Config { GlobalForecaster.Config { features: Features { lags: [1], means: [], dates: [] } } }
 
 test "a global forecast is a past target of the next step, and reads nothing after its origin" {
     provide { std.tasks.PoolTasks } {
@@ -38,7 +38,7 @@ test "a global forecast is a past target of the next step, and reads nothing aft
 
 test "each pool has its own fit, and a series in no pool has no forecast" {
     provide { std.tasks.PoolTasks } {
-        let set = GlobalSettings { pools: .Some([.None, .Some(7)]), ..lag_one() }
+        let set = GlobalForecaster.Config { pools: .Some([.None, .Some(7)]), ..lag_one() }
         let points = echo([1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 10.0, 20.0, 30.0, 40.0, 50.0, 60.0], set, [2])?
         assert points[0].is_nan() && points[1].is_nan()
         assert points[2] == 55.0 && points[3] == 80.0
@@ -55,12 +55,12 @@ test "ARIMA needs two seasons and 3 observations" {
 }
 
 test "bad settings of a global model are refused at the door" {
-    let refused: [GlobalSettings; 5] = [
-        GlobalSettings { features: Features { lags: [0], means: [], dates: [] } },
-        GlobalSettings { features: Features { lags: [2, 2], means: [], dates: [] } },
-        GlobalSettings { refit_every: 0, ..lag_one() },
-        GlobalSettings { lookback: .Some(0), ..lag_one() },
-        GlobalSettings { pools: .Some([.None, .None]), ..lag_one() },
+    let refused: [GlobalForecaster.Config; 5] = [
+        GlobalForecaster.Config { features: Features { lags: [0], means: [], dates: [] } },
+        GlobalForecaster.Config { features: Features { lags: [2, 2], means: [], dates: [] } },
+        GlobalForecaster.Config { refit_every: 0, ..lag_one() },
+        GlobalForecaster.Config { lookback: .Some(0), ..lag_one() },
+        GlobalForecaster.Config { pools: .Some([.None, .None]), ..lag_one() },
     ]
     for set in refused { assert (try GlobalForecaster.new(set.clone())).is_err() }
     assert (try Known.new([3, 3], 1, [])).is_err()

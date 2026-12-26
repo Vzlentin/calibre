@@ -32,14 +32,19 @@ priv fn slope_of(loss: Objective, y: f64, score: f64) -> Slope {
     }
 }
 
-/// Quantile of values that this sorts, between the two values around rank `level * (count - 1)` from 0.
-priv fn quantile(mut values: [f64], level: f64) -> f64 {
-    std.slice.sort_f64(mut values)
-    let last = values.len() - 1
+/// Quantile of sorted values, on the line between the two values around rank `level * (count - 1)` from 0.
+priv fn quantile(sorted: [f64], level: f64) -> f64 {
+    let last = sorted.len() - 1
     let rank = level * last.to_f64()
     let below = rank.to_u64()
     let above = std.num.min(below + 1, last)
-    values[below] + (values[above] - values[below]) * (rank - below.to_f64())
+    sorted[below] + (sorted[above] - sorted[below]) * (rank - below.to_f64())
+}
+
+/// Median of sorted values, the mean of the two in the middle for an even count.
+priv fn median(sorted: [f64]) -> f64 {
+    let n = sorted.len()
+    if n % 2 == 1 { sorted[n / 2] } else { (sorted[n / 2 - 1] + sorted[n / 2]) / 2.0 }
 }
 
 /// The best score that is the same for every row.
@@ -51,8 +56,9 @@ priv fn start_of(loss: Objective, y: [f32]) -> f64 {
         .Squared => mean
         .Poisson | .Tweedie { .. } => mean.ln()
         .Quantile { level } => {
-            let values: Vec<f64> = [v.to_f64() for v in y]
-            quantile(mut values.view_of_mut(), level)
+            let values = [v.to_f64() for v in y]
+            std.slice.sort_f64(mut values)
+            quantile(values, level)
         }
     }
 }

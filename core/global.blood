@@ -1,7 +1,7 @@
 namespace calibre
 
 /// How a global model trains and predicts. An option without a value sets no limit.
-pub struct GlobalSettings {
+pub struct GlobalForecaster.Config {
     pub features: Features
     /// Origins between two fits.
     pub refit_every: u64 = 1
@@ -19,13 +19,13 @@ pub struct GlobalSettings {
     pub pools: Option<Vec<Option<u32>>> = .None
 }
 
-/// One model for many series, on the lag features of `GlobalSettings`. It forecasts step by step: the
+/// One model for many series, on the lag features of `GlobalForecaster.Config`. It forecasts step by step: the
 /// forecast of a step is a past target of the next ones.
 ///
 /// It takes any regressor, as two callbacks. `fit` gets a feature table and its targets and returns the
 /// fitted models, always `models` of them, or why it refuses. `predict` gets one of them and a table, and returns a value per row.
 /// So the models of one fit share one table, and a callback can use every thread.
-pub struct GlobalForecaster { priv set: GlobalSettings }
+pub struct GlobalForecaster { priv set: GlobalForecaster.Config }
 
 /// What one pool learned.
 priv enum Trained<F> {
@@ -39,18 +39,16 @@ priv enum Trained<F> {
 priv struct TrainedPool<F> { rows: Vec<u64>, trained: Trained<F> }
 
 /// Models that `GlobalForecaster.fit` trained at one origin.
-pub struct GlobalFit<F> {
+pub struct GlobalForecaster.Fit<F> {
     priv series: Vec<str>
     priv origin: u64
     priv models: u64
     priv pools: Vec<TrainedPool<F>>
 }
 
-priv fn limited(size: Option<u64>) -> bool { size is .Some(n) && n == 0 }
-
-pub fn GlobalForecaster.new(move set: GlobalSettings) -> GlobalForecaster fails { Invalid } {
+pub fn GlobalForecaster.new(move set: GlobalForecaster.Config) -> GlobalForecaster fails { Invalid } {
     check_features(set.features)?
-    if set.refit_every == 0 || limited(set.fit_periods) || limited(set.lookback) || limited(set.max_history) {
+    if set.refit_every == 0 || set.fit_periods == .Some(0) || set.lookback == .Some(0) || set.max_history == .Some(0) {
         fail Invalid { reason: "refit_every, fit_periods, lookback and max_history must be at least 1" }
     }
     if set.pools is .Some(pools) && !pools.view_of().any({ k => k.is_some() }) { fail Invalid { reason: "pools need a series" } }
@@ -133,7 +131,7 @@ pub fn GlobalForecaster.fit<F>(
     origin: u64,
     models: u64,
     fit: (Table, [f32]) -> Result<Vec<F>, Invalid>,
-) -> GlobalFit<F> needs { std.tasks.Tasks } fails { Invalid } {
+) -> GlobalForecaster.Fit<F> needs { std.tasks.Tasks } fails { Invalid } {
     g.check(p, known)?
     g.check_counts(p)?
     check_origins(p, [origin])?
@@ -142,13 +140,13 @@ pub fn GlobalForecaster.fit<F>(
     for rows in move g.populations(p.count()) {
         if g.train(layout, p, known, rows, origin, fit)? is .Some(trained) { pools.push(TrainedPool { rows: move rows, trained: move trained }) }
     }
-    GlobalFit { series: p.series.clone(), origin, models, pools: move pools }
+    GlobalForecaster.Fit { series: p.series.clone(), origin, models, pools: move pools }
 }
 
 /// Forecasts of the models of `trained` from the history `p`, which can differ from that of the fit.
 pub fn GlobalForecaster.predict<F>(
     g: GlobalForecaster,
-    trained: GlobalFit<F>,
+    trained: GlobalForecaster.Fit<F>,
     p: Panel,
     known: Known,
     origins: [u64],

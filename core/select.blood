@@ -26,7 +26,7 @@ pub fn BestPerStratum.combine(set: BestPerStratum, models: [Forecasts], truth: P
     let n = first.origins.len()
     let cells = first.horizon * losses.strata * n
     // Best model `[H, K, O]`, `.None` without a known loss.
-    let best: Vec<Option<u64>> = Vec.with_capacity<Option<u64>>(cells)
+    let best = Vec.with_capacity<Option<u64>>(cells)
     for cell in 0..cells {
         let choice: Option<u64> = .None
         let least = std.f64.INFINITY
@@ -40,7 +40,7 @@ pub fn BestPerStratum.combine(set: BestPerStratum, models: [Forecasts], truth: P
         best.push(choice)
     }
     let size = first.horizon * n
-    let points: Vec<f32> = Vec.filled<f32>(first.count * size, 0.0)
+    let points = Vec.filled<f32>(first.count * size, 0.0)
     std.tasks.par_for_chunks_mut(mut points, size) { s, mut out =>
         for i in 0..size {
             let cell = (i / n * losses.strata + strata[s].to_u64()) * n + i % n
@@ -117,14 +117,14 @@ pub fn FrozenBestPerStratum.select(set: FrozenBestPerStratum, models: [Forecasts
         if !std.slice.any(allowed.view_of()[k * m..(k + 1) * m], { flag => flag }) { fail Invalid { reason: "each stratum needs an eligible model" } }
     }
     // Scaled error `[S, M]` of the eligible models, NaN without a common target.
-    let errors: Vec<f64> = Vec.filled<f64>(strata.len() * m, std.f64.NAN)
+    let errors = Vec.filled<f64>(strata.len() * m, std.f64.NAN)
     std.tasks.par_for_chunks_mut(mut errors, m) { s, mut row =>
         let k = strata[s].to_u64()
         scaled_errors(models, truth, s, allowed.view_of()[k * m..(k + 1) * m], origins, columns, mut row)
     }
     let best: Vec<Option<u64>> = []
     for k in 0..groups {
-        let sums: Vec<f64> = Vec.filled<f64>(m, 0.0)
+        let sums = Vec.filled<f64>(m, 0.0)
         let scored: u64 = 0
         for s in 0..strata.len() {
             if strata[s].to_u64() != k || errors.view_of()[s * m..(s + 1) * m].all({ e => e.is_nan() }) { continue }
@@ -148,7 +148,7 @@ pub fn FrozenBestPerStratum.select(set: FrozenBestPerStratum, models: [Forecasts
 
 /// Mean absolute one-step error of each allowed model for a series, over its naive scale.
 priv fn scaled_errors(models: [Forecasts], truth: Panel, s: u64, allowed: [bool], origins: [u64], columns: [u64], mut out: [f64]) {
-    let sums: Vec<f64> = Vec.filled<f64>(models.len(), 0.0)
+    let sums = Vec.filled<f64>(models.len(), 0.0)
     let count: u64 = 0
     for i in 0..origins.len() {
         let sales = truth.at(s, origins[i] + 1).to_f64()
@@ -187,7 +187,7 @@ priv fn naive_scale(sales: [f32]) -> f64 {
 pub fn FrozenBestPerStratum.combine(set: FrozenBestPerStratum, models: [Forecasts], truth: Panel, strata: [u32]) -> Forecasts needs { std.tasks.Tasks } fails { Invalid } {
     let selected = set.select(models, truth, strata)?
     let first = models[0]
-    let points: Vec<f32> = Vec.filled<f32>(first.points.len(), std.f32.NAN)
+    let points = Vec.filled<f32>(first.points.len(), std.f32.NAN)
     std.tasks.par_for_chunks_mut(mut points, first.horizon * first.origins.len()) { s, mut out =>
         if selected[s] is .Some(m) { let _ = std.slice.copy_from(mut out, models[m].block(s)) }
     }

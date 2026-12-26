@@ -11,7 +11,7 @@ pub struct Table {
 pub fn Table.from_rows(values: [f32], columns: u64) -> Table fails { Invalid } {
     if columns == 0 || values.len() % columns != 0 { fail Invalid { reason: "a table needs a column, and a value for each column of a row" } }
     let rows = values.len() / columns
-    let turned: Vec<f32> = Vec.with_capacity<f32>(values.len())
+    let turned = Vec.with_capacity<f32>(values.len())
     for c in 0..columns {
         for r in 0..rows { turned.push(values[r * columns + c]) }
     }

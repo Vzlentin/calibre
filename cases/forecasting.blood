@@ -1,10 +1,7 @@
 namespace cases
 
 /// Index of `probe` in `LOSSES` of `python/model_cases.py`.
-const PROBE: u64 = 4
-
-/// A limit of the file, where 0 is none.
-priv fn limit(n: u64) -> Option<u64> { if n == 0 { .None } else { .Some(n) } }
+priv const PROBE: u64 = 4
 
 priv fn date_feature(index: u64) -> calibre.DateFeature fails { calibre.Invalid } {
     match index {
@@ -78,21 +75,20 @@ priv fn predict(m: Trained, x: calibre.Table) -> Vec<f32> needs { std.tasks.Task
 priv fn panel_case(mut w: Words, mut out: std.bytes.Bytes) needs { std.tasks.Tasks } fails { calibre.Invalid } {
     // The dates already follow the frequency.
     let _ = w.count()
-    let days: Vec<i64> = [d.to_i64() for d in w.counts()]
+    let days = [d.to_i64() for d in w.counts()]
     let horizon = w.count()
     let starts = w.counts()
     let lengths = w.counts()
     let n = starts.len()
-    let indptr: Vec<u64> = [0]
-    for i in 0..n { indptr.push(indptr[i] + lengths[i]) }
+    let indptr = indptr_of(lengths)
     let data = w.reals()
     let history = w.reals()
     let origins = w.counts()
     let frozen = w.count() == 1
     let refit_every = std.num.max(w.count(), 1)
-    let fit_periods = limit(w.count())
-    let lookback = limit(w.count())
-    let max_history = limit(w.count())
+    let fit_periods = limit_of(w.count())
+    let lookback = limit_of(w.count())
+    let max_history = limit_of(w.count())
     let lags = w.counts()
     let mean_lags = w.counts()
     let windows = w.counts()
@@ -101,8 +97,7 @@ priv fn panel_case(mut w: Words, mut out: std.bytes.Bytes) needs { std.tasks.Tas
         let lag = mean_lags[i]
         means.push(if windows[i] == 0 { .Expanding(lag) } else { .Rolling { lag, window: windows[i] } })
     }
-    let dates: Vec<calibre.DateFeature> = []
-    for index in w.counts() { dates.push(date_feature(index)?) }
+    let dates = [date_feature(index)? for index in w.counts()]
     let covariates = w.reals()
     let scaled = w.count() == 1
     let dropna = w.count() == 1
@@ -111,11 +106,11 @@ priv fn panel_case(mut w: Words, mut out: std.bytes.Bytes) needs { std.tasks.Tas
     let pools: Option<Vec<Option<u32>>> = if labels.is_empty() { .None } else { .Some([if k == 0 { .None } else { .Some(k.to_u32()) } for k in labels]) }
     let models = read_models(mut w)?
     let periods = days.len() - horizon
-    let names: Vec<str> = ["s${100000 + i}" for i in 0..n]
+    let names = ["s${100000 + i}" for i in 0..n]
     let now: Option<calibre.Panel> = if history.is_empty() { .None } else { .Some(calibre.Panel.new(names.clone(), periods, move history, indptr.clone(), starts.clone(), .None)?) }
     let past = calibre.Panel.new(move names, periods, move data, move indptr, move starts, .None)?
     let known = calibre.Known.new(move days, n, move covariates)?
-    let forecaster = calibre.GlobalForecaster.new(calibre.GlobalSettings {
+    let forecaster = calibre.GlobalForecaster.new(calibre.GlobalForecaster.Config {
         features: calibre.Features { lags: move lags, means: move means, dates: move dates, scaled }
         refit_every, fit_periods, lookback, max_history, dropna, count_targets, pools: move pools
     })?

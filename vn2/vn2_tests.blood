@@ -1,21 +1,21 @@
 namespace vn2
 
-const FOLDER: str = "data/vn2"
-const SALES: str = "week_8_sales.csv"
-const STATE: str = "week_0_initial_state.csv"
-const MASTER: str = "week_0_master.csv"
+priv const FOLDER: str = "data/vn2"
+priv const SALES: str = "week_8_sales.csv"
+priv const STATE: str = "week_0_initial_state.csv"
+priv const MASTER: str = "week_0_master.csv"
 
-const WEEKS: u64 = 165
+priv const WEEKS: u64 = 165
 /// 2021-04-12, in days since 1970-01-01.
-const FIRST_DAY: i64 = 18729
+priv const FIRST_DAY: i64 = 18729
 /// Week of the first decision.
-const FIRST_ORDER: u64 = 156
-const DECISIONS: u64 = 6
+priv const FIRST_ORDER: u64 = 156
+priv const DECISIONS: u64 = 6
 
 /// Store and Product. 1,124 and 11,24 are the same text without the comma.
-const KEYS: [str; 8] = ["1,124", "1,126", "2,17", "2,124", "2,126", "11,24", "11,124", "11,126"]
+priv const KEYS: [str; 8] = ["1,124", "1,126", "2,17", "2,124", "2,126", "11,24", "11,124", "11,126"]
 /// ProductGroup, Division, Department, DepartmentGroup, StoreFormat and Format of each series.
-const GROUPS: [str; 8] = [
+priv const GROUPS: [str; 8] = [
     "240201,2402,24,11,1,13",
     "301202,3012,30,11,1,13",
     "440403,4404,44,12,1,13",
@@ -28,7 +28,7 @@ const GROUPS: [str; 8] = [
 
 /// What calibre gives for `.Averages` on `tables(WEEKS)`: `read_vn2` of `python/fuzz_inventory.py` reads the files,
 /// and `vn2` of `python/inventory_cases.py` answers. A row per series, a column per decision.
-const CALIBRE_ORDERS: [str; 8] = [
+priv const CALIBRE_ORDERS: [str; 8] = [
     "355,235,191,158,171,319",
     "460,293,121,191,385,297",
     "653,329,334,252,328,373",
@@ -39,7 +39,11 @@ const CALIBRE_ORDERS: [str; 8] = [
     "1470,835,481,1237,195,953",
 ]
 /// The cost of the same answer, as the program prints it.
-const CALIBRE_COST: str = "holding          2752.00\nshortage         7281.00\ntotal            10033.00\nfrom week 3 on   6243.40\n"
+priv const CALIBRE_COST: str = "holding          2752.00\nshortage         7281.00\ntotal            10033.00\nfrom week 3 on   6243.40\n"
+
+/// Enough trees to move the orders on `tables`, and few enough for a test on a busy machine. The program takes `TREES`.
+priv const FEW: u64 = 10
+priv const FEW_TREES: Setup = .Trees { trees: FEW }
 
 /// The rows of the three files, without their headers.
 priv struct Tables { sales: Vec<str>, state: Vec<str>, master: Vec<str> }
@@ -64,9 +68,9 @@ priv fn tables(last: u64) -> Tables {
 }
 
 priv fn write_table(name: str, header: str, rows: [str]) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let text = "${header}\r\n"
-    for row in rows { text.push("${row}\r\n") }
-    std.sys.write_text("${FOLDER}/${name}", text)?
+    let text = "$header\r\n"
+    for row in rows { text.push("$row\r\n") }
+    std.sys.write_text(std.path.join(FOLDER, name), text)?
 }
 
 /// Write every file but `missing`.
@@ -84,7 +88,7 @@ priv fn Tables.save(t: Tables, missing: str = "") needs { std.sys.Fs } fails { s
     if missing != MASTER { write_table(MASTER, "Store,Product,ProductGroup,Division,Department,DepartmentGroup,StoreFormat,Format", t.master)? }
 }
 
-priv fn two_digits(n: u64) -> str { if n < 10 { "0${n}" } else { "${n}" } }
+priv fn two_digits(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
 
 /// Orders `[series, decision]`, with the series in the order of the sales file.
 priv fn orders_of(r: calibre.RolloutResult) -> Vec<f32> needs { std.test.Asserts } {
@@ -102,11 +106,11 @@ priv fn with_cell(row: str, column: u64, text: str) -> str {
 /// Change the sales after each of the `decisions`, one at a time. Only the orders after it may move.
 priv fn check_later_sales(setup: Setup, decisions: [u64]) needs { std.sys.Fs, std.tasks.Tasks, std.test.Asserts } fails { std.sys.IoError, BadFile, calibre.Invalid } {
     tables(WEEKS).save()?
-    let whole = orders_of(vn2.run(FOLDER, setup)?.rollout)
+    let whole = orders_of(run(FOLDER, setup)?.rollout)
     let moved = false
     for d in decisions {
         tables(FIRST_ORDER + d).save()?
-        let other = orders_of(vn2.run(FOLDER, setup)?.rollout)
+        let other = orders_of(run(FOLDER, setup)?.rollout)
         for i in 0..whole.len() {
             if whole[i] == other[i] { continue }
             if i % DECISIONS <= d { std.test.fail_msg("series ${i / DECISIONS}: decision ${i % DECISIONS} reads a sale after week ${FIRST_ORDER + d}") }
@@ -120,24 +124,24 @@ test "no order of the averages reads a later sale" {
     provide { std.sys.MemFs, std.tasks.PoolTasks } { check_later_sales(.Averages, [0, 1, 2, 3, 4, 5])? }
 }
 
-// Each fit of the trees takes seconds, and a test has 30 of them.
+// Two decisions per test: a test has 30 s, also when other jobs fill the cores.
 test "no order of the trees reads a later sale, decisions 0 and 1" {
-    provide { std.sys.MemFs, std.tasks.PoolTasks } { check_later_sales(.Trees, [0, 1])? }
+    provide { std.sys.MemFs, std.tasks.PoolTasks } { check_later_sales(FEW_TREES, [0, 1])? }
 }
 
 test "no order of the trees reads a later sale, decisions 2 and 3" {
-    provide { std.sys.MemFs, std.tasks.PoolTasks } { check_later_sales(.Trees, [2, 3])? }
+    provide { std.sys.MemFs, std.tasks.PoolTasks } { check_later_sales(FEW_TREES, [2, 3])? }
 }
 
 test "no order of the trees reads a later sale, decisions 4 and 5" {
-    provide { std.sys.MemFs, std.tasks.PoolTasks } { check_later_sales(.Trees, [4, 5])? }
+    provide { std.sys.MemFs, std.tasks.PoolTasks } { check_later_sales(FEW_TREES, [4, 5])? }
 }
 
 test "the trees move the orders" {
     // If the model choice never takes the trees, the tests above say nothing about them.
     provide { std.sys.MemFs, std.tasks.PoolTasks } {
         tables(WEEKS).save()?
-        assert orders_of(vn2.run(FOLDER, .Averages)?.rollout) != orders_of(vn2.run(FOLDER, .Trees)?.rollout)
+        assert orders_of(run(FOLDER, .Averages)?.rollout) != orders_of(run(FOLDER, FEW_TREES)?.rollout)
     }
 }
 
@@ -145,20 +149,20 @@ test "the state and the groups belong to a series by Store and Product" {
     provide { std.sys.MemFs, std.tasks.PoolTasks } {
         let t = tables(WEEKS)
         t.save()?
-        let sorted = orders_of(vn2.run(FOLDER, .Averages)?.rollout)
+        let sorted = orders_of(run(FOLDER, .Averages)?.rollout)
         t.state.reverse()
         t.save()?
-        assert orders_of(vn2.run(FOLDER, .Averages)?.rollout) == sorted
+        assert orders_of(run(FOLDER, .Averages)?.rollout) == sorted
         t.master.reverse()
         t.save()?
-        assert orders_of(vn2.run(FOLDER, .Averages)?.rollout) == sorted
+        assert orders_of(run(FOLDER, .Averages)?.rollout) == sorted
     }
 }
 
 test "the CSV has a row per series and a column per decision" {
     provide { std.sys.MemFs, std.tasks.PoolTasks } {
         tables(WEEKS).save()?
-        let r = vn2.run(FOLDER, .Averages)?
+        let r = run(FOLDER, .Averages)?
         let orders = orders_of(r.rollout)
         let rows = [line.trim().split(",") for line in r.to_csv().lines() if !line.trim().is_empty()]
         assert rows.len() == 1 + KEYS.len()
@@ -175,11 +179,11 @@ test "the CSV has a row per series and a column per decision" {
 /// What the program returns and prints.
 priv struct Printed { status: u8, out: str, err: str }
 
-/// Run the program on these arguments, one word each.
+/// Run the program with `FEW` trees on these arguments, one word each.
 priv fn call(args: str) -> Printed needs { std.sys.Fs, std.tasks.Tasks } fails { std.Malformed } {
     provide { std.sys.Stdio.Capture } {
         let words: Vec<str> = if args.is_empty() { [] } else { args.split(" ") }
-        let status = vn2.run_command(words)
+        let status = run_command(words, FEW)
         Printed { status, out: std.sys.Stdio.Capture.stdout_text()?, err: std.sys.Stdio.Capture.stderr_text()? }
     }
 }
@@ -204,8 +208,10 @@ test "the program runs the setup that it is asked for" {
         tables(WEEKS).save()?
         let done = call("${FOLDER} orders.csv --setup trees")?
         assert done.status == 0
+        let whole = run(FOLDER, FEW_TREES)?
+        std.test.assert_eq("cost", done.out, report(whole.rollout))
         assert done.out != CALIBRE_COST
-        assert std.sys.Fs.read_text("orders.csv")? == vn2.run(FOLDER, .Trees)?.to_csv()
+        std.test.assert_eq("orders", std.sys.Fs.read_text("orders.csv")?, whole.to_csv())
     }
 }
 
@@ -228,7 +234,7 @@ priv struct Refused {}
 
 /// Run on the files of the folder.
 priv fn attempt() needs { std.sys.Fs, std.tasks.Tasks } fails { Refused } {
-    let _ = vn2.run(FOLDER, .Averages) catch { _ => fail Refused {} }
+    let _ = run(FOLDER, .Averages) catch { _ => fail Refused {} }
 }
 
 priv fn runs() -> bool needs { std.sys.Fs, std.tasks.Tasks } { (try attempt()).is_ok() }
@@ -237,7 +243,7 @@ test "a missing file is an error" {
     for name in [SALES, STATE, MASTER] {
         provide { std.sys.MemFs, std.tasks.PoolTasks } {
             tables(WEEKS).save(name)?
-            if runs() { std.test.fail_msg("it runs without ${name}") }
+            if runs() { std.test.fail_msg("it runs without $name") }
         }
     }
 }
@@ -252,14 +258,14 @@ test "a cell that is not a number is an error" {
                 let t = tables(WEEKS)
                 t.sales[3] = with_cell(t.sales[3], column, text)
                 t.save()?
-                if runs() { std.test.fail_msg("it runs with the cell ${text} in column ${column} of the sales") }
+                if runs() { std.test.fail_msg("it runs with the cell $text in column $column of the sales") }
             }
             // The stock, then the units in transit.
             for column in [5u64, 6, 7] {
                 let t = tables(WEEKS)
                 t.state[3] = with_cell(t.state[3], column, text)
                 t.save()?
-                if runs() { std.test.fail_msg("it runs with the cell ${text} in column ${column} of the state") }
+                if runs() { std.test.fail_msg("it runs with the cell $text in column $column of the state") }
             }
         }
     }

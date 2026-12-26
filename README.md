@@ -10,7 +10,7 @@ This branch is a rewrite of the Python library on `main`. It's early, and Blood 
 | | |
 |---|---|
 | Data | `Panel` with series of different lengths, `Hierarchy` from attributes |
-| Forecasts | `SeasonalNaive`, `WindowAverage`, `AR1`, `SeasonalArima` for ARIMA(1,0,1)(0,1,0) with a constant, `BootstrapEnsemble` |
+| Forecasts | `SeasonalNaive`, `WindowAverage`, `Ar1`, `SeasonalArima` for ARIMA(1,0,1)(0,1,0) with a constant, `BootstrapEnsemble` |
 | Global models | `GlobalForecaster` trains any regressor on lags, rolling and expanding means, date features, covariates and scaled series, with refits and pools |
 | Boosted trees | `Booster`, a regressor on histograms with missing values, for the squared, Poisson, Tweedie and quantile loss |
 | Model choice | `BestPerStratum`, `FrozenBestPerStratum`, `ExpWeights` |

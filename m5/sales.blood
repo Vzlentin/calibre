@@ -1,17 +1,17 @@
 namespace m5
 
 /// The wide M5 sales table: one row per series, one column per day.
-pub struct Sales {
-    pub series: Vec<str>
-    pub attributes: Vec<calibre.Attribute>
-    pub values: Vec<f32>
-    pub days: u64
+priv struct Sales {
+    series: Vec<str>
+    attributes: Vec<calibre.Attribute>
+    values: Vec<f32>
+    days: u64
 }
 
-const COLUMNS: [str; 5] = ["item_id", "dept_id", "cat_id", "store_id", "state_id"]
+priv const COLUMNS: [str; 5] = ["item_id", "dept_id", "cat_id", "store_id", "state_id"]
 
 @derive(Copy)
-pub struct BadTable { pub line: u64 }
+priv struct BadTable { line: u64 }
 
 /// End of the field that starts at `at`: the next comma or line end.
 @inline
@@ -29,7 +29,7 @@ priv fn label(field: [u8]) -> str {
 }
 
 /// Read every `keep`-th series of `sales_train_evaluation.csv`.
-pub fn parse_sales(text: [u8], keep: u64) -> Sales fails { BadTable } {
+priv fn parse_sales(text: [u8], keep: u64) -> Sales fails { BadTable } {
     let attributes = [calibre.Attribute { name: name.clone(), values: [] } for name in COLUMNS]
     let series: Vec<str> = []
     let values: Vec<f32> = []

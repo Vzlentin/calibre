@@ -78,7 +78,7 @@ priv fn close(x: Forecasts, y: Forecasts) -> bool {
 
 /// Whole forecasts of 2 steps and 3 origins, where each aggregate is the sum of its series.
 priv fn coherent(h: Hierarchy) -> Forecasts {
-    let points: Vec<f32> = Vec.filled<f32>(h.count() * 6, 0.0)
+    let points = Vec.filled<f32>(h.count() * 6, 0.0)
     for node in 0..h.count() {
         for s in h.children(node) {
             for i in 0..6u64 { points[node * 6 + i] += ((s.to_u64() * 17 + i * 5) % 23 + 1).to_f32() }
@@ -93,7 +93,7 @@ test "a hierarchy with one series gives back its forecasts" {
         let f = Forecasts { points: [0.1, 7.3, -2.6, 1234.5, 0.0, 3.3], count: 1, horizon: 2, origins: [3, 4, 6] }
         let all = reconciled(f, h)?
         for i in 0..all.len() {
-            if !close(all[i], f) { std.test.fail_msg("the result ${i} is not the forecast") }
+            if !close(all[i], f) { std.test.fail_msg("the result $i is not the forecast") }
         }
     }
 }
@@ -110,7 +110,7 @@ test "a node has the forecast of its only child, and an aggregate is the sum of 
                 let first = nodes.block(0)[o]
                 let second = nodes.block(1)[o]
                 let sum = (first.to_f64() + second.to_f64()).to_f32()
-                if !(first.is_finite() && nodes.block(2)[o] == first && nodes.block(3)[o] == sum) { std.test.fail_msg("the result ${i} is not coherent") }
+                if !(first.is_finite() && nodes.block(2)[o] == first && nodes.block(3)[o] == sum) { std.test.fail_msg("the result $i is not coherent") }
             }
         }
     }
@@ -122,7 +122,7 @@ test "coherent forecasts come back unchanged" {
             let f = coherent(h)
             let all = reconciled(f, h)?
             for i in 0..all.len() {
-                if !close(all[i], f) { std.test.fail_msg("the result ${i} for ${h.count()} nodes is not the forecast") }
+                if !close(all[i], f) { std.test.fail_msg("the result $i for ${h.count()} nodes is not the forecast") }
             }
         }
     }
@@ -149,7 +149,7 @@ test "WlsVar gives the exact answer for variances of any size" {
         for i in 0..cases.len() {
             let nodes = reconcile(f, square(), .WlsVar { history: one_step(cases[i].0, 9)? })?
             for node in 0..9u64 {
-                if !(std.f32.abs(nodes.points[node] - cases[i].1[node]) <= 1e-5) { std.test.fail_msg("the case ${i} gives ${nodes.points[node]} for the node ${node}") }
+                if !(std.f32.abs(nodes.points[node] - cases[i].1[node]) <= 1e-5) { std.test.fail_msg("the case $i gives ${nodes.points[node]} for the node $node") }
             }
         }
     }
@@ -189,7 +189,7 @@ test "MinTShrink takes errors with little or no shrinkage when they are not all 
             [1.0, 1.00001, 2.0, 2.0, 3.0, 3.0],
         ]
         for i in 0..histories.len() {
-            if !reconciles([10.0, 20.0, 31.0], .MinTShrink { history: one_step(histories[i], 3)? }) { std.test.fail_msg("the history ${i} is refused") }
+            if !reconciles([10.0, 20.0, 31.0], .MinTShrink { history: one_step(histories[i], 3)? }) { std.test.fail_msg("the history $i is refused") }
         }
     }
 }
@@ -210,7 +210,7 @@ test "MinTShrink gives the exact answer for a covariance close to singular" {
         let known: Vec<f32> = [2.873027, -0.2705353, 5.5895090, 3.3188152, 2.6024919, 8.9083242, 8.4625359, 3.0482800, 11.5108156]
         let nodes = reconcile(f, square(), .MinTShrink { history: one_step(history, 9)? })?
         for node in 0..9u64 {
-            if !(std.f32.abs(nodes.points[node] - known[node]) <= 1e-5) { std.test.fail_msg("the node ${node} gets ${nodes.points[node]}") }
+            if !(std.f32.abs(nodes.points[node] - known[node]) <= 1e-5) { std.test.fail_msg("the node $node gets ${nodes.points[node]}") }
         }
     }
 }
@@ -375,7 +375,7 @@ test "a combiner that chooses at each origin refuses settings outside their rang
                 ExpWeights { max_weight: std.f64.NAN, ..set },
             ]
             for i in 0..bad.len() {
-                if exp_ok(bad[i], models, [0, 0])? { std.test.fail_msg("the bad weights ${i} are accepted") }
+                if exp_ok(bad[i], models, [0, 0])? { std.test.fail_msg("the bad weights $i are accepted") }
             }
         }
         let set = BestPerStratum { window: .Some(1), loss: .Mae }
@@ -412,7 +412,7 @@ test "the frozen choice refuses a validation or eligible models that do not fit"
         ]
         for i in 0..tables.len() {
             let set = FrozenBestPerStratum { validation_end: 20, window: 4, eligible: .Some(tables[i].0.clone()) }
-            if frozen_ok(set, models, [0, 0])? != tables[i].1 { std.test.fail_msg("the table ${i} of eligible models has the wrong answer") }
+            if frozen_ok(set, models, [0, 0])? != tables[i].1 { std.test.fail_msg("the table $i of eligible models has the wrong answer") }
         }
         assert !frozen_ok(FrozenBestPerStratum { validation_end: 20, window: 4, eligible: .None }, models, [0])?
     }
@@ -421,8 +421,8 @@ test "the frozen choice refuses a validation or eligible models that do not fit"
 test "AR1 refuses a slope limit that is not strictly between 0 and 1" {
     provide { std.tasks.PoolTasks } {
         let p = full([1.0, 3.0, 2.0, 5.0], 1)?
-        for slope_limit in [1e-9f64, 1.0 - 1e-9] { assert (try Model.AR1 { slope_limit }.forecast(p, [3], 2)).is_ok() }
-        for slope_limit in [0.0f64, 1.0, -0.5, std.f64.INFINITY, std.f64.NAN] { assert (try Model.AR1 { slope_limit }.forecast(p, [3], 2)).is_err() }
+        for slope_limit in [1e-9f64, 1.0 - 1e-9] { assert (try Model.Ar1 { slope_limit }.forecast(p, [3], 2)).is_ok() }
+        for slope_limit in [0.0f64, 1.0, -0.5, std.f64.INFINITY, std.f64.NAN] { assert (try Model.Ar1 { slope_limit }.forecast(p, [3], 2)).is_err() }
     }
 }
 

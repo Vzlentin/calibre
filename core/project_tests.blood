@@ -18,7 +18,7 @@ test "a reconciler moves the nodes by the least weighted squares, also over seve
             let nodes = reconcile(f, h, if structural { .WlsStruct } else { .Ols })?
             // At the minimum, the weighted moves of the nodes that hold a series sum to 0.
             for i in 0..3u64 {
-                let sums: Vec<f64> = Vec.filled<f64>(h.bottoms, 0.0)
+                let sums = Vec.filled<f64>(h.bottoms, 0.0)
                 for node in 0..h.count() {
                     let weight = if structural { 1.0 / h.children(node).len().to_f64() } else { 1.0 }
                     for s in h.children(node) { sums[s.to_u64()] += weight * (f.points[node * 3 + i].to_f64() - nodes.points[node * 3 + i].to_f64()) }
@@ -45,16 +45,16 @@ test "a projection returns the coherent part of its forecasts, over several tile
             let w = if shrunk { shrunk_covariance(history)? } else { diagonal_covariance(Vec.filled<f64>(count, 1.0)) }
             assert shrunk == (w.columns > 0)
             // The projection removes a move `W C' u`, so the answer is the coherent part.
-            let whole: Vec<f32> = Vec.filled<f32>(count * columns, 0.0)
-            let points: Vec<f32> = Vec.filled<f32>(count * columns, 0.0)
+            let whole = Vec.filled<f32>(count * columns, 0.0)
+            let points = Vec.filled<f32>(count * columns, 0.0)
             for i in 0..columns {
-                let push: Vec<f64> = Vec.filled<f64>(count, 0.0)
+                let push = Vec.filled<f64>(count, 0.0)
                 for node in h.bottoms..count {
                     let u = ((node * 13 + i * 29) % 17).to_f64() / 100.0 - 0.08
                     push[node] += u
                     for s in h.children(node) { push[s.to_u64()] -= u }
                 }
-                let shared: Vec<f64> = Vec.filled<f64>(w.columns, 0.0)
+                let shared = Vec.filled<f64>(w.columns, 0.0)
                 for node in 0..count {
                     for t in 0..w.columns { shared[t] += w.common[node * w.columns + t] * push[node] }
                 }

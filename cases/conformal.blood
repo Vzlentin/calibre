@@ -58,7 +58,7 @@ priv fn read_settings(mut w: Words) -> Settings {
     let min_leaf = w.count()
     // The seed of scikit-learn: `draws` has the rows.
     let _ = w.next()
-    let draws: Vec<u32> = [row.to_u32() for row in w.counts()]
+    let draws = [row.to_u32() for row in w.counts()]
     let lr = w.milli()
     let start = w.real().to_f64()
     let pid = read_pid(mut w, lr, window)
@@ -66,7 +66,7 @@ priv fn read_settings(mut w: Words) -> Settings {
         method, levels: move levels, score, quantiles: move quantiles, window, cap, gammas: move gammas, interval, rho, grid_size
         lags, min_train, trees, depth, min_leaf, draws: move draws, lr, start, pid, loss: w.count(), loss_size: w.milli()
         grid: [x.to_f64() for x in w.reals()], grid_rows: w.count()
-        groups: [g.to_u32() for g in w.counts()], weights: w.millis(), node_state: w.count() == 1
+        groups: labels_of(w.counts()), weights: w.millis(), node_state: w.count() == 1
         scale: w.count(), power: w.milli(), floor: w.milli(), scale_window: window_of(w.count())
         as_observed: w.count() == 1, target_risk: w.milli(), lookahead: w.count(), lambda_init: w.milli(), lambda_max: w.milli()
         cost_weight: w.millis()
@@ -107,7 +107,7 @@ priv fn size_of(x: f64) -> f64 { if x > 0.0 { x } else { 1.0 } }
 
 priv fn law_of(s: Settings) -> calibre.Law {
     let floor = size_of(s.floor)
-    let weights = if s.weights.len() == 0 { Vec.filled<f64>(s.groups.len(), 1.0) } else { s.weights.clone() }
+    let weights = if s.weights.is_empty() { Vec.filled<f64>(s.groups.len(), 1.0) } else { s.weights.clone() }
     calibre.Law {
         window: s.window
         scale: match s.scale {
@@ -115,7 +115,7 @@ priv fn law_of(s: Settings) -> calibre.Law {
             1 => .Forecast { power: s.power, floor }
             _ => .Residual { window: s.scale_window, floor }
         }
-        pool: if s.groups.len() == 0 { .None } else { .Some(calibre.Pool { groups: s.groups.clone(), weights: move weights, state: if s.node_state { .Node } else { .Pool } }) }
+        pool: if s.groups.is_empty() { .None } else { .Some(calibre.Pool { groups: s.groups.clone(), weights: move weights, state: if s.node_state { .Node } else { .Pool } }) }
         censoring: if s.as_observed { .AsObserved } else { .KaplanMeier }
     }
 }
@@ -124,7 +124,7 @@ priv fn forest_of(s: Settings) -> calibre.Forest {
     calibre.Forest {
         window: s.window, lags: s.lags, min_train: s.min_train, grid: s.grid_size, trees: s.trees
         depth: if s.depth == 0 { .None } else { .Some(s.depth) }, min_leaf: s.min_leaf
-        rows: if s.draws.len() == 0 { .Every } else { .Given { rows: s.draws.clone() } }
+        rows: if s.draws.is_empty() { .Every } else { .Given { rows: s.draws.clone() } }
     }
 }
 
@@ -140,14 +140,14 @@ priv fn grid_of(s: Settings) -> calibre.Grid {
 
 /// The method of a case, by its position in `METHODS`.
 priv fn method_of(s: Settings) -> calibre.Calibrator {
-    let gamma = if s.gammas.len() > 0 { s.gammas[0] } else { 0.0 }
+    let gamma = if !s.gammas.is_empty() { s.gammas[0] } else { 0.0 }
     let loss: calibre.Loss = match s.loss {
         0 => .Miss
         1 => .Exponential { rate: size_of(s.loss_size) }
         _ => .Linear { scale: size_of(s.loss_size) }
     }
     match s.method {
-        0 => .Split { window: s.window, groups: if s.groups.len() == 0 { .None } else { .Some(s.groups.clone()) } }
+        0 => .Split { window: s.window, groups: none_if_empty(s.groups.clone()) }
         1 => .Recent { rho: s.rho, window: s.window }
         2 => .Shortest { window: s.window, grid: s.grid_size }
         3 => .Forest { forest: forest_of(s) }
@@ -180,10 +180,9 @@ priv fn replayed(mut w: Words) -> Vec<f32> needs { std.tasks.Tasks } fails { cal
     let periods = w.count()
     let starts = w.counts()
     let n = starts.len()
-    let indptr: Vec<u64> = [0]
-    for length in w.counts() { indptr.push(indptr[indptr.len() - 1] + length) }
+    let indptr = indptr_of(w.counts())
     let data = w.reals()
-    let flags: Vec<bool> = [x > 0 for x in w.counts()]
+    let censored = none_if_empty(w.flags())
     let origins = w.counts()
     let horizon = w.count()
     let points = w.reals()
@@ -196,14 +195,14 @@ priv fn replayed(mut w: Words) -> Vec<f32> needs { std.tasks.Tasks } fails { cal
 
     let method = method_of(s)
     let score = score_of(s)
-    let names: Vec<str> = ["s${1000 + i}" for i in 0..n]
-    let truth = calibre.Panel.new(move names, periods, move data, move indptr, move starts, if flags.len() == 0 { .None } else { .Some(move flags) })?
+    let names = ["s${1000 + i}" for i in 0..n]
+    let truth = calibre.Panel.new(move names, periods, move data, move indptr, move starts, move censored)?
     let forecasts = calibre.Forecasts { points: move points, count: n, horizon, origins: move origins, quantiles: s.quantiles.clone() }
     let target: calibre.Target = if columns == 0 { .Step } else { .Spans { first, last, columns } }
-    let seed: Option<calibre.Seed> = if errors.len() == 0 { .None } else { .Some(calibre.Seed { errors: move errors, origins: move error_origins }) }
+    let seed: Option<calibre.Seed> = if errors.is_empty() { .None } else { .Some(calibre.Seed { errors: move errors, origins: move error_origins }) }
     let b = calibre.replay(forecasts, truth, target, s.levels, score, method, seed)?
 
-    let out: Vec<f32> = if b.points.len() == 0 { forecasts.points.clone() } else { b.points.clone() }
+    let out: Vec<f32> = if b.points.is_empty() { forecasts.points.clone() } else { b.points.clone() }
     put_replay(mut out, b, score)
     out
 }
@@ -212,7 +211,7 @@ priv fn replayed(mut w: Words) -> Vec<f32> needs { std.tasks.Tasks } fails { cal
 priv fn put_replay(mut out: Vec<f32>, b: calibre.Bounds, score: calibre.Score) {
     put_field(mut out, b, .Truth)
     put_field(mut out, b, .Score)
-    for i in 0..b.count * b.columns * b.origins { out.push(if b.censored.len() > 0 && b.censored[i] { 1.0 } else { 0.0 }) }
+    for i in 0..b.count * b.columns * b.origins { out.push(if !b.censored.is_empty() && b.censored[i] { 1.0 } else { 0.0 }) }
     if score is .Asymmetric {
         for node in 0..b.count {
             let low = b.of(node, .LowThreshold)
@@ -241,19 +240,19 @@ priv fn stepped(mut w: Words) -> Vec<f32> fails { calibre.Invalid } {
     let delays = w.counts()
     let origins = w.counts()
     let errors = w.reals()
-    let error_flags: Vec<bool> = [x > 0 for x in w.counts()]
+    let error_flags = w.flags()
     let error_origins = w.counts()
     let steps = w.counts()
     let places = w.counts()
     let columns = w.counts()
     let scores = w.reals()
-    let flags: Vec<bool> = [x > 0 for x in w.counts()]
+    let flags = w.flags()
     let s = read_settings(mut w)
 
     let method = method_of(s)
     let n = s.levels.len()
     let count = origins.len()
-    let seed: Option<calibre.SeedScores> = if errors.len() == 0 { .None } else { .Some(calibre.SeedScores { scores: move errors, censored: move error_flags, origins: move error_origins }) }
+    let seed: Option<calibre.SeedScores> = if errors.is_empty() { .None } else { .Some(calibre.SeedScores { scores: move errors, censored: move error_flags, origins: move error_origins }) }
     let stepper = calibre.Stepper.new(calibre.Columns { points: move points, delays: move delays, origins: move origins, quantiles: s.quantiles.clone() }, s.levels, score_of(s), method, seed)?
     let e: u64 = 0
     for o in 0..count {
@@ -273,7 +272,7 @@ priv fn scored(mut w: Words) -> Vec<f32> fails { calibre.Invalid } {
     let tau = w.milli()
     let truths = w.reals()
     let bounds = w.reals()
-    let out: Vec<f32> = [calibre.pinball(truths[i], bounds[i], tau).to_f32() for i in 0..truths.len()]
+    let out = [calibre.pinball(truths[i], bounds[i], tau).to_f32() for i in 0..truths.len()]
     out.push(calibre.pinball_loss(truths, bounds, tau)?.to_f32())
     out
 }

@@ -1,6 +1,6 @@
 namespace calibre
 
-priv fn named(n: u64) -> Vec<str> { ["s${i}" for i in 0..n] }
+priv fn named(n: u64) -> Vec<str> { ["s$i" for i in 0..n] }
 
 /// Series that all span the calendar.
 priv fn full(values: [f32], n: u64) -> Panel fails { Invalid } {
@@ -61,10 +61,10 @@ test "the sliding window holds the scores of a fresh sort" (seed: u64) {
     for i in 0..120u64 {
         let x = random.pick(12).to_f32() - 5.0
         all.push(x)
-        if i < 9 { ranks.add(x) } else { ranks.replace(all[i - 9], x) }
+        if i < 9 { ranks.insert(x) } else { ranks.replace(all[i - 9], x) }
         let fresh: Vec<f32> = all.view_of()[(if i < 9 { 0 } else { i - 8 })..i + 1].to_vec()
         fresh.sort()
-        assert ranks.count() == fresh.len()
+        assert ranks.len() == fresh.len()
         for rank in 1..=fresh.len() { assert ranks.pick(rank) == fresh[rank - 1] }
         assert ranks.pick(fresh.len() + 1) == std.f32.INFINITY
     }
@@ -73,29 +73,29 @@ test "the sliding window holds the scores of a fresh sort" (seed: u64) {
 test "the Kaplan-Meier window answers from the scores that it holds now" {
     let law = Survival.new()
     assert law.quantile(0.5) == std.f64.INFINITY
-    for score in [1.0f64, 2.0, 3.0] { law.add(score, false, 1.0, 0) }
+    for score in [1.0f64, 2.0, 3.0] { law.insert(score, false, 1.0, 0) }
     law.turn(0)
     assert law.quantile(0.5) == 2.0
-    law.add(50.0, false, 1.0, 1)
+    law.insert(50.0, false, 1.0, 1)
     law.turn(1)
     // Only 50 is left, with all the mass.
-    assert law.count() == 1
+    assert law.len() == 1
     assert law.quantile(0.9) == 50.0
     assert law.conformal_quantile(0.4) == 50.0
     assert law.expected_loss(.Miss, 10.0, 5.0, 1.0) == 1.0
     let theta: Vec<f64> = [0.0]
     let tail: Vec<f64> = [1.0]
-    law.candidates([0.5], mut theta.items.slice_mut(0, 1), mut tail.items.slice_mut(0, 1))
+    law.candidates([0.5], mut theta, mut tail)
     assert theta[0] == 50.0 && tail[0] == 0.0
     law.clear()
-    assert law.count() == 0
+    assert law.len() == 0
     assert law.quantile(0.5) == std.f64.INFINITY
 }
 
 test "the expected loss of a censored score has the bits of calibre" {
     // KMSurvival.expected_loss gives 0.5. A sum from the largest score down gives 0.5000000000000001.
     let law = Survival.new()
-    for i in 1..=10u64 { law.add(i.to_f64(), i == 2 || (i >= 5 && i <= 7), 1.0, 0) }
+    for i in 1..=10u64 { law.insert(i.to_f64(), i == 2 || (i >= 5 && i <= 7), 1.0, 0) }
     law.turn(0)
     assert law.expected_loss(.Miss, 8.0, 2.0, 1.0) == 0.5
 }
@@ -303,7 +303,7 @@ test "a replay refuses parameters outside their range" {
             bad.push(risk(.Linear { scale: x }, .None))
         }
         for i in 0..bad.len() {
-            if accepted(span, levels, .Signed, bad[i])? { std.test.fail_msg("the bad method ${i} is accepted") }
+            if accepted(span, levels, .Signed, bad[i])? { std.test.fail_msg("the bad method $i is accepted") }
         }
         // One minus this level rounds to 1, which is no target for a mean loss.
         assert !accepted(span, [0.6, 1e-17], .Signed, risk(.Miss, .None))?
@@ -335,7 +335,7 @@ test "each method for censored sales refuses a law outside its range" {
         }
         for i in 0..bad.len() {
             for method in censored_methods(bad[i]) {
-                if accepted(span, levels, .Signed, method)? { std.test.fail_msg("the bad law ${i} is accepted") }
+                if accepted(span, levels, .Signed, method)? { std.test.fail_msg("the bad law $i is accepted") }
             }
         }
     }
@@ -391,8 +391,8 @@ test "a replay refuses forecasts that do not fit the panel" {
             ones(1, 4, [5, 6]), ones(3, 4, [5, 6]), ones(2, 0, [5, 6]), move long, move short,
         ]
         for i in 0..bad.len() {
-            let levels: Vec<f64> = Vec.filled<f64>(bad[i].count, 0.6)
-            if (try replay(bad[i], truth, .Step, levels, .Signed, .Split { window: 6 })).is_ok() { std.test.fail_msg("the bad forecasts ${i} are accepted") }
+            let levels = Vec.filled<f64>(bad[i].count, 0.6)
+            if (try replay(bad[i], truth, .Step, levels, .Signed, .Split { window: 6 })).is_ok() { std.test.fail_msg("the bad forecasts $i are accepted") }
         }
     }
 }

@@ -14,9 +14,12 @@ pub struct Forecasts {
     pub quantiles: Vec<f64> = []
 }
 
+/// Values of a cell: one per quantile, or the point.
+priv fn depth_of(quantiles: [f64]) -> u64 { std.num.max(quantiles.len(), 1) }
+
 /// Refuse quantile forecasts: a sum or a mean of quantiles is no quantile of the sum.
 priv fn check_points(f: Forecasts) fails { Invalid } {
-    if f.quantiles.len() > 0 { fail Invalid { reason: "this step needs point forecasts" } }
+    if !f.quantiles.is_empty() { fail Invalid { reason: "this step needs point forecasts" } }
 }
 
 /// Point forecasts `[H, O]` of series `s`.
@@ -35,7 +38,7 @@ pub enum Model {
     WindowAverage { window: u64, min_samples: Option<u64> = .None },
     /// First-order autoregression with an intercept, by least squares on the history. The slope
     /// stays within `slope_limit`, which is in (0, 1). It needs 3 observations.
-    AR1 { slope_limit: f64 },
+    Ar1 { slope_limit: f64 },
     /// ARIMA(1,0,1)(0,1,0) with a constant, fitted at each origin. It needs two seasons and 3 observations.
     SeasonalArima { season: u64 },
 }
@@ -54,12 +57,12 @@ pub fn Model.forecast_within(m: Model, p: Panel, origins: [u64], horizon: u64, m
     let most = history_limit(max_history)?
     m.check()?
     let n_origins = origins.len()
-    let points: Vec<f32> = Vec.filled<f32>(p.count() * horizon * n_origins, 0.0)
+    let points = Vec.filled<f32>(p.count() * horizon * n_origins, 0.0)
     std.tasks.par_for_chunks_mut(mut points, horizon * n_origins) { s, mut block =>
         match m {
             .SeasonalNaive { season } => seasonal(p, s, origins, season, most, mut block)
             .WindowAverage { window, min_samples } => average(p, s, origins, window, min_samples ?? window, most, mut block)
-            .AR1 { slope_limit } => autoregression(p, s, origins, slope_limit, most, mut block)
+            .Ar1 { slope_limit } => autoregression(p, s, origins, slope_limit, most, mut block)
             .SeasonalArima { season } => arima(p, s, origins, season, most, mut block)
         }
     }
@@ -70,7 +73,7 @@ priv fn Model.check(m: Model) fails { Invalid } {
     let valid = match m {
         .SeasonalNaive { season } => season > 0
         .WindowAverage { window, min_samples } => window > 0 && (min_samples ?? window) <= window
-        .AR1 { slope_limit } => slope_limit > 0.0 && slope_limit < 1.0
+        .Ar1 { slope_limit } => slope_limit > 0.0 && slope_limit < 1.0
         .SeasonalArima { season } => season > 0
     }
     if !valid { fail Invalid { reason: "a model needs a season or a window of at least 1 period, min_samples within it, and a slope limit in (0, 1)" } }

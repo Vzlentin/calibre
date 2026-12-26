@@ -1,7 +1,7 @@
 namespace calibre
 
 /// Smallest unit of the widths of a node.
-const LEAST_WIDTH: f64 = 1e-8
+priv const LEAST_WIDTH: f64 = 1e-8
 
 /// Buffers of the Bellman recursion, for `G` candidates per column.
 priv struct Stage {
@@ -66,10 +66,8 @@ priv fn bound_widths(score: Score, quantiles: [f64], cell: [f32], kappa: f64, th
 /// and misses with the tail mass of its candidate. The path ends with `lambda * max(misses / stages - alpha, 0)`.
 priv fn cheapest(mut s: Stage, c: u64, stages: u64, weight: f64, lambda: f64, alpha: f64) -> u64 {
     let grid = s.probs.len()
-    // The candidates increase, and so do the widths: the median is in the middle.
-    let first = s.width.view_of()[c * grid..(c + 1) * grid]
-    let middle = if grid % 2 == 1 { first[grid / 2] } else { (first[grid / 2 - 1] + first[grid / 2]) / 2.0 }
-    let unit = std.f64.max(middle, LEAST_WIDTH)
+    // The candidates increase, and so do the widths: they are sorted already.
+    let unit = std.f64.max(median(s.width.view_of()[c * grid..(c + 1) * grid]), LEAST_WIDTH)
     for misses in 0..=stages { s.value[misses] = lambda * std.f64.max(misses.to_f64() / stages.to_f64() - alpha, 0.0) }
     let best: u64 = 0
     let h = stages
@@ -101,13 +99,13 @@ priv fn plan(r: Trajectory, who: Members, lookahead: u64, lambda_max: f64, cost_
     let n = r.origins
     let grid = stage.probs.len()
     for c in 0..r.columns {
-        if tracks[c].law.count() == 0 { continue }
+        if tracks[c].law.len() == 0 { continue }
         let from = c * grid
         if on_curve(r.score) {
-            let _ = std.slice.copy_from(mut stage.theta.items.slice_mut(from, from + grid), stage.probs)
-            tracks[c].law.tails(stage.probs, mut stage.tail.items.slice_mut(from, from + grid))
+            let _ = std.slice.copy_from(mut stage.theta.slice_mut(from, from + grid), stage.probs)
+            tracks[c].law.tails(stage.probs, mut stage.tail.slice_mut(from, from + grid))
         } else {
-            tracks[c].law.candidates(stage.probs, mut stage.theta.items.slice_mut(from, from + grid), mut stage.tail.items.slice_mut(from, from + grid))
+            tracks[c].law.candidates(stage.probs, mut stage.theta.slice_mut(from, from + grid), mut stage.tail.slice_mut(from, from + grid))
         }
     }
     for i in 0..who.nodes.len() {
@@ -115,12 +113,12 @@ priv fn plan(r: Trajectory, who: Members, lookahead: u64, lambda_max: f64, cost_
         let lambda = s.state[state_of(who, i)]
         for c in 0..r.columns {
             let from = c * grid
-            bound_widths(r.score, r.quantiles, cell_of(r, node, c, o), scale_at(tracks[c], who, n, i, o), stage.theta.view_of()[from..from + grid], mut stage.knots, mut stage.width.items.slice_mut(from, from + grid))
+            bound_widths(r.score, r.quantiles, cell_of(r, node, c, o), scale_at(tracks[c], who, n, i, o), stage.theta.view_of()[from..from + grid], mut stage.knots, mut stage.width.slice_mut(from, from + grid))
         }
         for c in 0..r.columns {
             // A column counts while it and every column before it has a score.
             let stages: u64 = 0
-            while stages < lookahead && c + stages < r.columns && tracks[c + stages].law.count() > 0 { stages += 1 }
+            while stages < lookahead && c + stages < r.columns && tracks[c + stages].law.len() > 0 { stages += 1 }
             let at = i * r.columns + c
             if stages == 0 {
                 out[at] = std.f32.INFINITY

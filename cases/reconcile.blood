@@ -14,6 +14,13 @@ priv fn push_errors(mut out: Vec<f32>, e: calibre.FitErrors) {
     push_origins(mut out, e.origins)
 }
 
+/// Where the row of each series starts, then where the last one ends.
+priv fn indptr_of(lengths: [u64]) -> Vec<u64> {
+    let out: Vec<u64> = [0]
+    for i in 0..lengths.len() { out.push(out[i] + lengths[i]) }
+    out
+}
+
 /// The fields of a panel in `python/reconcile_cases.py`, and its origins.
 priv struct Sold {
     periods: u64
@@ -29,10 +36,8 @@ priv fn read_sold(mut w: Words) -> Sold {
 
 priv fn panel_of(move c: Sold) -> calibre.Panel fails { calibre.Invalid } {
     let n = c.starts.len()
-    let indptr: Vec<u64> = [0]
-    for s in 0..n { indptr.push(indptr[s] + c.lengths[s]) }
-    let Sold { periods, starts, data, .. } = move c
-    calibre.Panel.new(["s${100000 + i}" for i in 0..n], periods, move data, move indptr, move starts, .None)?
+    let Sold { periods, starts, lengths, data, .. } = move c
+    calibre.Panel.new(["s${100000 + i}" for i in 0..n], periods, move data, indptr_of(lengths), move starts, .None)?
 }
 
 priv fn forecast_case(mut w: Words) -> Vec<f32> needs { std.tasks.Tasks } fails { calibre.Invalid } {
@@ -46,7 +51,7 @@ priv fn forecast_case(mut w: Words) -> Vec<f32> needs { std.tasks.Tasks } fails 
     let model: calibre.Model = match kind {
         0 => .SeasonalNaive { season: size }
         1 => .WindowAverage { window: size, min_samples: .Some(min_samples) }
-        _ => .AR1 { slope_limit }
+        _ => .Ar1 { slope_limit }
     }
     let origins = sold.origins.clone()
     model.forecast_within(panel_of(move sold)?, origins, horizon, max_history)?.points
@@ -81,7 +86,7 @@ priv fn combine_case(mut w: Words) -> Vec<f32> needs { std.tasks.Tasks } fails {
     let eta = w.real().to_f64()
     let max_weight = w.milli()
     let validation_end = w.count()
-    let eligible: Vec<bool> = [x > 0 for x in w.counts()]
+    let eligible = none_if_empty(w.flags())
     let calibration = w.counts()
     let error_models = w.counts()
     let errors = w.reals()
@@ -95,7 +100,7 @@ priv fn combine_case(mut w: Words) -> Vec<f32> needs { std.tasks.Tasks } fails {
     for m in 0..points.len() / size {
         models.push(calibre.Forecasts { points: points.slice(m * size, (m + 1) * size), count, horizon, origins: origins.clone() })
     }
-    if strata.len() == 0 { strata = Vec.filled<u32>(count, 0) }
+    if strata.is_empty() { strata = Vec.filled<u32>(count, 0) }
     let kept: Vec<Option<calibre.FitErrors>> = [.None for _ in 0..models.len()]
     for e in 0..error_models.len() {
         let columns = error_origins.len() / error_models.len()
@@ -103,7 +108,7 @@ priv fn combine_case(mut w: Words) -> Vec<f32> needs { std.tasks.Tasks } fails {
         kept[error_models[e]] = .Some(calibre.FitErrors.new(errors.slice(e * cells, (e + 1) * cells), count, horizon, error_origins.slice(e * columns, (e + 1) * columns))?)
     }
 
-    let frozen = calibre.FrozenBestPerStratum { validation_end, window, eligible: if eligible.len() == 0 { .None } else { .Some(move eligible) } }
+    let frozen = calibre.FrozenBestPerStratum { validation_end, window, eligible: move eligible }
     let mixed = match method {
         0 => calibre.PassThrough {}.combine(models)?
         1 => calibre.BestPerStratum { window: limit_of(window), loss }.combine(models, truth, strata)?
@@ -141,13 +146,12 @@ priv fn residuals_case(mut w: Words) -> Vec<f32> needs { std.tasks.Tasks } fails
 
 /// Errors at the origins from 0.
 priv fn errors_of(move errors: Vec<f32>, count: u64, horizon: u64) -> calibre.FitErrors fails { calibre.Invalid } {
-    let origins: Vec<u64> = [o for o in 0..errors.len() / count / horizon]
+    let origins = [o for o in 0..errors.len() / count / horizon]
     calibre.FitErrors.new(move errors, count, horizon, move origins)?
 }
 
 priv fn reconcile_case(mut w: Words) -> Vec<f32> needs { std.tasks.Tasks } fails { calibre.Invalid } {
-    let attributes: Vec<calibre.Attribute> = []
-    for name in ["a", "b"] { attributes.push(calibre.Attribute { name: name.clone(), values: ["v${c}" for c in w.counts()] }) }
+    let attributes = [calibre.Attribute { name: name.clone(), values: ["v$c" for c in w.counts()] } for name in ["a", "b"]]
     let total = w.count() == 1
     let method = w.count()
     let all_nodes = w.count() == 1
@@ -158,7 +162,7 @@ priv fn reconcile_case(mut w: Words) -> Vec<f32> needs { std.tasks.Tasks } fails
     let errors = w.reals()
 
     let bottoms = attributes[0].values.len()
-    let names: Vec<str> = ["s${100000 + i}" for i in 0..bottoms]
+    let names = ["s${100000 + i}" for i in 0..bottoms]
     let h = calibre.Hierarchy.from_attributes(names, attributes, [[0], [1], [0, 1]], total)?
     let count = if all_nodes { h.count() } else { bottoms }
     let base = calibre.Forecasts { origins: [o for o in 0..points.len() / count / horizon], points: move points, count, horizon }

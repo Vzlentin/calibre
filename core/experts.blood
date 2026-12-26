@@ -11,8 +11,8 @@ priv struct Experts {
 }
 
 priv fn check_experts(gammas: [f64], interval: u64, window: u64) fails { Invalid } {
-    if window == 0 { fail Invalid { reason: "the window must be at least 1" } }
-    if gammas.len() == 0 { fail Invalid { reason: "the experts need at least one gamma" } }
+    check_window(window)?
+    if gammas.is_empty() { fail Invalid { reason: "the experts need at least one gamma" } }
     for gamma in gammas { check_step(gamma)? }
     if interval < 2 { fail Invalid { reason: "the experts adapt over at least 2 origins" } }
 }
@@ -52,7 +52,7 @@ priv fn teach(mut s: Solo, gammas: [f64], interval: u64, window: u64, when: Sche
     let sum: f64 = 0.0
     for i in 0..count {
         let loss = tilted(beta - s.experts.rates[i], s.alpha) - least
-        s.experts.weights[i] = s.experts.weights[i] * std.f64.exp(std.f64.max(-s.experts.eta * loss, -500.0))
+        s.experts.weights[i] *= std.f64.exp(std.f64.max(-s.experts.eta * loss, -500.0))
         sum += s.experts.weights[i]
     }
     // Each expert keeps a small share, so that it can come back.
@@ -61,7 +61,7 @@ priv fn teach(mut s: Solo, gammas: [f64], interval: u64, window: u64, when: Sche
     for i in 0..count {
         s.experts.weights[i] = (1.0 - sigma) * (if sum > 0.0 { s.experts.weights[i] / sum } else { share }) + sigma * share
         let miss: f64 = if beta < s.experts.rates[i] { 1.0 } else { 0.0 }
-        s.experts.rates[i] = s.experts.rates[i] + gammas[i] * (s.alpha - miss)
+        s.experts.rates[i] += gammas[i] * (s.alpha - miss)
     }
 }
 

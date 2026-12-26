@@ -46,9 +46,9 @@ priv fn Booster.check(b: Booster, x: Table, y: [f32]) fails { Invalid } {
     if !valid { fail Invalid { reason: "a Tweedie power lies between 1 and 2, and a quantile level between 0 and 1" } }
     if b.trees == 0 || b.leaves == 1 || b.min_leaf == 0 { fail Invalid { reason: "a booster needs a tree, 2 leaves and a row in each leaf" } }
     if !is_share(b.rows) || !is_share(b.columns) { fail Invalid { reason: "the share of the rows and of the columns must be above 0 and at most 1" } }
-    if !(b.rate > 0.0) || !b.rate.is_finite() || !(b.l2 >= 0.0) || !b.l2.is_finite() { fail Invalid { reason: "the rate must be above 0, and l2 at least 0" } }
+    if !is_positive(b.rate) || !(b.l2 >= 0.0) || !b.l2.is_finite() { fail Invalid { reason: "the rate must be above 0, and l2 at least 0" } }
     if y.is_empty() || x.rows != y.len() { fail Invalid { reason: "a fit needs a target for each row of the table" } }
-    if largest_bits(y) >= 0x7f80_0000 { fail Invalid { reason: "targets must be finite" } }
+    if !all_finite(y) { fail Invalid { reason: "targets must be finite" } }
     if b.loss is .Poisson | .Tweedie { .. } && (y.any({ v => v < 0.0 }) || !y.any({ v => v > 0.0 })) {
         fail Invalid { reason: "the Poisson and the Tweedie loss need targets of at least 0, and one above 0" }
     }
@@ -93,28 +93,29 @@ pub fn Booster.fit(b: Booster, x: Table, y: [f32]) -> Boosted needs { std.tasks.
 /// Quantile of what the scores miss on the drawn rows of each leaf. Its slopes only say on which side a row is, so they place the
 /// cuts and not the values.
 priv fn residuals(blocks: [Block], y: [f32], level: f64, leaves: u64) -> Vec<f64> needs { std.tasks.Tasks } {
-    let numbers: Vec<u64> = [i for i in 0..leaves]
-    std.tasks.par_map_dynamic(numbers, 1, { leaf =>
+    let numbers = [i for i in 0..leaves]
+    std.tasks.par_map_dynamic(numbers, 1) { leaf =>
         let values: Vec<f64> = []
         for b in blocks {
             for r in rows_of(b, leaf) { values.push(y[b.first + r.to_u64()].to_f64() - b.scores[r.to_u64()]) }
         }
-        quantile(mut values.view_of_mut(), level)
-    })
+        std.slice.sort_f64(mut values)
+        quantile(values, level)
+    }
 }
 
 /// Predictions of the rows from `first` on.
 priv fn Boosted.fill(m: Boosted, x: Table, first: u64, mut out: [f32]) {
-    let scores: Vec<f64> = Vec.filled<f64>(out.len(), m.start)
+    let scores = Vec.filled<f64>(out.len(), m.start)
     for nodes in m.trees {
-        for i in 0..out.len() { scores[i] += descend(nodes, { s => takes_value(s, x.values[s.column.to_u64() * x.rows + first + i]) }) }
+        for i in 0..out.len() { scores[i] += descend(nodes) { s => takes_value(s, x.values[s.column.to_u64() * x.rows + first + i]) } }
     }
     for i in 0..out.len() { out[i] = (if m.log { scores[i].exp() } else { scores[i] }).to_f32() }
 }
 
 /// A prediction for each row of a table with the columns of the fit.
 pub fn Boosted.predict(m: Boosted, x: Table) -> Vec<f32> needs { std.tasks.Tasks } requires x.columns == m.columns {
-    let out: Vec<f32> = Vec.filled<f32>(x.rows, 0.0)
+    let out = Vec.filled<f32>(x.rows, 0.0)
     std.tasks.par_for_chunks_mut(mut out, 1024) { i, mut part => m.fill(x, i * 1024, mut part) }
     out
 }
