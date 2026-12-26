@@ -134,17 +134,24 @@ def features(drawn, got, expected) -> bool:
     return wrong > 0
 
 
+def ratio(case: dict, have: np.ndarray, want: np.ndarray, part: slice, least: float = 0.0) -> float:
+    """Loss of a fit over that of the reference, with each count forecast raised to `least`."""
+    loss, power, y = LOSSES[case["loss"][0]], float(case["power"][0]), case["truth"][part]
+    floor = least if loss in ("poisson", "tweedie") else -np.inf
+    return deviance(loss, power, y, np.maximum(np.nan_to_num(have[part], nan=1e9), floor)) / deviance(loss, power, y, np.maximum(want[part], floor))
+
+
 def trees(drawn, got, expected) -> bool:
     failed = False
     for loss in range(4):
         ratios = []
         for (kind, case), have, want in zip(drawn, got, expected):
             if kind == "matrix" and case["loss"][0] == loss:
-                rows, power = case["shape"][0], float(case["power"][0])
-                ratios.append([deviance(LOSSES[loss], power, case["truth"][part], np.nan_to_num(have[part], nan=1e9))
-                               / deviance(LOSSES[loss], power, case["truth"][part], want[part]) for part in (slice(rows), slice(rows, None))])
-        fit, new = np.mean(ratios, axis=0)
-        worst = np.max(ratios, axis=0)[1]
+                past, new = slice(case["shape"][0]), slice(case["shape"][0], None)
+                # A sale where both forecast almost 0 has a huge Tweedie loss. A few of them would decide on a single fit.
+                ratios.append([ratio(case, have, want, past), ratio(case, have, want, new), ratio(case, have, want, new, least=0.01)])
+        fit, new, _ = np.mean(ratios, axis=0)
+        worst = np.max(ratios, axis=0)[2]
         bad = max(fit, new) > 1.01 or worst > 1.25
         failed |= bad
         print(f"trees     {LOSSES[loss]:9s} {len(ratios):4d} fits  loss against the reference: fit {fit:.4f}, new rows {new:.4f}, worst on new rows {worst:.3f}  {'FAILED' if bad else ''}")
