@@ -45,3 +45,120 @@ test "a stratum without an error has no frozen model and no forecast, next to on
         for x in block_of(f, 1) { assert x.is_nan() }
     }
 }
+
+/// One-step forecasts of `models [M, O]` for one series that is always 10, combined to `[O]`.
+priv fn against_ten<C: Combiner>(models: [Vec<f32>], combiner: C) -> Vec<f32> needs { std.tasks.Tasks } fails { Invalid } {
+    let n = models[0].len()
+    let truth = full(Vec.filled<f32>(n + 1, 10.0), 1)?
+    let forecasts = [Forecasts { points: points.clone(), count: 1, horizon: 1, origins: [o for o in 0..n] } for points in models]
+    combine(forecasts, combiner, truth, [0])?.points
+}
+
+/// True when both have the same values to 1e-5, and NaN in the same places.
+priv fn agrees(have: [f32], want: [f32]) -> bool {
+    if have.len() != want.len() { return false }
+    for i in 0..have.len() {
+        if !(std.f32.abs(have[i] - want[i]) <= 0.00001) && !(have[i].is_nan() && want[i].is_nan()) { return false }
+    }
+    true
+}
+
+test "a combiner chooses again after an origin where every model is silent" {
+    provide { std.tasks.PoolTasks } {
+        let nan = std.f32.NAN
+        let models: Vec<Vec<f32>> = [[10.0, 10.0, 10.0, nan, 10.0, 10.0, 10.0, 10.0, 10.0], [50.0, 50.0, 50.0, nan, 50.0, 50.0, 50.0, 50.0, 50.0]]
+        // The losses 0 and 40 over their mean 20 are 0 and 2: 10 + 40 * exp(-2) / (1 + exp(-2)).
+        let w: f32 = 14.768117
+        for window in [std.u64.MAX, 3u64] {
+            for loss in [ModelLoss.Mae, ModelLoss.Rmse] {
+                assert agrees(against_ten(models, BestPerStratum { window, loss })?, [30.0, 10.0, 10.0, nan, 10.0, 10.0, 10.0, 10.0, 10.0])
+                assert agrees(against_ten(models, ExpWeights { window, loss })?, [30.0, w, w, nan, w, w, w, w, w])
+            }
+        }
+    }
+}
+
+test "an origin without an error counts in the window and adds nothing to the loss" {
+    provide { std.tasks.PoolTasks } {
+        let nan = std.f32.NAN
+        // The two origins before the fifth one have no error, and the error of the fifth one brings the loss back.
+        let empty: Vec<Vec<f32>> = [[10.0, 10.0, nan, nan, 10.0, 10.0], [50.0, 50.0, nan, nan, 50.0, 50.0]]
+        assert agrees(against_ten(empty, BestPerStratum { window: 2 })?, [30.0, 10.0, nan, nan, 30.0, 10.0])
+        assert agrees(against_ten(empty, ExpWeights { window: 2 })?, [30.0, 14.768117, nan, nan, 30.0, 14.768117])
+        // Each error is 10, so the weights are equal: (20 + 0) / 2.
+        let equal: Vec<Vec<f32>> = [[20.0, nan, 20.0], [0.0, 0.0, 0.0]]
+        for window in [std.u64.MAX, 3u64] {
+            for loss in [ModelLoss.Mae, ModelLoss.Rmse] { assert agrees(against_ten(equal, ExpWeights { window, loss })?, [10.0, 0.0, 10.0]) }
+        }
+    }
+}
+
+test "a silent model is left out, and the best one is chosen again when it is back" {
+    provide { std.tasks.PoolTasks } {
+        let nan = std.f32.NAN
+        let gone: Vec<Vec<f32>> = [[10.0, 10.0, 10.0, nan, nan, nan, nan, nan, nan], Vec.filled<f32>(9, 50.0)]
+        let short: Vec<Vec<f32>> = [[10.0, 10.0, 10.0, nan, nan, 10.0, 10.0], Vec.filled<f32>(7, 50.0)]
+        for window in [std.u64.MAX, 3u64] {
+            assert agrees(against_ten(gone, BestPerStratum { window })?, [30.0, 10.0, 10.0, 50.0, 50.0, 50.0, 50.0, 50.0, 50.0])
+            assert agrees(against_ten(gone, ExpWeights { window })?, [30.0, 14.768117, 14.768117, 50.0, 50.0, 50.0, 50.0, 50.0, 50.0])
+            assert agrees(against_ten(short, BestPerStratum { window })?, [30.0, 10.0, 10.0, 50.0, 50.0, 10.0, 10.0])
+        }
+        // A silence as long as the window empties it, so the first model needs a new error.
+        let long: Vec<Vec<f32>> = [[10.0, 10.0, 10.0, nan, nan, nan, 10.0, 10.0], Vec.filled<f32>(8, 50.0)]
+        assert agrees(against_ten(long, BestPerStratum {})?, [30.0, 10.0, 10.0, 50.0, 50.0, 50.0, 10.0, 10.0])
+        assert agrees(against_ten(long, BestPerStratum { window: 3 })?, [30.0, 10.0, 10.0, 50.0, 50.0, 50.0, 50.0, 10.0])
+    }
+}
+
+test "an infinite forecast is silent and has no error" {
+    provide { std.tasks.PoolTasks } {
+        let models: Vec<Vec<f32>> = [[10.0, 10.0, std.f32.INFINITY, 10.0, 10.0, 10.0], Vec.filled<f32>(6, 50.0)]
+        for window in [std.u64.MAX, 2u64] {
+            assert agrees(against_ten(models, BestPerStratum { window })?, [30.0, 10.0, 50.0, 10.0, 10.0, 10.0])
+        }
+    }
+}
+
+test "without a loss for the models that forecast, the best model is their mean" {
+    provide { std.tasks.PoolTasks } {
+        let nan = std.f32.NAN
+        let models: Vec<Vec<f32>> = [[10.0, 10.0, nan, 10.0], [nan, nan, 20.0, nan], [nan, nan, 40.0, nan]]
+        for window in [std.u64.MAX, 3u64] { assert agrees(against_ten(models, BestPerStratum { window })?, [10.0, 10.0, 30.0, 10.0]) }
+    }
+}
+
+test "the loss of a silent model still scales the exponential weights" {
+    provide { std.tasks.PoolTasks } {
+        // The losses 0, 10 and 20 have the mean 10. The last two weigh exp(-1) and exp(-2): 20 + 10 / (1 + exp(1)).
+        let models: Vec<Vec<f32>> = [[10.0, std.f32.NAN], [20.0, 20.0], [30.0, 30.0]]
+        assert agrees(against_ten(models, ExpWeights {})?, [20.0, 22.689414])
+    }
+}
+
+test "the best model is chosen for each stratum and step among those that forecast one of its series" {
+    provide { std.tasks.PoolTasks } {
+        let nan = std.f32.NAN
+        let truth = full(Vec.filled<f32>(3 * 6, 10.0), 3)?
+        // At the last origin, the best model forecasts only the series 0 at step 1, and only the series 1 at step 2.
+        let best: Vec<f32> = [
+            10.0, 10.0, 10.0, 10.0
+            10.0, 10.0, 10.0, nan
+            10.0, 10.0, 10.0, nan
+            10.0, 10.0, 10.0, 10.0
+            10.0, 10.0, 10.0, nan
+            10.0, 10.0, 10.0, nan
+        ]
+        let models = [Forecasts { points: points.clone(), count: 3, horizon: 2, origins: [0, 1, 2, 3] } for points in [best, Vec.filled<f32>(24, 50.0)]]
+        for window in [std.u64.MAX, 3u64] {
+            // The series 0 and 2 share a stratum. The error of step 2 is known one origin later.
+            assert agrees(combine(models, BestPerStratum { window }, truth, [0, 1, 0])?.points, [
+                30.0, 10.0, 10.0, 10.0
+                30.0, 30.0, 10.0, 50.0
+                30.0, 10.0, 10.0, 50.0
+                30.0, 30.0, 10.0, 10.0
+                30.0, 10.0, 10.0, nan
+                30.0, 30.0, 10.0, 50.0
+            ])
+        }
+    }
+}

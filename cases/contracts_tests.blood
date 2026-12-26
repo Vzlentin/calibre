@@ -198,6 +198,31 @@ test "an infinite weight takes one model alone, weights of 0 take none, and a mi
     }
 }
 
+/// The model with the lowest loss alone, and the mean of the models when no loss is known.
+@derive(Copy)
+priv struct Least {}
+
+impl calibre.Combiner for Least {
+    fn weigh(c: Self, losses: [f64], mut weights: [f64]) {
+        let least = std.f64.INFINITY
+        for loss in losses { if loss < least { least = loss } }
+        for i in 0..weights.len() { weights[i] = if least == std.f64.INFINITY { 1.0 } else if losses[i] == least { std.f64.INFINITY } else { 0.0 } }
+    }
+}
+
+test "a user's combiner knows no loss of a silent model, and gets it again when the model is back" {
+    provide { std.tasks.PoolTasks } {
+        let truth = calibre.Panel.complete(["a"], Vec.filled<f32>(8, 10.0))?
+        let origins: Vec<u64> = [o for o in 0..7u64]
+        // The first model is the best one. It is silent at the origins 3 and 4, and the second one at the origin 4 too.
+        let models = [
+            forecasts_of([10.0, 10.0, 10.0, NAN, NAN, 10.0, 10.0], 1, 1, origins)
+            forecasts_of([50.0, 50.0, 50.0, 50.0, NAN, 50.0, 50.0], 1, 1, origins)
+        ]
+        assert same(calibre.combine(models, Least {}, truth, [0])?.points, [30.0, 10.0, 10.0, 50.0, NAN, 10.0, 10.0])
+    }
+}
+
 /// Each model weighs 1 over its loss in the 2 origins before the period `end`.
 @derive(Copy)
 priv struct Judged { end: u64 }

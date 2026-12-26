@@ -1,6 +1,7 @@
 namespace calibre
 
-/// Exponential weights: each model weighs `exp(-eta * loss / mean loss)`.
+/// Exponential weights: each model weighs `exp(-eta * loss / mean loss)`. A model without a forecast leaves its
+/// weight to the others, and its loss still counts in the mean loss.
 @derive(Copy)
 pub struct ExpWeights {
     pub eta: f64 = 1.0
@@ -40,6 +41,8 @@ impl Combiner for ExpWeights {
 
     fn evidence(c: Self) -> Evidence { .Known { window: c.window, loss: c.loss } }
 
+    fn weighs_silent(c: Self) -> bool { true }
+
     fn check(c: Self) -> () fails { Invalid } {
         if !(c.eta >= 0.0 && c.eta.is_finite()) || !(c.max_weight > 0.0 && c.max_weight <= 1.0) {
             fail Invalid { reason: "exponential weights need a finite eta >= 0 and max_weight in (0, 1]" }
@@ -70,7 +73,11 @@ priv fn cap_weights(mut w: [f64], limit: f64) {
 }
 
 /// The model with the lowest loss so far, for each stratum, step and origin. The first of equal models
-/// wins. Before the first known loss, it is the mean of the models.
+/// wins. The choice is among the models with a finite forecast there for at least one series of the stratum.
+/// When none of them has a known loss, the forecast is the mean of the models.
+///
+/// A series that the best model does not forecast gets NaN: how to serve such a series, as a new product, is
+/// an open question of design.
 @derive(Copy)
 pub struct BestPerStratum {
     /// Last known origins that count.
