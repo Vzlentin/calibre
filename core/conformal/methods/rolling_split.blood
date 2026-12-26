@@ -1,0 +1,47 @@
+namespace calibre
+
+/// Split conformal prediction on a window: the conformal quantile of the last `window` finite scores. It proves
+/// nothing when the errors drift.
+///
+/// With a Kaplan-Meier `Law`, it is KMSplit: a censored score is only a lower limit, and the window counts the
+/// last known origins. With an `.AsObserved` pool, the nodes share the scores of the last `window` origins where
+/// one of them has a score, and each takes the quantile at its own level.
+@derive(Copy)
+pub struct RollingSplit {
+    pub window: u64 = 52
+    /// The largest score of the window replaces an infinite threshold. Only with a Kaplan-Meier law.
+    pub cap: bool = false
+}
+
+impl Calibrator<Rank> for RollingSplit {
+    fn initial_state(m: Self, alpha: f64) -> Rank { new_rank() }
+
+    @inline(always)
+    fn threshold(m: Self, mut now: Rank, known: Scores) -> f64 {
+        if known.ranking is .Window { known.ranks.pick(rank_of(mut now, known.ranks, known.level)).to_f64() } else { known.quantile(known.level) }
+    }
+
+    @inline(always)
+    fn interval(m: Self, mut now: Rank, known: Scores) -> (f64, f64) {
+        if known.ranking is .Window {
+            let rank = rank_of(mut now, known.ranks, known.level)
+            return (known.ranks.pick_down(rank).to_f64(), known.ranks.pick(rank).to_f64())
+        }
+        let count = known.law.len()
+        let rank = conformal_rank(count, known.level)
+        if rank > count { (std.f64.NEG_INFINITY, std.f64.INFINITY) } else { (known.law.pick(count + 1 - rank), known.law.pick(rank)) }
+    }
+
+    fn check(m: Self, levels: [f64], score: Score, law: Option<Law>) -> () fails { Invalid } {
+        let models = law is .Some(given) && given.censoring is .KaplanMeier
+        if m.cap && !models { fail Invalid { reason: "a rolling split only has a cap on a Kaplan-Meier law" } }
+        if models { check_single(score)? }
+        if law is .Some(given) && !models {
+            let plain = given.pool is .Some(pool) && pool.weights.is_empty() && given.scale is .Unit
+            if !plain { fail Invalid { reason: "without a model of the censored scores, a rolling split takes a pool without weights or scale" } }
+        }
+    }
+
+    @inline(always)
+    fn setup(m: Self) -> Setup { Setup { window: .Scores { last: m.window }, capped: m.cap, learns: false, by_rank: true } }
+}

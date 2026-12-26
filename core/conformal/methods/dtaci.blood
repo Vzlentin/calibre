@@ -1,0 +1,89 @@
+// Dynamically-tuned adaptive conformal inference (Gibbs and Candès, 2024).
+namespace calibre
+
+/// One `Aci` per gamma, and the mean of their miss rates. The ones with a low loss lately weigh more.
+pub struct DtAci {
+    pub gammas: Vec<f64> = [0.001, 0.002, 0.004, 0.008, 0.016, 0.032, 0.064, 0.128]
+    /// Origins over which the weights adapt.
+    pub interval: u64 = 100
+    /// Last known origins that count.
+    pub window: u64 = 52
+    /// The largest score of the window replaces an infinite threshold. The guarantee then does not hold.
+    pub cap: bool = false
+}
+
+priv struct Experts {
+    alpha: f64
+    /// Miss rate that each expert aims at, and its share of the mean.
+    rates: Vec<f64>
+    weights: Vec<f64>
+    /// How fast a loss takes weight away.
+    eta: f64
+}
+
+impl Calibrator<Experts> for DtAci {
+    fn initial_state(m: Self, alpha: f64) -> Experts {
+        let count = m.gammas.len()
+        let hit = 1.0 - alpha
+        let square = hit * hit * alpha * alpha
+        // The mean square loss of an expert at the target.
+        let size = std.f64.max(square * alpha + square * hit, 1e-12)
+        let eta = (3.0 / m.interval.to_f64()).sqrt() * ((std.f64.ln(count.to_f64() * m.interval.to_f64()) + 2.0) / size).sqrt()
+        Experts { alpha, rates: Vec.filled<f64>(count, alpha), weights: Vec.filled<f64>(count, 1.0 / count.to_f64()), eta }
+    }
+
+    @inline(always)
+    fn threshold(m: Self, mut now: Experts, known: Scores) -> f64 {
+        let rate: f64 = 0.0
+        for i in 0..m.gammas.len() { rate += now.weights[i] * now.rates[i] }
+        known.quantile(1.0 - rate)
+    }
+
+    @inline(always)
+    fn learn(m: Self, mut now: Experts, seen: Outcome) {
+        let score = seen.score.to_f32()
+        let held: u32 = 0
+        let above: u32 = 0
+        for x in window_at(seen) {
+            held += if x.is_finite() { 1 } else { 0 }
+            above += if x >= score && x.is_finite() { 1 } else { 0 }
+        }
+        if held == 0 { return }
+        // The largest miss rate whose threshold still holds the score.
+        let beta = above.to_f64() / (held + 1).to_f64()
+        let count = m.gammas.len()
+        let rates = now.rates.slice_mut(0, count)
+        let weights = now.weights.slice_mut(0, count)
+        let least = std.f64.INFINITY
+        for i in 0..count { least = std.f64.min(least, tilted(beta - rates[i], now.alpha)) }
+        let sum: f64 = 0.0
+        for i in 0..count {
+            let loss = tilted(beta - rates[i], now.alpha) - least
+            weights[i] *= std.f64.exp(std.f64.max(-now.eta * loss, -500.0))
+            sum += weights[i]
+        }
+        // Each expert keeps a small share, so that it can come back.
+        let share = 1.0 / count.to_f64()
+        let sigma = 1.0 / (2.0 * m.interval.to_f64())
+        for i in 0..count {
+            weights[i] = (1.0 - sigma) * (if sum > 0.0 { weights[i] / sum } else { share }) + sigma * share
+            let miss: f64 = if beta < rates[i] { 1.0 } else { 0.0 }
+            rates[i] += m.gammas[i] * (now.alpha - miss)
+        }
+    }
+
+    fn check(m: Self, levels: [f64], score: Score, law: Option<Law>) -> () fails { Invalid } {
+        check_alone(law)?
+        check_single(score)?
+        if m.gammas.is_empty() { fail Invalid { reason: "the experts need at least one gamma" } }
+        for gamma in m.gammas { check_step(gamma)? }
+        if m.interval < 2 { fail Invalid { reason: "the experts adapt over at least 2 origins" } }
+    }
+
+    @inline(always)
+    fn setup(m: Self) -> Setup { Setup { window: .Origins { last: m.window }, capped: m.cap, claim: Claim { regime: .LongRun, holds: !m.cap } } }
+}
+
+/// Pinball loss of a miss rate that is `gap` below the best one.
+@inline(always)
+priv fn tilted(gap: f64, alpha: f64) -> f64 { alpha * gap - std.f64.min(gap, 0.0) }

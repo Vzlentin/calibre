@@ -2,6 +2,7 @@ namespace calibre
 
 /// Exact conformal rank `ceil(level * (count + 1))` in 1-based order.
 /// It is 0 for `level <= 0`, and `count + 1` (no finite bound) for `level >= 1`.
+@inline
 priv fn conformal_rank(count: u64, level: f64) -> u64 {
     if level >= 1.0 { return count + 1 }
     if level <= 0.0 { return 0 }
@@ -10,7 +11,11 @@ priv fn conformal_rank(count: u64, level: f64) -> u64 {
 }
 
 /// Empirical rank `ceil(level * count)` in 1-based order, at least 1 and at most `count`.
-priv fn empirical_rank(count: u64, level: f64) -> u64 { std.num.clamp((level * count.to_f64()).ceil().to_u64(), 1, count) }
+@inline(always)
+priv fn empirical_rank(count: u64, level: f64) -> u64 {
+    let rank = (level * count.to_f64()).ceil().to_u64()
+    if rank == 0 { 1 } else if rank > count { count } else { rank }
+}
 
 /// The last scores of one row in increasing order. It slides without a new sort.
 pub struct Ranks {
@@ -22,6 +27,7 @@ pub fn Ranks.new(capacity: u64) -> Ranks { Ranks { x: Vec.filled<f32>(capacity +
 
 pub fn Ranks.clear(mut r: Ranks) { r.count = 0 }
 
+@inline(always)
 pub fn Ranks.len(r: Ranks) -> u64 { r.count }
 
 /// How many held scores are below `score`. A plain count has no branch to predict.
@@ -70,16 +76,44 @@ pub fn Ranks.replace(mut r: Ranks, old: f32, new: f32) {
 }
 
 /// The score of a 1-based rank: `-inf` for rank 0, `+inf` past the last score.
+@inline(always)
 pub fn Ranks.pick(r: Ranks, rank: u64) -> f32 {
     if r.count == 0 || rank > r.count { return std.f32.INFINITY }
     if rank == 0 { std.f32.NEG_INFINITY } else { r.x[rank - 1] }
 }
 
 /// The score of a 1-based rank from the largest one down: `-inf` past the last score.
+@inline(always)
 pub fn Ranks.pick_down(r: Ranks, rank: u64) -> f32 { if rank > r.count { std.f32.NEG_INFINITY } else { r.x[r.count - rank] } }
 
 /// The score of the empirical rank of a level, `+inf` without a score.
+@inline(always)
 pub fn Ranks.empirical(r: Ranks, level: f64) -> f32 { if r.count == 0 { std.f32.INFINITY } else { r.x[empirical_rank(r.count, level) - 1] } }
 
 /// The largest score held.
+@inline(always)
 pub fn Ranks.largest(r: Ranks) -> f32 { r.x[r.count - 1] }
+
+/// The held scores in increasing order.
+@inline(always)
+priv fn held_scores(r: Ranks) -> [f32] { r.x.view_of()[0..r.count] }
+
+/// First of the last `window` scores among `known`.
+@inline(always)
+priv fn window_start(known: u64, window: u64) -> u64 { std.u64.saturating_sub(known, window) }
+
+/// The conformal rank of a level among the last number of scores that it saw. The number is the same at most
+/// origins of a full window.
+@derive(Copy)
+priv struct Rank { count: u64, at: u64 }
+
+priv fn new_rank() -> Rank { Rank { count: std.u64.MAX, at: 0 } }
+
+@inline(always)
+priv fn rank_of(mut r: Rank, ranks: Ranks, level: f64) -> u64 {
+    if ranks.count != r.count {
+        r.count = ranks.count
+        r.at = conformal_rank(r.count, level)
+    }
+    r.at
+}

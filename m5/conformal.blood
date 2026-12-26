@@ -7,21 +7,15 @@ priv const CANDIDATES: u64 = 100
 /// the Python calibre where it has them.
 priv fn run_conformal(move sales: Sales, out: Option<str>) -> str needs { std.tasks.Tasks, std.sys.Fs } fails { calibre.Invalid, std.sys.IoError } {
     let b = prepare(move sales)?
-    let gammas: Vec<f64> = [0.001, 0.002, 0.004, 0.008, 0.016, 0.032, 0.064, 0.128]
     let grid = calibre.Grid { upper: [k.to_f64() for k in 0..CANDIDATES] }
-    let methods: Vec<calibre.Calibrator> = [
-        .Recent { rho: 0.99, window: std.u64.MAX },
-        .Shortest { window: LAW_WINDOW, grid: 21 },
-        .Experts { gammas: move gammas, interval: 100, window: 52 },
-        .Pid { pid: calibre.Pid {} },
-        .Tracker { lr: 1.0 },
-        .Risk { loss: .Miss, grid: move grid },
+    let lines: Vec<str> = [
+        timed(b, "nexcp", calibre.NexCp {}, 1, .Signed, .None, out)?,
+        timed(b, "enbpi", calibre.EnbPi { window: 52 }, 1, .Asymmetric, .None, out)?,
+        timed(b, "dtaci", calibre.DtAci {}, 1, .Signed, .None, out)?,
+        timed(b, "conformal_pid", calibre.ConformalPid {}, 1, .Signed, .None, out)?,
+        timed(b, "quantile_tracker", calibre.QuantileTracker { lr: 1.0 }, 1, .Signed, .None, out)?,
+        timed(b, "risk_control", calibre.RiskControl { grid: move grid }, 1, .Signed, .None, out)?,
     ]
-    let lines: Vec<str> = []
-    for m in 0..methods.len() {
-        let name = ["nexcp", "enbpi", "dtaci", "conformal_pid", "quantile_tracker", "risk_control"][m]
-        lines.push(timed(b, name, .Span { first: 1, last: 7 }, if name == "enbpi" { .Asymmetric } else { .Signed }, methods[m], out)?)
-    }
     report(b, lines)
 }
 

@@ -1,0 +1,114 @@
+// Blood has no list of methods with different states. The tests that loop over methods keep them in `Listed`, and
+// `use_method` is the only `match` over all of them.
+namespace calibre
+
+/// Every method of the library.
+priv enum Method {
+    RollingSplit(RollingSplit), NexCp(NexCp), EnbPi(EnbPi), Spci(Spci), Aci(Aci), DtAci(DtAci), ConformalPid(ConformalPid)
+    QuantileTracker(QuantileTracker), RiskControl(RiskControl), OnlineRiskControl(OnlineRiskControl), Bci(Bci),
+}
+
+/// A method and the law of its calls.
+priv struct Listed { method: Method, law: Option<Law> }
+
+priv fn alone(move method: Method) -> Listed { Listed { method: move method, law: .None } }
+
+priv fn on(law: Law, move method: Method) -> Listed { Listed { method: move method, law: .Some(law.clone()) } }
+
+/// Scores and flags that a stepper gets just before its step number `before`.
+priv struct Event { before: u64, j: u64, c: u64, scores: Vec<f32>, flags: Vec<bool> }
+
+/// What a stepper gave: the thresholds of each step, and those of `finish`.
+priv struct Stepped { steps: Vec<Vec<f32>>, thresholds: Vec<f32>, claim: Claim }
+
+/// What a test does with a method.
+priv enum Use {
+    Replay { forecasts: Forecasts, truth: Panel, target: Target, level: Vec<f64>, score: Score, seed: Option<FitErrors> },
+    Steps { targets: TargetForecasts, level: Vec<f64>, score: Score, seed: Option<SeedScores>, events: Vec<Event> },
+    /// Calls that a stepper refuses, next to a twin that does not get them.
+    Refusals { targets: TargetForecasts, level: Vec<f64>, score: Score },
+    ClosedLoop { state: InventoryState, policy: Policy, forecasts: Forecasts, demand: Vec<f32>, level: Vec<f64>, score: Score, seed: Option<FitErrors>, order_steps: Option<u64> },
+}
+
+priv enum Found { Bounds(Bounds), Stepped(Stepped), ClosedLoop(ClosedLoopResult), Nothing }
+
+priv fn use_listed(l: Listed, use: Use) -> Found needs { std.tasks.Tasks } fails { Invalid } {
+    match move l.method.clone() {
+        .RollingSplit(m) => use_method(move m, l.law, use)?
+        .NexCp(m) => use_method(move m, l.law, use)?
+        .EnbPi(m) => use_method(move m, l.law, use)?
+        .Spci(m) => use_method(move m, l.law, use)?
+        .Aci(m) => use_method(move m, l.law, use)?
+        .DtAci(m) => use_method(move m, l.law, use)?
+        .ConformalPid(m) => use_method(move m, l.law, use)?
+        .QuantileTracker(m) => use_method(move m, l.law, use)?
+        .RiskControl(m) => use_method(move m, l.law, use)?
+        .OnlineRiskControl(m) => use_method(move m, l.law, use)?
+        .Bci(m) => use_method(move m, l.law, use)?
+    }
+}
+
+priv fn use_method<S, M: Calibrator<S> + std.Clone>(move m: M, law: Option<Law>, use: Use) -> Found needs { std.tasks.Tasks } fails { Invalid } {
+    match use {
+        .Replay { forecasts, truth, target, level, score, seed } => .Bounds(replay(forecasts, m, truth, target: target, level: level, score: score, law: law.clone(), seed: seed.clone())?)
+        .Steps { targets, level, score, seed, events } => {
+            let stepper = CalibratorStepper.new(targets.clone(), move m, level, score, seed, law)?
+            let steps: Vec<Vec<f32>> = []
+            for o in 0..targets.origins.len() {
+                for e in events {
+                    if e.before == o { stepper.record(e.j, e.c, e.scores, e.flags)? }
+                }
+                steps.push(stepper.step()?)
+            }
+            let (thresholds, claim) = stepper.finish()
+            .Stepped(Stepped { steps: move steps, thresholds: move thresholds, claim })
+        }
+        .Refusals { targets, level, score } => {
+            let stepper = CalibratorStepper.new(targets.clone(), move m.clone(), level, score, .None, law)?
+            let twin = CalibratorStepper.new(targets.clone(), move m, level, score, .None, law)?
+            check_refusals(mut stepper, mut twin, targets)?
+            .Nothing
+        }
+        .ClosedLoop { state, policy, forecasts, demand, level, score, seed, order_steps } => {
+            let how = ClosedLoopOptions { level, score, law: law.clone(), seed: seed.clone(), order_steps }
+            .ClosedLoop(rollout_closed_loop(state, policy.clone(), forecasts, move m, demand, 0.2, 1.0, how)?)
+        }
+    }
+}
+
+/// The refused calls change nothing: the twin sees none of them. There are 2 nodes and 2 columns.
+priv fn check_refusals<S, M: Calibrator<S>>(mut stepper: CalibratorStepper<S, M>, mut twin: CalibratorStepper<S, M>, targets: TargetForecasts) fails { Invalid } {
+    let flags: Vec<bool> = [false, false]
+    let n = targets.origins.len()
+    for o in 0..n {
+        assert (try stepper.record(n, 0, [90.0, 90.0], flags)).is_err()
+        assert (try stepper.record(0, 2, [90.0, 90.0], flags)).is_err()
+        assert (try stepper.record(0, 0, [90.0], flags)).is_err()
+        assert (try stepper.record(0, 0, [90.0, 90.0, 90.0], flags)).is_err()
+        assert (try stepper.record(0, 0, [90.0, 90.0], [false])).is_err()
+        // The last target of the last column is inside.
+        for c in 0..2u64 {
+            let score = (o * 7 % 11).to_f32()
+            stepper.record(o, c, [score, -score], flags)?
+            twin.record(o, c, [score, -score], flags)?
+        }
+        assert [x.to_bits() for x in stepper.step()?] == [x.to_bits() for x in twin.step()?]
+    }
+    assert (try stepper.step()).is_err()
+    assert (try stepper.step()).is_err()
+}
+
+/// `replay` with a listed method.
+priv fn replay_listed(f: Forecasts, l: Listed, truth: Panel, target: Target, level: [f64], score: Score, seed: Option<FitErrors> = .None) -> Bounds needs { std.tasks.Tasks } fails { Invalid } {
+    let .Bounds(b) = use_listed(l, .Replay { forecasts: f.clone(), truth: truth.clone(), target, level: level.to_vec(), score, seed: seed.clone() })? else { fail Invalid { reason: "no bounds" } }
+    b
+}
+
+/// Every step of a stepper with a listed method. The events come in order.
+priv fn step_listed(targets: TargetForecasts, l: Listed, level: [f64], score: Score, move events: Vec<Event>, seed: Option<SeedScores> = .None) -> Stepped needs { std.tasks.Tasks } fails { Invalid } {
+    let .Stepped(s) = use_listed(l, .Steps { targets: targets.clone(), level: level.to_vec(), score, seed: seed.clone(), events: move events })? else { fail Invalid { reason: "no steps" } }
+    s
+}
+
+/// True when a stepper takes the method.
+priv fn takes_steps(targets: TargetForecasts, l: Listed, level: [f64], score: Score, seed: Option<SeedScores> = .None) -> bool needs { std.tasks.Tasks } { (try step_listed(targets, l, level, score, [], seed)).is_ok() }

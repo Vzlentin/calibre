@@ -30,30 +30,28 @@ let nodes = calibre.reconcile(forecasts, calibre.BottomUp {}, hierarchy)?
 
 // 90% upper bound on the total of the next 7 days, at every origin
 let week = calibre.Target.Span { first: 1, last: 7 }
-let levels = Vec.filled<f64>(nodes.count, 0.9)
-let bounds = calibre.replay(nodes, truth, week, levels, .Signed, .Split { window: 28 })?
+let bounds = calibre.replay(nodes, calibre.RollingSplit { window: 28 }, truth, target: week, level: [0.9])?
 bounds.of(0, .Upper)
 ```
 
 A stockout hides demand, so its sales are only a lower limit. Give the flags of those days to
-`Panel.with_censored`, and use a method that knows about them:
+`Panel.with_censored`, and a `Law` to `replay`. It works next to the method, so `RollingSplit` becomes KMSplit, and `Aci`
+becomes KMACI:
 
 ```rust
-let law = calibre.Law { window: 52 }
-let method = calibre.Calibrator.Censored { law: move law, method: .KmSplit { cap: false } }
-let demand = calibre.replay(nodes, truth, week, levels, .Signed, method)?
+let demand = calibre.replay(nodes, calibre.RollingSplit {}, truth, target: week, level: [0.9], law: .Some(calibre.Law {}))?
 ```
 
 A bound only reads the targets that were complete at its origin.
 
-In production, a `Stepper` gives the same thresholds one origin at a time. A score can come late, come
+In production, a `CalibratorStepper` gives the same thresholds one origin at a time. A score can come late, come
 early, change, or never come. NexCP, EnbPI, SPCI and risk control only run in `replay`:
 
 ```rust
-let columns = calibre.Columns { points: move points, delays: move delays, origins: move origins }
-let stepper = calibre.Stepper.new(columns, levels, .Signed, .Split { window: 28 })?
+let targets = calibre.TargetForecasts { points: move points, delays: move delays, origins: move origins }
+let stepper = calibre.CalibratorStepper.new(move targets, calibre.RollingSplit { window: 28 }, [0.9], .Signed)?
 stepper.record(j, 0, scores, censored)?   // the scores of the target of origin j, column 0
-let thresholds = stepper.step(o)?
+let thresholds = stepper.step()?
 ```
 
 ## Accuracy

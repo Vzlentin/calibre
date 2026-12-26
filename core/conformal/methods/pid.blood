@@ -1,0 +1,192 @@
+// Conformal PID control (Angelopoulos, Candès and Tibshirani, 2023).
+namespace calibre
+
+/// Smallest scale of the scores.
+priv const LEAST_SCALE: f64 = 1e-8
+
+/// Forecast of one row of scores.
+@derive(Copy)
+pub enum Scorecaster {
+    /// The score one season before.
+    SeasonalNaive { season: u64 },
+    /// The mean of the last `window` scores.
+    WindowAverage { window: u64 },
+    /// A line from each score to the next one, with a slope of at most `slope_limit`.
+    Ar1 { slope_limit: f64 },
+}
+
+/// A scorecaster, and the finite scores that it reads: those among the last `window` known ones. With
+/// fewer than `min_history` of them, their mean is the forecast.
+@derive(Copy)
+pub struct Scorecast {
+    pub model: Scorecaster
+    pub window: u64 = 64
+    pub min_history: u64 = 3
+}
+
+/// A threshold that tracks a quantile, plus the integral of its errors, plus maybe a forecast of the scores. The
+/// steps follow the scale of the scores, so one setting fits all the nodes.
+pub struct ConformalPid {
+    /// Step of the threshold after a hit or a miss, relative to the scale.
+    pub lr: f64 = 0.05
+    /// Gain of the integral of the errors, relative to the scale. 0 turns it off, and the guarantee.
+    pub ki: f64 = 0.5
+    /// The integral is infinite sooner with a smaller value.
+    pub c_sat: f64 = 5.0
+    /// Last known origins that give the rolling scale and the start.
+    pub window: u64 = 52
+    /// The scale is always the largest size of a score in the window. Without it, a seed fixes the scale.
+    pub rolling_scale: bool = false
+    /// Without a seed, start at the empirical quantile instead of the conformal one.
+    pub empirical_start: bool = false
+    pub scorecast: Option<Scorecast> = .None
+    /// A score of the seed whose target completes after the first origin joins the history then. Without
+    /// it, the seed leaves that score out.
+    pub pending: bool = false
+}
+
+priv struct Controller {
+    /// The first origin is past.
+    started: bool
+    /// NaN until the first threshold.
+    proportional: f64
+    /// Sum of the errors, and how many.
+    errors: f64
+    updates: u64
+    /// Scale of the seed, NaN without one.
+    scale: f64
+    /// Scale of the threshold of each origin, NaN where there was none.
+    scales: Vec<f64>
+    /// Finite scores that the scorecaster reads.
+    recent: Vec<f64>
+}
+
+impl Calibrator<Controller> for ConformalPid {
+    fn initial_state(m: Self, alpha: f64) -> Controller {
+        Controller { started: false, proportional: std.f64.NAN, errors: 0.0, updates: 0, scale: std.f64.NAN, scales: [], recent: [] }
+    }
+
+    @inline(always)
+    fn threshold(m: Self, mut now: Controller, known: Scores) -> f64 {
+        if !now.started { start_controller(m, mut now, known) }
+        let scale = std.f64.NAN
+        let threshold = std.f64.INFINITY
+        if known.known > 0 {
+            let forecast = scorecast(m, known, mut now.recent)
+            if now.proportional.is_nan() {
+                let start = if m.empirical_start { known.ranks.empirical(known.level).to_f64() } else { known.quantile(known.level) }
+                if start.is_finite() { now.proportional = start - forecast }
+            }
+            if !now.proportional.is_nan() {
+                scale = if m.rolling_scale || now.scale.is_nan() { largest_size(known.ranks) } else { now.scale }
+                if !scale.is_nan() { threshold = now.proportional + integral(now, m, scale) + forecast }
+            }
+        }
+        now.scales.push(scale)
+        threshold
+    }
+
+    @inline(always)
+    fn learn(m: Self, mut now: Controller, seen: Outcome) {
+        let scale = now.scales[seen.origin]
+        if scale.is_nan() { return }
+        now.proportional += m.lr * scale * seen.error
+        now.errors += seen.error
+        now.updates += 1
+    }
+
+    fn check(m: Self, levels: [f64], score: Score, law: Option<Law>) -> () fails { Invalid } {
+        check_alone(law)?
+        check_single(score)?
+        if !(m.lr.is_finite() && m.lr >= 0.0 && m.ki.is_finite() && m.ki >= 0.0) { fail Invalid { reason: "lr and ki must be finite and at least 0" } }
+        if !is_positive(m.c_sat) { fail Invalid { reason: "c_sat must be finite and above 0" } }
+        let .Some(cast) = m.scorecast else { return }
+        if cast.window == 0 { fail Invalid { reason: "a scorecaster needs a window of at least 1" } }
+        let (valid, least) = match cast.model {
+            .SeasonalNaive { season } => (season > 0, season)
+            .WindowAverage { window } => (window > 0, window)
+            .Ar1 { slope_limit } => (slope_limit > 0.0 && slope_limit < 1.0, 3u64)
+        }
+        if !valid { fail Invalid { reason: "a scorecaster needs a season or a window of at least 1, or a slope limit between 0 and 1" } }
+        if cast.min_history < least { fail Invalid { reason: "the scorecaster needs a longer history than min_history" } }
+    }
+
+    // The integral bounds the sum of the errors. Without it, nothing does.
+    @inline(always)
+    fn setup(m: Self) -> Setup { Setup { window: .Origins { last: m.window }, claim: Claim { regime: .LongRun, holds: m.ki > 0.0 }, pending: m.pending } }
+}
+
+priv fn mean_of(xs: [f64]) -> f64 {
+    let sum: f64 = 0.0
+    for x in xs { sum += x }
+    sum / xs.len().to_f64()
+}
+
+/// Least squares line from each score to the next one, `ahead` steps after the last one. The row needs 3
+/// scores.
+priv fn ar1(row: [f64], ahead: u64, slope_limit: f64) -> f64 {
+    let n = row.len() - 1
+    let mean_x = mean_of(row[0..n])
+    let mean_y = mean_of(row[1..])
+    let square: f64 = 0.0
+    let product: f64 = 0.0
+    for i in 0..n {
+        square += (row[i] - mean_x) * (row[i] - mean_x)
+        product += (row[i] - mean_x) * (row[i + 1] - mean_y)
+    }
+    let slope = if square > 0.0 { std.f64.clamp(product / square, -slope_limit, slope_limit) } else { 0.0 }
+    let rest = (mean_y - slope * mean_x) / (1.0 - slope)
+    rest + std.f64.pow(slope, ahead.to_f64()) * (row[n] - rest)
+}
+
+/// Forecast of the score that ends `known.ahead` periods from now, 0 without a scorecaster or a score.
+priv fn scorecast(m: ConformalPid, known: Scores, mut row: Vec<f64>) -> f64 {
+    let .Some(cast) = m.scorecast else { return 0.0 }
+    row.clear()
+    for x in recent_scores(known, std.num.min(m.window, cast.window)) {
+        if x.is_finite() { row.push(x.to_f64()) }
+    }
+    let n = row.len()
+    if n == 0 { return 0.0 }
+    if n < cast.min_history { return mean_of(row) }
+    let value = match cast.model {
+        .SeasonalNaive { season } => row[n - season + (known.ahead - 1) % season]
+        .WindowAverage { window } => mean_of(row.view_of()[n - window..])
+        .Ar1 { slope_limit } => ar1(row, known.ahead, slope_limit)
+    }
+    value.to_f32().to_f64()
+}
+
+/// Scale of the finite scores of a row: their deviation, at least a tenth of their mean.
+priv fn deviation(row: [f64]) -> f64 {
+    let mean = mean_of(row)
+    let sum: f64 = 0.0
+    for x in row { sum += (x - mean) * (x - mean) }
+    std.f64.max(std.f64.max((sum / row.len().to_f64()).sqrt(), 0.1 * std.f64.abs(mean)), LEAST_SCALE)
+}
+
+/// Start from the last finite scores of the seed: their quantile, and their spread as the scale.
+priv fn start_controller(m: ConformalPid, mut now: Controller, known: Scores) {
+    now.started = true
+    let finite = [x for x in recent_scores(known, known.known) if x.is_finite()]
+    if finite.is_empty() { return }
+    let last = finite.view_of()[window_start(finite.len(), m.window)..].to_vec()
+    last.sort_by { a, b => a.cmp(b) }
+    now.scale = deviation([x.to_f64() for x in last])
+    now.proportional = last[empirical_rank(last.len(), known.level) - 1].to_f64() - scorecast(m, known, mut now.recent)
+}
+
+/// Largest size of a score, NaN without one.
+@inline
+priv fn largest_size(ranks: Ranks) -> f64 {
+    if ranks.len() == 0 { return std.f64.NAN }
+    std.f64.max(std.f32.max(std.f32.abs(ranks.pick(1)), std.f32.abs(ranks.largest())).to_f64(), LEAST_SCALE)
+}
+
+/// The integral of the errors, infinite where the tangent has no value.
+priv fn integral(c: Controller, m: ConformalPid, scale: f64) -> f64 {
+    if m.ki == 0.0 { return 0.0 }
+    let time = c.updates.to_f64() + 1.0
+    let angle = c.errors * std.f64.ln(time) / (m.c_sat * time)
+    if std.f64.abs(angle) < std.f64.HALF_PI { m.ki * scale * std.f64.tan(angle) } else { std.f64.copysign(std.f64.INFINITY, angle) }
+}

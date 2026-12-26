@@ -1,0 +1,153 @@
+// Bellman conformal inference (Yang, Candès and Lei, 2024).
+namespace calibre
+
+/// Smallest unit of the widths of a node.
+priv const LEAST_WIDTH: f64 = 1e-8
+
+/// At each origin, the cheapest thresholds over the next `lookahead` columns of the target. A miss costs lambda, which
+/// moves with the misses of the first column.
+///
+/// With a Kaplan-Meier `Law`, a censored score counts as the miss that the law expects.
+pub struct Bci {
+    /// Step of lambda.
+    pub gamma: f64 = 0.5
+    /// Last known origins that count.
+    pub window: u64 = 52
+    pub lookahead: u64 = 3
+    /// Candidate thresholds per column.
+    pub grid: u64 = 41
+    pub lambda_init: f64 = 1.0
+    /// From here on, the largest candidate wins.
+    pub lambda_max: f64 = 20.0
+    /// One per node, or none for 1 everywhere. A larger one gives tighter bounds.
+    pub cost_weights: Vec<f64> = []
+}
+
+/// The price of a miss, and the cost to go after each number of misses.
+priv struct Price { lambda: f64, costs: Vec<f64> }
+
+impl Calibrator<Price> for Bci {
+    fn initial_state(m: Self, alpha: f64) -> Price { Price { lambda: m.lambda_init, costs: [] } }
+
+    // The library calls `plan` in its place, because of `Setup.candidates`.
+    fn threshold(m: Self, mut now: Price, known: Scores) -> f64 { known.quantile(known.level) }
+
+    @inline(always)
+    fn plan(m: Self, mut now: Price, columns: [Scores]) -> f64 {
+        // A column counts while it and every column before it has a score.
+        let stages: u64 = 0
+        while stages < std.num.min(m.lookahead, columns.len()) && columns[stages].law.len() > 0 { stages += 1 }
+        if stages == 0 { return std.f64.NAN }
+        let weight = if m.cost_weights.is_empty() { 1.0 } else { m.cost_weights[columns[0].node] }
+        let best = if m.is_saturated(now) { m.grid - 1 } else { cheapest(columns[0..stages], weight, now.lambda, 1.0 - columns[0].level, mut now.costs) }
+        columns[0].candidates[best]
+    }
+
+    @inline(always)
+    fn learn(m: Self, mut now: Price, seen: Outcome) {
+        let next = now.lambda + m.gamma * seen.error
+        now.lambda = if next < 0.0 { 0.0 } else { next }
+    }
+
+    @inline(always)
+    fn is_saturated(m: Self, now: Price) -> bool { now.lambda >= m.lambda_max }
+
+    fn check(m: Self, levels: [f64], score: Score, law: Option<Law>) -> () fails { Invalid } {
+        check_single(score)?
+        if on_curve(score) && law is .Some(given) && !(given.scale is .Unit) { fail Invalid { reason: "a probability on the quantile curve has no scale" } }
+        check_step(m.gamma)?
+        if m.lookahead == 0 || m.grid < 5 { fail Invalid { reason: "the plan needs a lookahead of at least 1 and 5 candidates" } }
+        if !(m.lambda_max.is_finite() && m.lambda_max > 0.0 && m.lambda_init >= 0.0 && m.lambda_init <= m.lambda_max) {
+            fail Invalid { reason: "lambda needs 0 <= lambda_init <= lambda_max, and lambda_max above 0" }
+        }
+        if !m.cost_weights.is_empty() { check_per_node(m.cost_weights, levels.len())? }
+    }
+
+    @inline(always)
+    fn setup(m: Self) -> Setup { Setup { window: .Origins { last: m.window }, claim: Claim { regime: .LongRun }, on_law: true, candidates: m.grid } }
+}
+
+/// Probabilities of `count` candidates, evenly between 0 and 1.
+priv fn candidate_probs(count: u64) -> Vec<f64> {
+    let first = 1.0 / (count + 1).to_f64()
+    let last = count.to_f64() / (count + 1).to_f64()
+    let step = (last - first) / (std.num.max(count, 2) - 1).to_f64()
+    [first + g.to_f64() * step for g in 0..count]
+}
+
+/// The candidates of a law, its quantiles at `probs`, and the mass above each one. A threshold on a curve is a
+/// probability itself.
+priv fn load_candidates(mut s: Scores, probs: [f64], curved: bool) {
+    if s.law.len() == 0 { return }
+    if s.candidates.len() != probs.len() {
+        s.candidates = probs.to_vec()
+        s.above = Vec.filled<f64>(probs.len(), 0.0)
+        s.widths = Vec.filled<f64>(probs.len(), 0.0)
+    }
+    if curved { s.law.tails(probs, mut s.above) } else { s.law.candidates(probs, mut s.candidates, mut s.above) }
+}
+
+/// Width of the bounds of `point` at `threshold`. A one-sided bound costs its excess.
+@inline
+priv fn bound_width(point: f64, threshold: f64, score: Score) -> f64 {
+    let upper = point + threshold
+    let width = if score is .Absolute { upper - (point - threshold) } else { std.f64.max(upper - point, 0.0) }
+    if point.is_finite() && width.is_finite() { width } else { 0.0 }
+}
+
+/// Widths of the bounds of a forecast at the candidates times `kappa`.
+priv fn load_widths(mut s: Scores, score: Score, quantiles: [f64], cell: [f32], kappa: f64, mut knots: Vec<f64>) {
+    let theta = s.candidates.view_of()
+    let width = s.widths.slice_mut(0, theta.len())
+    let first = cell[0].to_f64()
+    let last = cell[cell.len() - 1].to_f64()
+    let known = !on_curve(score) || load_knots(cell, mut knots)
+    for g in 0..theta.len() {
+        width[g] = match score {
+            .Signed | .Absolute | .Asymmetric => bound_width(first, kappa * theta[g], score)
+            .Cqr => last + kappa * theta[g] - (first - kappa * theta[g])
+            .UpperQuantiles => if known { std.f64.max(curve_at(knots, quantiles, theta[g]) - 0.5 * (first + last), 0.0) } else { 0.0 }
+            .NestedQuantiles => {
+                let (lower, upper): (f64, f64) = if known { curve_bounds(score, knots, quantiles, theta[g]) } else { (0.0, 0.0) }
+                upper - lower
+            }
+        }
+        if !width[g].is_finite() { width[g] = 0.0 }
+    }
+}
+
+/// The candidate that starts the cheapest path over some columns.
+///
+/// Each stage costs the weighted width of its bound, in units of the median width of the first column,
+/// and misses with the tail mass of its candidate. The path ends with `lambda * max(misses / stages - alpha, 0)`.
+priv fn cheapest(columns: [Scores], weight: f64, lambda: f64, alpha: f64, mut costs: Vec<f64>) -> u64 {
+    let stages = columns.len()
+    let grid = columns[0].candidates.len()
+    // The candidates increase, and so do the widths: they are sorted already.
+    let unit = std.f64.max(median(columns[0].widths), LEAST_WIDTH)
+    costs.clear()
+    for misses in 0..=stages { costs.push(lambda * std.f64.max(misses.to_f64() / stages.to_f64() - alpha, 0.0)) }
+    let best: u64 = 0
+    let h = stages
+    while h > 0 {
+        h -= 1
+        let widths = columns[h].widths.view_of()[0..grid]
+        let above = columns[h].above.view_of()[0..grid]
+        // Only `0..=h` misses can happen before stage `h`.
+        for misses in 0..=h {
+            let hit = costs[misses]
+            let miss = costs[misses + 1]
+            let low = std.f64.INFINITY
+            for g in 0..grid {
+                let tail = above[g]
+                let cost = weight * widths[g] / unit + tail * miss + (1.0 - tail) * hit
+                if cost < low {
+                    low = cost
+                    if h == 0 { best = g }
+                }
+            }
+            costs[misses] = low
+        }
+    }
+    best
+}

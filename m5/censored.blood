@@ -1,13 +1,10 @@
 namespace m5
 
-priv const LAW_WINDOW: u64 = 52
-
 /// Every node of the hierarchy, and what the calibrators read.
 priv struct Bench {
     hierarchy: calibre.Hierarchy
     truth: calibre.Panel
     forecasts: calibre.Forecasts
-    level: Vec<f64>
 }
 
 /// Forecasts of 9 days, with a day without sales as a stockout.
@@ -18,14 +15,13 @@ priv fn prepare(move sales: Sales) -> Bench needs { std.tasks.Tasks } fails { ca
     let hierarchy = calibre.Hierarchy.from_attributes(panel.series, attributes, levels: levels())?
     let truth = hierarchy.aggregate(panel)?
     let forecasts = calibre.forecast(truth, calibre.WindowAverage { window: WINDOW }, [FIRST_ORIGIN + o for o in 0..ORIGINS], 9)?
-    let level = Vec.filled<f64>(hierarchy.count(), LEVEL)
-    Bench { hierarchy: move hierarchy, truth: move truth, forecasts: move forecasts, level: move level }
+    Bench { hierarchy: move hierarchy, truth: move truth, forecasts: move forecasts }
 }
 
 /// Time one `replay` call, and give its line of the report.
-priv fn timed(b: Bench, name: str, target: calibre.Target, score: calibre.Score, method: calibre.Calibrator, out: Option<str>) -> str needs { std.tasks.Tasks, std.sys.Fs } fails { calibre.Invalid, std.sys.IoError } {
+priv fn timed<S, M: calibre.Calibrator<S>>(b: Bench, name: str, method: M, columns: u64, score: calibre.Score, law: Option<calibre.Law>, out: Option<str>) -> str needs { std.tasks.Tasks, std.sys.Fs } fails { calibre.Invalid, std.sys.IoError } {
     let start = std.perf.now_ns()
-    let bounds = calibre.replay(b.forecasts, b.truth, target, b.level, score, method)?
+    let bounds = calibre.replay(b.forecasts, method, b.truth, target: .Span { first: 1, last: 7, columns }, level: [LEVEL], score: score, law: law.clone())?
     let line = "    \"$name\": ${seconds(std.perf.now_ns() - start)}"
     if out is .Some(dir) { dump_field(dir, name, bounds, .Threshold)? }
     line
@@ -36,22 +32,14 @@ priv fn report(b: Bench, lines: Vec<str>) -> str { "{\n  \"nodes\": ${b.hierarch
 /// Time the calibrators for censored sales.
 priv fn run_censored(move sales: Sales, out: Option<str>) -> str needs { std.tasks.Tasks, std.sys.Fs } fails { calibre.Invalid, std.sys.IoError } {
     let b = prepare(move sales)?
-    let nodes = b.hierarchy.count()
-    let law = calibre.Law { window: LAW_WINDOW }
-    let pooled = calibre.Law { window: LAW_WINDOW, pool: .Some(calibre.Pool { groups: b.hierarchy.level.clone(), weights: Vec.filled<f64>(nodes, 1.0) }) }
-    let plan: calibre.CensoredMethod = .Bellman { gamma: 0.5, lookahead: 3, grid: 41, lambda_init: 1.0, lambda_max: 20.0, cost_weights: Vec.filled<f64>(nodes, 1.0) }
-    let methods: Vec<calibre.Calibrator> = [
-        .Censored { law: law.clone(), method: .KmSplit { cap: false } },
-        .Censored { law: law.clone(), method: .KmAdaptive { gamma: 0.05, cap: false } },
-        .Censored { law: move pooled, method: .KmSplit { cap: false } },
-        .Censored { law: move law, method: move plan },
+    let law: Option<calibre.Law> = .Some(calibre.Law {})
+    let pool: Option<calibre.Law> = .Some(calibre.Law { pool: .Some(calibre.Pool { groups: b.hierarchy.level.clone() }) })
+    let lines: Vec<str> = [
+        timed(b, "km_split", calibre.RollingSplit {}, 1, .Signed, law, out)?,
+        timed(b, "km_aci", calibre.Aci {}, 1, .Signed, law, out)?,
+        timed(b, "km_split_pooled", calibre.RollingSplit {}, 1, .Signed, pool, out)?,
+        timed(b, "bci", calibre.Bci {}, 3, .Signed, law, out)?,
     ]
-    let lines: Vec<str> = []
-    for m in 0..methods.len() {
-        let name = ["km_split", "km_aci", "km_split_pooled", "bci"][m]
-        let columns: u64 = if name == "bci" { 3 } else { 1 }
-        lines.push(timed(b, name, .Span { first: 1, last: 7, columns }, .Signed, methods[m], out)?)
-    }
     report(b, lines)
 }
 

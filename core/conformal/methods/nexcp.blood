@@ -1,0 +1,127 @@
+// Split conformal prediction where a score loses weight with its age (Barber et al., 2023).
+namespace calibre
+
+/// The conformal quantile when the newest score weighs `rho`, the one before `rho^2`, and so on. The level of
+/// each tail must be below `rho`. It runs in `replay` only.
+@derive(Copy)
+pub struct NexCp {
+    pub rho: f64 = 0.99
+    /// Last finite scores that count.
+    pub window: u64 = std.u64.MAX
+}
+
+/// A finite score, and its position among the finite scores of the history.
+@derive(Copy)
+priv struct Aged {
+    score: f32
+    turn: u32
+    /// Weight of this score and of the ones before it in `held`.
+    mass: f64
+}
+
+priv struct Fading {
+    /// The scores of the window in increasing order.
+    held: Vec<Aged>
+    /// `powers[k]` is `rho^k`.
+    powers: Vec<f64>
+    /// Scores of the history, and finite ones, that went through `held`.
+    known: u64
+    turn: u64
+    lower: f32
+    upper: f32
+    /// Without a decay, all the scores have the same weight.
+    rank: Rank
+}
+
+impl Calibrator<Fading> for NexCp {
+    fn initial_state(m: Self, alpha: f64) -> Fading {
+        Fading { held: [], powers: [1.0], known: 0, turn: 0, lower: std.f32.NEG_INFINITY, upper: std.f32.INFINITY, rank: new_rank() }
+    }
+
+    @inline(always)
+    fn threshold(m: Self, mut now: Fading, known: Scores) -> f64 {
+        if m.rho == 1.0 { return known.ranks.pick(rank_of(mut now.rank, known.ranks, known.level)).to_f64() }
+        fade(m, mut now, known, false)
+        now.upper.to_f64()
+    }
+
+    @inline(always)
+    fn interval(m: Self, mut now: Fading, known: Scores) -> (f64, f64) {
+        if m.rho == 1.0 {
+            let rank = rank_of(mut now.rank, known.ranks, known.level)
+            return (known.ranks.pick_down(rank).to_f64(), known.ranks.pick(rank).to_f64())
+        }
+        fade(m, mut now, known, true)
+        (now.lower.to_f64(), now.upper.to_f64())
+    }
+
+    fn check(m: Self, levels: [f64], score: Score, law: Option<Law>) -> () fails { Invalid } {
+        check_alone(law)?
+        check_window(m.window)?
+        if !(m.rho > 0.0 && m.rho <= 1.0) { fail Invalid { reason: "rho must be above 0 and at most 1" } }
+        for level in levels {
+            // The weights of any history add up to less than a share `rho` of the law.
+            if tail_level(level, score is .Asymmetric) >= m.rho { fail Invalid { reason: "the level of each tail must be below rho" } }
+        }
+    }
+
+    @inline(always)
+    fn setup(m: Self) -> Setup { Setup { window: if m.rho == 1.0 { .Scores { last: m.window } } else { .All }, learns: false, steps: false } }
+}
+
+/// Take in the new scores. The upper threshold is the smallest score that holds a share `level` of the weights
+/// below it, when one more score at `+inf` has the weight 1. The lower one of a `pair` looks from the other end.
+priv fn fade(m: NexCp, mut now: Fading, known: Scores, pair: bool) {
+    let before = now.turn
+    while now.known < known.known {
+        let score = known.history[now.known]
+        now.known += 1
+        if !score.is_finite() { continue }
+        let turn = now.turn
+        if now.held.len() == m.window {
+            let oldest = (turn - m.window).to_u32()
+            let gone: u64 = 0
+            while now.held[gone].turn != oldest { gone += 1 }
+            let left = now.held.len() - 1
+            std.slice.copy_within(mut now.held, gone, gone + 1, left - gone)
+            now.held.truncate(left)
+        }
+        // A later score goes after the ones that it equals.
+        let at = std.slice.partition_point(now.held) { x => x.score <= score }
+        let count = now.held.len()
+        let aged = Aged { score, turn: turn.to_u32(), mass: 0.0 }
+        now.held.push(aged)
+        std.slice.copy_within(mut now.held, at + 1, at, count - at)
+        now.held[at] = aged
+        now.turn += 1
+    }
+    let turn = now.turn
+    if turn == before { return }
+    while now.powers.len() <= now.held.len() { now.powers.push(std.f64.pow(m.rho, now.powers.len().to_f64())) }
+    let count = now.held.len()
+    let held = now.held.slice_mut(0, count)
+    let powers = now.powers.view_of()[0..count + 1]
+    let mass: f64 = 0.0
+    for i in 0..count {
+        mass += powers[turn - held[i].turn.to_u64()]
+        held[i].mass = mass
+    }
+    let least = known.level * (1.0 + mass)
+    // The masses never decrease, and a usual level is near the largest score.
+    let first = count
+    while first > 0 && held[first - 1].mass >= least { first -= 1 }
+    now.upper = if first < count { held[first].score } else { std.f32.INFINITY }
+    if !pair { return }
+    let lower = std.f32.NEG_INFINITY
+    mass = 0.0
+    let i = count
+    while i > 0 {
+        i -= 1
+        mass += powers[turn - held[i].turn.to_u64()]
+        if mass >= least {
+            lower = held[i].score
+            break
+        }
+    }
+    now.lower = lower
+}

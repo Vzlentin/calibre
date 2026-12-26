@@ -1,0 +1,56 @@
+// The shortest interval that holds enough of the last errors, as in EnbPI (Xu and Xie, 2021).
+namespace calibre
+
+/// The shortest interval that holds a share `level` of the last `window` finite errors. It needs
+/// `Score.Asymmetric`, and it runs in `replay` only.
+@derive(Copy)
+pub struct EnbPi {
+    pub window: u64
+    /// Splits of the miss rate between the two tails that compete.
+    pub grid: u64 = 21
+}
+
+impl Calibrator<()> for EnbPi {
+    fn initial_state(m: Self, alpha: f64) -> () {}
+
+    fn threshold(m: Self, mut now: (), known: Scores) -> f64 { m.interval(mut now, known).1 }
+
+    @inline(always)
+    fn interval(m: Self, mut now: (), known: Scores) -> (f64, f64) {
+        let held = held_scores(known.ranks)
+        if held.is_empty() { return (std.f64.NEG_INFINITY, std.f64.INFINITY) }
+        shortest(known.band, m.grid) { low, high => (held[empirical_rank(held.len(), low) - 1].to_f64(), held[empirical_rank(held.len(), high) - 1].to_f64()) }
+    }
+
+    fn check(m: Self, levels: [f64], score: Score, law: Option<Law>) -> () fails { Invalid } {
+        check_alone(law)?
+        check_shortest(m.grid, score)?
+    }
+
+    @inline(always)
+    fn setup(m: Self) -> Setup { Setup { window: .Scores { last: m.window }, learns: false, steps: false } }
+}
+
+priv fn check_shortest(grid: u64, score: Score) fails { Invalid } {
+    if !(score is .Asymmetric) { fail Invalid { reason: "this method needs the asymmetric score" } }
+    if grid < 2 { fail Invalid { reason: "an interval needs at least 2 splits of the miss rate" } }
+}
+
+/// Shortest interval between two quantiles that are `level` apart. `grid` splits of the miss rate between
+/// the two tails compete, from none below to none above, and the first one wins a tie. `quantiles` gives those at
+/// two probabilities.
+@inline(always)
+priv fn shortest(level: f64, grid: u64, quantiles: (f64, f64) -> (f64, f64)) -> (f64, f64) {
+    let step = 1.0 / (grid - 1).to_f64()
+    let lower = std.f64.NEG_INFINITY
+    let upper = std.f64.INFINITY
+    for i in 0..grid {
+        let below = (if i + 1 == grid { 1.0 } else { i.to_f64() * step }) * (1.0 - level)
+        let (from, to) = quantiles(below, std.f64.min(level + below, 1.0))
+        if to - from < upper - lower {
+            lower = from
+            upper = to
+        }
+    }
+    (lower, upper)
+}

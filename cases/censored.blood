@@ -11,6 +11,13 @@ priv fn flagged(move p: calibre.Panel, move flags: Option<Vec<bool>>) -> calibre
     }
 }
 
+/// What the methods of a case read.
+priv struct Trial { forecasts: calibre.Forecasts, truth: calibre.Panel, target: calibre.Target, levels: Vec<f64>, score: calibre.Score, law: calibre.Law }
+
+priv fn Trial.replay<S, M: calibre.Calibrator<S>>(t: Trial, method: M) -> calibre.Bounds needs { std.tasks.Tasks } fails { calibre.Invalid } {
+    calibre.replay(t.forecasts, method, t.truth, target: t.target, level: t.levels, score: t.score, law: .Some(t.law.clone()))?
+}
+
 /// The stages of one case, with the fields in the order of `FIELDS` in `python/fuzz_censored.py`.
 pub fn put_censored(mut w: Words, mut out: std.bytes.Bytes) needs { std.tasks.Tasks } fails { calibre.Invalid } {
     let periods = w.count()
@@ -49,7 +56,6 @@ pub fn put_censored(mut w: Words, mut out: std.bytes.Bytes) needs { std.tasks.Ta
     let cost_weights = w.millis()
 
     let law = calibre.Law {
-        window
         scale: match scale_kind {
             0 => .Unit
             1 => .Forecast { power, floor }
@@ -63,13 +69,6 @@ pub fn put_censored(mut w: Words, mut out: std.bytes.Bytes) needs { std.tasks.Ta
         1 => .Exponential { rate: loss_size }
         _ => .Linear { scale: loss_size }
     }
-    let steps: calibre.CensoredMethod = match method {
-        0 => .KmSplit { cap }
-        1 => .KmAdaptive { gamma, cap }
-        2 => .Risk { loss, gamma, target_risk: if target_risk > 0.0 { .Some(target_risk) } else { .None } }
-        _ => .Bellman { gamma, lookahead, grid, lambda_init, lambda_max, cost_weights: move cost_weights }
-    }
-
     let n = starts.len()
     let names = ["s${1000 + i}" for i in 0..n]
     let panel = flagged(calibre.Panel.new(move names, periods, move sales, indptr_of(lengths), move starts)?, move censored)?
@@ -77,7 +76,14 @@ pub fn put_censored(mut w: Words, mut out: std.bytes.Bytes) needs { std.tasks.Ta
     put(mut out, nodes.data)
     let marks: Vec<f32> = if nodes.censored is .Some(xs) { [if x { 1.0 } else { 0.0 } for x in xs] } else { [] }
     put(mut out, marks)
-    let bounds = calibre.replay(calibre.Forecasts { points: move points, count: n, horizon, origins: move origins }, panel, target, levels, score, .Censored { law: move law, method: move steps })?
+    let forecasts = calibre.Forecasts { points: move points, count: n, horizon, origins: move origins }
+    let on = Trial { forecasts: move forecasts, truth: move panel, target, levels: move levels, score, law: move law }
+    let bounds = match method {
+        0 => on.replay(calibre.RollingSplit { window, cap })?
+        1 => on.replay(calibre.Aci { gamma, window, cap })?
+        2 => on.replay(calibre.OnlineRiskControl { loss, gamma, window, target_risk: if target_risk > 0.0 { .Some(target_risk) } else { .None } })?
+        _ => on.replay(calibre.Bci { gamma, window, lookahead, grid, lambda_init, lambda_max, cost_weights: move cost_weights })?
+    }
     for field in [calibre.Field.Truth, calibre.Field.Score, calibre.Field.Threshold, calibre.Field.Lower, calibre.Field.Upper] {
         let all: Vec<f32> = []
         put_field(mut all, bounds, field)

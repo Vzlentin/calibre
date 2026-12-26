@@ -1,0 +1,402 @@
+namespace calibre
+
+/// A conformal method. It sees one node and one column of the target, and `replay` runs it on all of them.
+///
+/// To add one, write a struct for its settings, a type `S` for what it remembers, and the first two functions.
+/// `learn` makes it adapt. This is adaptive conformal inference, where `S` is the miss rate that it aims at:
+///
+///     impl calibre.Calibrator<f64> for Mine {
+///         fn initial_state(m: Self, alpha: f64) -> f64 { alpha }
+///         fn threshold(m: Self, mut rate: f64, known: calibre.Scores) -> f64 { known.quantile(1.0 - rate) }
+///         fn learn(m: Self, mut rate: f64, seen: calibre.Outcome) { rate -= m.gamma * seen.error }
+///     }
+///
+/// At each origin, the library calls `learn` for each target that is now complete, then `threshold`. So a
+/// method never sees a truth too early. The same functions run in `replay`, in a `CalibratorStepper` and in
+/// `rollout_closed_loop`, and each of them takes a `Law` for pools of nodes and censored values. The functions
+/// after `learn` have a default that is right for a method with one threshold.
+pub trait Calibrator<S> {
+    /// What the method remembers before the first score. `alpha` is the share of misses that the level allows.
+    fn initial_state(m: Self, alpha: f64) -> S
+
+    /// The threshold of the next bound: the bound holds a truth whose score is at most this. Infinity is no
+    /// bound.
+    fn threshold(m: Self, mut now: S, known: Scores) -> f64
+
+    /// Learn from a target that is now complete, once.
+    fn learn(m: Self, mut now: S, seen: Outcome) -> () {}
+
+    /// The lower and the upper threshold, for `Score.Asymmetric`. A method that has them also writes `check`,
+    /// which refuses that score by default.
+    fn interval(m: Self, mut now: S, known: Scores) -> (f64, f64) { (std.f64.NEG_INFINITY, m.threshold(mut now, known)) }
+
+    /// The threshold of the first of some columns, for a method that also looks at the next ones. See
+    /// `Setup.candidates`.
+    fn plan(m: Self, mut now: S, columns: [Scores]) -> f64 { m.threshold(mut now, columns[0]) }
+
+    /// True when the method gives its widest bound whatever the scores are. On a law, `Claim.capped` counts it.
+    fn is_saturated(m: Self, now: S) -> bool { false }
+
+    /// Refuse settings, levels, a score or a law that the method cannot take. There is one level per node.
+    fn check(m: Self, levels: [f64], score: Score, law: Option<Law>) -> () fails { Invalid } { check_single(score)? }
+
+    /// What the library must know of the method.
+    fn setup(m: Self) -> Setup { Setup {} }
+}
+
+/// What the library must know of a method. The defaults fit a method that ranks every known score.
+pub struct Setup {
+    /// The scores that `known.quantile` ranks.
+    pub window: Window = .All
+    /// Replace an infinite threshold with the largest ranked score. It does nothing to a pair of thresholds.
+    pub capped: bool = false
+    /// What a truth outside its bound costs. `Outcome.error` is this cost minus the target risk.
+    pub loss: Loss = .Miss
+    /// The mean cost to aim at, strictly between 0 and 1. It is `alpha` by default.
+    pub target_risk: Option<f64> = .None
+    /// What the method proves. `replay` fills the fields that depend on the scores and the law.
+    pub claim: Claim = Claim {}
+    /// Call `learn`.
+    pub learns: bool = true
+    /// Keep the scores of a seed whose target completes after the first origin, until it does.
+    pub pending: bool = false
+    /// The method runs one origin at a time, in a `CalibratorStepper` and in `rollout_closed_loop`. One that reads
+    /// the truths never does.
+    pub steps: bool = true
+    /// The method compares its own thresholds with each truth. A seed and a stepper have no truths.
+    pub reads_truths: bool = false
+    /// In an `.AsObserved` pool, rank the scores of the last origins where a node has one, without weights.
+    pub by_rank: bool = false
+    /// Read a law also when the call gives none: that of each node alone, with each score as it is. A method
+    /// with a loss, a target risk or candidates always does.
+    pub on_law: bool = false
+    /// Candidate thresholds per column for `plan`, 0 without a plan. One state then serves all the columns of
+    /// a node, and it learns from the first one.
+    pub candidates: u64 = 0
+}
+
+/// The known scores that a method ranks. With a `Law`, each kind but `All` counts the origins without a
+/// score too.
+@derive(Copy)
+pub enum Window {
+    /// All of them. They are sorted at each call of `quantile`, so name a window when speed counts.
+    All,
+    /// The last finite ones.
+    Scores { last: u64 },
+    /// Those of the last origins, also when an origin has no score.
+    Origins { last: u64 },
+}
+
+/// How `Scores.quantile` finds its score.
+@derive(Copy, Eq)
+priv enum Ranking {
+    /// By rank in the sorted window of one node.
+    Window,
+    /// By rank in a new sort of all the scores.
+    All,
+    /// By rank in the scores of a pool.
+    Pool,
+    /// By the mass of a law.
+    Law,
+}
+
+/// The scores of one node and one column that are known at an origin, or the law that it shares.
+pub struct Scores {
+    /// Level of the bound. With a pair of thresholds, it is the level of each tail.
+    pub level: f64
+    /// Periods from an origin to the end of its target.
+    pub ahead: u64
+    /// Level of the whole band.
+    priv band: f64
+    /// Position of the node, and how many there are.
+    priv node: u64
+    priv nodes: u64
+    priv ranking: Ranking
+    /// The seed, then one score per origin. NaN is no score. Empty with a law.
+    priv history: Vec<f32>
+    /// Scores of the history whose target is complete.
+    priv known: u64
+    /// How many scores were known at the origin of each score of the seed.
+    priv seed_known: Vec<u64>
+    priv ranks: Ranks
+    /// No finite score of `ranks` is before this one.
+    priv oldest: u64
+    /// A score that went through `ranks` has changed since.
+    priv stale: bool
+    priv law: Survival
+    /// Candidate thresholds of the law, the mass above each one, and the width of the bound that it gives.
+    priv candidates: Vec<f64>
+    priv above: Vec<f64>
+    priv widths: Vec<f64>
+}
+
+/// The conformal quantile of the ranked scores: a new score is at most this with probability `level`. It is
+/// infinite when the scores are too few for the level, and always without a score.
+@inline(always)
+pub fn Scores.quantile(s: Scores, level: f64) -> f64 {
+    match s.ranking {
+        .Window => s.ranks.pick(conformal_rank(s.ranks.len(), level)).to_f64()
+        .All => quantile_of_all(s, level)
+        .Pool => {
+            let count = s.law.len()
+            let rank = conformal_rank(count, level)
+            if count == 0 || rank > count { std.f64.INFINITY } else if rank == 0 { std.f64.NEG_INFINITY } else { s.law.pick(rank) }
+        }
+        .Law => s.law.conformal_quantile(level)
+    }
+}
+
+/// Every finite known score in increasing order.
+priv fn sorted_scores(s: Scores) -> Vec<f32> {
+    let all = [x for x in s.history.view_of()[0..s.known] if x.is_finite()]
+    all.sort_by { a, b => a.cmp(b) }
+    all
+}
+
+priv fn quantile_of_all(s: Scores, level: f64) -> f64 {
+    let all = sorted_scores(s)
+    let rank = conformal_rank(all.len(), level)
+    if all.is_empty() || rank > all.len() { std.f64.INFINITY } else if rank == 0 { std.f64.NEG_INFINITY } else { all[rank - 1].to_f64() }
+}
+
+/// The largest ranked score of a node alone, NaN without one.
+@inline(always)
+priv fn largest_ranked(s: Scores) -> f32 {
+    if s.ranking is .Window { return if s.ranks.len() == 0 { std.f32.NAN } else { s.ranks.largest() } }
+    let all = sorted_scores(s)
+    if all.is_empty() { std.f32.NAN } else { all[all.len() - 1] }
+}
+
+/// The scores of the last `n` known origins, oldest first, NaN where an origin has none.
+@inline(always)
+priv fn recent_scores(s: Scores, n: u64) -> [f32] { s.history.view_of()[window_start(s.known, n)..s.known] }
+
+/// A target that is complete at this origin, and the bound that it had.
+pub struct Outcome {
+    /// Position of its origin among those of the forecasts.
+    pub origin: u64
+    /// NaN in a pool with one state for its nodes: only the errors are theirs.
+    pub score: f64
+    pub threshold: f64
+    /// `1 - alpha` after a miss, `-alpha` after a hit. A method that moves its threshold by a step times this
+    /// error misses a share `alpha` of the time. A censored score counts as the miss that the law expects, and
+    /// a pool with one state gives the weighted mean of its nodes.
+    pub error: f64
+    /// The same for the lower threshold of a pair.
+    pub lower: f64
+    pub lower_error: f64
+    /// The history of the node, how much of it was known at each origin, and the size of the window.
+    priv history: [f32]
+    priv known: [u64]
+    priv last: u64
+    /// What gives the bounds of any threshold, for `Setup.reads_truths`.
+    priv targets: Targets
+    priv knots: [f64]
+}
+
+/// The scores that the method could rank when it gave the threshold, NaN where an origin has none.
+priv fn window_at(s: Outcome) -> [f32] {
+    let to = s.known[s.origin]
+    s.history[window_start(to, s.last)..to]
+}
+
+/// How far the truth was outside the bounds that these thresholds give.
+@inline(always)
+priv fn shortfall_at(s: Outcome, lower: f64, upper: f64) -> f64 {
+    let truth = s.targets.truths[s.origin].to_f64()
+    let (low, high) = bounds_at(s.targets.score, s.targets.quantiles, s.knots, lower, upper)
+    let below = low - truth
+    let above = truth - high
+    (if below > 0.0 { below } else { 0.0 }) + (if above > 0.0 { above } else { 0.0 })
+}
+
+/// Forecasts and truths of one node and column. All are empty for a method that does not read the truths.
+@derive(Copy)
+priv struct Targets {
+    score: Score
+    quantiles: [f64]
+    /// `[O]`, or `[O, Q]` with quantiles.
+    cells: [f32]
+    truths: [f32]
+}
+
+@inline(always)
+priv fn longest(window: Window) -> u64 {
+    match window {
+        .All => std.u64.MAX
+        .Scores { last } | .Origins { last } => last
+    }
+}
+
+/// Scores of a node alone, for a history of `width`.
+priv fn new_scores(setup: Setup, nodes: u64, width: u64) -> Scores {
+    let sorted = setup.window is .All
+    Scores {
+        level: 0.0, ahead: 0, band: 0.0, node: 0, nodes, ranking: if sorted { .All } else { .Window }
+        history: Vec.filled<f32>(width, std.f32.NAN), known: 0, seed_known: []
+        ranks: Ranks.new(if sorted { 0 } else { std.num.min(longest(setup.window), width) }), oldest: 0, stale: false
+        law: no_survival(), candidates: [], above: [], widths: []
+    }
+}
+
+/// With a pair of thresholds, each tail gets half of the misses.
+@inline(always)
+priv fn tail_level(level: f64, pair: bool) -> f64 { if pair { (1.0 + level) / 2.0 } else { level } }
+
+/// Answer for a node from here on, at its level.
+@inline(always)
+priv fn aim(mut s: Scores, node: u64, level: f64, pair: bool) {
+    s.level = tail_level(level, pair)
+    s.band = level
+    s.node = node
+}
+
+/// Forget the scores, and start with those of `node`.
+priv fn restart(mut s: Scores, when: Schedule, node: u64, level: f64, pair: bool) {
+    aim(mut s, node, level, pair)
+    s.ahead = when.delay
+    s.known = 0
+    if when.seeds > 0 || !s.seed_known.is_empty() { s.seed_known = when.seed_known.clone() }
+    s.ranks.clear()
+    s.oldest = 0
+    s.stale = false
+}
+
+/// Move the ranks to the last `window` finite scores among the first `to` of the history.
+@inline(always)
+priv fn slide_finite(mut s: Scores, window: u64, to: u64) {
+    if s.stale { refill_finite(mut s, window) }
+    while s.known < to {
+        let score = s.history[s.known]
+        s.known += 1
+        if !score.is_finite() { continue }
+        if s.ranks.len() < window {
+            s.ranks.insert(score)
+            continue
+        }
+        while !s.history[s.oldest].is_finite() { s.oldest += 1 }
+        s.ranks.replace(s.history[s.oldest], score)
+        s.oldest += 1
+    }
+}
+
+/// Rank the last finite scores again, with the ones that changed.
+@cold
+priv fn refill_finite(mut s: Scores, window: u64) {
+    s.stale = false
+    s.ranks.clear()
+    s.oldest = s.known
+    while s.oldest > 0 && s.ranks.len() < window {
+        s.oldest -= 1
+        if s.history[s.oldest].is_finite() { s.ranks.insert(s.history[s.oldest]) }
+    }
+}
+
+/// Move the ranks to the scores among the last `window` of the first `to` of the history.
+@inline(always)
+priv fn slide_known(mut s: Scores, window: u64, to: u64) {
+    if s.stale { refill_known(mut s, window) }
+    while s.known < to {
+        let score = s.history[s.known]
+        if s.known >= window && !s.history[s.known - window].is_nan() { s.ranks.remove(s.history[s.known - window]) }
+        if !score.is_nan() { s.ranks.insert(score) }
+        s.known += 1
+    }
+}
+
+/// The same for the scores of the last known origins.
+@cold
+priv fn refill_known(mut s: Scores, window: u64) {
+    s.stale = false
+    s.ranks.clear()
+    for j in window_start(s.known, window)..s.known {
+        if !s.history[j].is_nan() { s.ranks.insert(s.history[j]) }
+    }
+}
+
+/// The loop of a method on one node and column, over the origins `from..to`: learn from the targets that are
+/// now complete, then give the next threshold. The origins come in order.
+///
+/// `uppers` has the thresholds `[O]` of all the origins, and `lowers` the lower ones of a `pair`.
+///
+/// Callers give `pair` as a constant: the loop is then compiled once for each value, and `now` stays in registers. A
+/// method that inlines its `setup` also saves the tests on its settings at each origin.
+@inline(always)
+priv fn follow<S, M: Calibrator<S>>(m: M, mut now: S, mut known: Scores, when: Schedule, targets: Targets, from: u64, to: u64, pair: bool, mut tally: Tally, mut lowers: [f32], mut uppers: [f32]) {
+    let setup = m.setup()
+    let seeds = when.seeds
+    let ready = when.known.view_of()[0..to]
+    let alpha = 1.0 - known.level
+    let knots: Vec<f64> = []
+    let history = known.history.view_of()
+    // The method learned from the scores before this one, or they are from the seed.
+    let next = std.num.max(known.known, seeds)
+    for o in from..to {
+        let settled = ready[o]
+        if setup.learns && settled > next {
+            for j in next..settled {
+                let score = history[j]
+                if !score.is_finite() { continue }
+                let at = j - seeds
+                if setup.reads_truths { let _ = load_knots(cell_at(targets, at), mut knots) }
+                let upper = uppers[at]
+                let lower = if pair { lowers[at] } else { std.f32.NEG_INFINITY }
+                m.learn(mut now, Outcome {
+                    origin: at, score: score.to_f64(), threshold: upper.to_f64(), error: (if score > upper { 1.0 } else { 0.0 }) - alpha
+                    lower: lower.to_f64(), lower_error: (if score < lower { 1.0 } else { 0.0 }) - alpha
+                    history, known: when.known, last: longest(setup.window), targets, knots
+                })
+            }
+            next = settled
+        }
+        match setup.window {
+            .All => { known.known = settled }
+            .Scores { last } => slide_finite(mut known, last, settled)
+            .Origins { last } => slide_known(mut known, last, settled)
+        }
+        if pair {
+            let (lower, upper) = m.interval(mut now, known)
+            lowers[o] = lower.to_f32()
+            uppers[o] = upper.to_f32()
+            continue
+        }
+        uppers[o] = m.threshold(mut now, known).to_f32()
+        if !setup.capped { continue }
+        let largest = largest_ranked(known)
+        if largest.is_nan() { continue }
+        tally.issued += 1
+        if uppers[o] == std.f32.INFINITY {
+            tally.capped += 1
+            uppers[o] = largest
+        }
+    }
+}
+
+/// Forecast of the target of origin number `o`.
+priv fn cell_at(t: Targets, o: u64) -> [f32] {
+    let depth = depth_of(t.quantiles)
+    t.cells[o * depth..(o + 1) * depth]
+}
+
+/// Refuse a pair of thresholds.
+priv fn check_single(score: Score) fails { Invalid } {
+    if score is .Asymmetric { fail Invalid { reason: "this method moves one threshold, not a pair" } }
+}
+
+/// Refuse a law.
+priv fn check_alone(law: Option<Law>) fails { Invalid } {
+    if law is .Some(_) { fail Invalid { reason: "this method reads the scores of each node alone, so it takes no law" } }
+}
+
+priv fn check_window(window: u64) fails { Invalid } {
+    if window == 0 { fail Invalid { reason: "the window must be at least 1" } }
+}
+
+priv fn check_step(gamma: f64) fails { Invalid } {
+    if !is_positive(gamma) { fail Invalid { reason: "gamma must be finite and above 0" } }
+}
+
+/// Refuse a score that can fall when the truth grows.
+priv fn check_monotone(score: Score) fails { Invalid } {
+    if !is_monotone(score) { fail Invalid { reason: "this method needs a score that increases with the truth" } }
+}

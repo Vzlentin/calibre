@@ -1,0 +1,323 @@
+// A conformal method from outside of the library, on everything that the loop of the library offers. The
+// thresholds are worked out by hand, from two rules.
+//
+// Without a law, the threshold at a level is the score of rank `ceil(level * (n + 1))` among the `n` scores of the
+// window, and infinite when there is no such rank. An infinite threshold still holds its target: that is a hit.
+//
+// With a law, it is the first score with a mass of at most `1 - level * (n + 1) / n` above it. The mass of a
+// censored score goes to the larger ones. A target from before the first known score teaches nothing.
+namespace cases.new_method
+
+/// Adaptive conformal inference with steps that shrink: it adapts fast at first, then it settles.
+///
+///     alpha(t + 1) = alpha(t) - gamma / t^decay * (miss(t) - alpha)
+///     q(t + 1)     = the quantile of the past scores at the level 1 - alpha(t + 1)
+@derive(Copy)
+priv struct SettlingAci {
+    gamma: f64
+    decay: f64
+    /// Last known origins that count.
+    window: u64
+}
+
+/// What the method remembers of one series.
+@derive(Copy)
+priv struct Memory { alpha: f64, t: f64 }
+
+impl calibre.Calibrator<Memory> for SettlingAci {
+    fn initial_state(m: Self, alpha: f64) -> Memory { Memory { alpha, t: 0.0 } }
+
+    fn threshold(m: Self, mut now: Memory, known: calibre.Scores) -> f64 { known.quantile(1.0 - now.alpha) }
+
+    fn learn(m: Self, mut now: Memory, seen: calibre.Outcome) {
+        now.t += 1.0
+        now.alpha -= m.gamma / std.f64.pow(now.t, m.decay) * seen.error
+    }
+
+    fn setup(m: Self) -> calibre.Setup { calibre.Setup { window: .Origins { last: m.window } } }
+}
+
+/// Every forecast. A sale is this plus its score.
+priv const POINT: f32 = 10.0
+/// Period of the first origin. A seed of 3 errors, from the period 0 on, is complete there.
+priv const FIRST: u64 = 5
+
+/// Scores, and what turns them into thresholds.
+priv struct Run {
+    /// One row per node, one score per origin.
+    scores: Vec<Vec<f32>>
+    /// Node and origin of the sale that is only a lower limit of the demand.
+    sold_out: Option<(u64, u64)>
+    /// Periods from an origin to its target.
+    ahead: u64
+    level: f64
+    method: SettlingAci
+    law: Option<calibre.Law>
+    /// Scores of one node from before the first origin.
+    seed: Vec<f32>
+}
+
+priv fn Run.origins(r: Run) -> Vec<u64> { [FIRST + o for o in 0..r.scores[0].len()] }
+
+priv fn Run.is_sold_out(r: Run, node: u64, o: u64) -> bool { r.sold_out is .Some(at) && at.0 == node && at.1 == o }
+
+/// The sales that give the scores.
+priv fn Run.sales(r: Run) -> calibre.Panel fails { calibre.Invalid } {
+    let count = r.scores.len()
+    let before = FIRST + r.ahead
+    let data: Vec<f32> = []
+    let flags: Vec<bool> = []
+    for node in 0..count {
+        for _ in 0..before {
+            data.push(0.0)
+            flags.push(false)
+        }
+        for o in 0..r.scores[node].len() {
+            data.push(POINT + r.scores[node][o])
+            flags.push(r.is_sold_out(node, o))
+        }
+    }
+    calibre.Panel.complete(["n$node" for node in 0..count], move data)?.with_censored(move flags)?
+}
+
+/// Thresholds of `replay`, one row per node.
+priv fn Run.replayed(r: Run) -> Vec<Vec<f32>> needs { std.tasks.Tasks } fails { calibre.Invalid } {
+    let count = r.scores.len()
+    let forecasts = calibre.Forecasts { points: Vec.filled<f32>(count * r.ahead * r.scores[0].len(), POINT), count, horizon: r.ahead, origins: r.origins() }
+    let seed: Option<calibre.FitErrors> = if r.seed.is_empty() { .None } else {
+        // The same errors at each step: the target only reads the last one.
+        let errors: Vec<f32> = []
+        for _ in 0..r.ahead { errors.append_copy(r.seed) }
+        .Some(calibre.FitErrors.new(move errors, 1, r.ahead, [k for k in 0..r.seed.len()])?)
+    }
+    let bounds = calibre.replay(forecasts, r.method, r.sales()?, target: .Span { first: r.ahead, last: r.ahead }, level: [r.level], seed: move seed, law: r.law.clone())?
+    [bounds.of(node, .Threshold).to_vec() for node in 0..count]
+}
+
+/// Thresholds of a stepper, one row per node. It gets the scores of an origin `early` periods before their
+/// target is complete.
+priv fn Run.stepped(r: Run, early: u64) -> Vec<Vec<f32>> fails { calibre.Invalid } {
+    let count = r.scores.len()
+    let origins = r.origins()
+    let n = origins.len()
+    let seed: Option<calibre.SeedScores> = if r.seed.is_empty() { .None } else {
+        .Some(calibre.SeedScores { scores: r.seed.clone(), censored: Vec.filled<bool>(r.seed.len(), false), origins: [k for k in 0..r.seed.len()] })
+    }
+    let targets = calibre.TargetForecasts { points: Vec.filled<f32>(count * n, POINT), delays: Vec.filled<u64>(count, r.ahead), origins: move origins }
+    let stepper = calibre.CalibratorStepper.new(move targets, r.method, [r.level], .Signed, seed, r.law.clone())?
+    let out: Vec<Vec<f32>> = [[] for _ in 0..count]
+    let given: u64 = 0
+    for o in 0..n {
+        while given < n && given + r.ahead <= o + early {
+            stepper.record(given, 0, [r.scores[node][given] for node in 0..count], [r.is_sold_out(node, given) for node in 0..count])?
+            given += 1
+        }
+        let now = stepper.step()?
+        for node in 0..count { out[node].push(now[node]) }
+    }
+    out
+}
+
+/// One series, whose targets end 2 periods after their origin. The seed only counts in some tests.
+priv fn alone(seed: [f32]) -> Run {
+    Run {
+        scores: [[2.0, 9.0, 8.0, 3.0, 14.0, 1.0, 7.0]], sold_out: .None, ahead: 2, level: 0.6
+        method: SettlingAci { gamma: 0.6, decay: 1.0, window: 3 }, law: .None, seed: seed.to_vec()
+    }
+}
+
+/// The thresholds of `alone` without a seed. A hit adds `0.6 / t * 0.4` to alpha, and a miss takes `0.6 / t * 0.6`.
+///
+///     origin   complete by now   alpha   window   rank   threshold
+///     0, 1     none              0.4     none            inf
+///     2        2, hit            0.64    2        1      2
+///     3        9, hit            0.76    2 9      1      2
+///     4        8, miss at 2      0.64    2 8 9    2      8
+///     5        3, miss at 2      0.55    3 8 9    2      8
+///     6        14, miss at 8     0.478   3 8 14   3      14
+priv const ALONE: [f32; 7] = [std.f32.INFINITY, std.f32.INFINITY, 2.0, 2.0, 8.0, 8.0, 14.0]
+
+priv const SEED: [f32; 3] = [2.0, 7.0, 1.0]
+
+/// The thresholds of `alone` after `SEED`. The seed is in the windows, and it teaches nothing: t is 1 at origin 2.
+///
+///     origin   complete by now   alpha   window   rank   threshold
+///     0, 1     the seed          0.4     1 2 7    3      7
+///     2        2, hit            0.64    1 2 7    2      2
+///     3        9, miss at 7      0.46    1 2 9    3      9
+///     4        8, miss at 2      0.34    2 8 9    3      9
+///     5        3, hit            0.4     3 8 9    3      9
+///     6        14, miss at 9     0.328   3 8 14   3      14
+priv const SEEDED: [f32; 7] = [7.0, 7.0, 2.0, 9.0, 9.0, 9.0, 14.0]
+
+/// The method of the tests below: a hit adds 0.12 to alpha, and a miss takes 0.28.
+priv const STEADY: SettlingAci = SettlingAci { gamma: 0.4, decay: 0.0, window: 3 }
+
+/// Two nodes, whose targets end 1 period after their origin.
+priv fn pair(move law: Option<calibre.Law>) -> Run {
+    Run { scores: [[4.0, 14.0, 3.0, 7.0, 15.0, 1.0], [8.0, 5.0, 2.0, 9.0, 13.0, 12.0]], sold_out: .None, ahead: 1, level: 0.7, method: STEADY, law: move law, seed: [] }
+}
+
+/// One pool for both nodes, and one state for each of them or for the pool.
+priv fn pooled(state: calibre.Scope) -> calibre.Law { calibre.Law { pool: .Some(calibre.Pool { groups: [0, 0], weights: [1.0, 1.0], state }) } }
+
+/// `pair` in one pool with one state, where the 3 of the first node is only a lower limit.
+///
+///     origin   complete by now   mean error   alpha   window            limit of the mass   threshold
+///     0        none                           0.3     none                                  inf
+///     1        4 and 8                        0.3     4 8               below 0             inf
+///     2        14 and 5, hits    -0.3         0.42    4 5 8 14          0.275               8
+///     3        3+ and 2          -0.175       0.49    2 3+ 4 5 8 14     0.405               8
+///     4        7 hit, 9 miss     0.2          0.41    2 3+ 5 7 9 14     0.312               9
+///     5        15 and 13, miss   0.7          0.13    2 3+ 7 9 13 15    below 0             inf
+///
+/// At origin 3, the law has 1/6 at 2 and 5/24 at each of 4, 5, 8 and 14. Of the mass from 3 on, 1/4 is above the
+/// threshold 8, so the 3+ costs 1/4 of a miss. At origin 4, 5/12 is above 7 and 5/24 above 9.
+priv fn sold_out_pair() -> Run { Run { sold_out: .Some((0, 2)), ..pair(.Some(pooled(.Pool))) } }
+
+priv const SOLD_OUT_PAIR: [f32; 6] = [std.f32.INFINITY, std.f32.INFINITY, 8.0, 8.0, 9.0, std.f32.INFINITY]
+
+test "a method learns from each target once it is complete, then gives the next threshold" {
+    provide { std.tasks.PoolTasks } { assert alone([]).replayed()? == [ALONE.to_vec()] }
+}
+
+test "a seed fills the first windows, and teaches the method nothing" {
+    provide { std.tasks.PoolTasks } { assert alone(SEED).replayed()? == [SEEDED.to_vec()] }
+}
+
+test "a pool shares its scores, and one state or a state per node" {
+    let inf = std.f32.INFINITY
+    provide { std.tasks.PoolTasks } {
+        // Each node alone. Before the last origin, 15 and 13 are misses, alpha is 0.1 and 3 scores have no rank 4.
+        assert pair(.None).replayed()? == [[inf, inf, 14.0, 4.0, 14.0, inf], [inf, inf, 8.0, 5.0, 9.0, inf]]
+
+        // Up to origin 4, both nodes hit or miss together: alpha is 0.3, 0.3, 0.42, 0.54 and 0.26. The windows are 4 8,
+        // then 4 5 8 14, 2 3 4 5 8 14 and 2 3 5 7 9 14, with the ranks 3, 3, 4 and 6. Then 15 misses 14, and 13 does not.
+        // One state learns the mean error 0.2: alpha is 0.18, and the rank is 6 in 2 3 7 9 13 15.
+        assert pair(.Some(pooled(.Pool))).replayed()? == [[inf, inf, 8.0, 5.0, 14.0, 15.0], [inf, inf, 8.0, 5.0, 14.0, 15.0]]
+
+        // Two states: alpha is -0.02 for the first node, and 0.38 with the rank 5 for the second one.
+        assert pair(.Some(pooled(.Node))).replayed()? == [[inf, inf, 8.0, 5.0, 14.0, inf], [inf, inf, 8.0, 5.0, 14.0, 13.0]]
+    }
+}
+
+test "a sale that ran out of stock raises the thresholds of a law" {
+    let inf = std.f32.INFINITY
+    let run = Run { scores: [[8.0, 11.0, 10.0, 2.0, 1.0, 3.0]], sold_out: .Some((0, 3)), ..pair(.Some(calibre.Law {})) }
+    provide { std.tasks.PoolTasks } {
+        // At origin 4, the window is 2+ 10 11 and the mass of the 2 goes to 10 and 11. Half of it is above the
+        // threshold 10, so the 2+ costs half a miss: alpha goes from 0.54 to 0.46, and at most 0.28 can be above.
+        // At origin 5, a hit makes alpha 0.58. The law has 1/3 at 1 and 2/3 at 10, and at most 0.44 can be above.
+        assert run.replayed()? == [[inf, inf, 11.0, 10.0, 11.0, 10.0]]
+
+        // The 2 counts as it is. Alpha is 0.66 with the rank 2 in 2 10 11, then 0.78 with the rank 1 in 1 2 10.
+        let observed = Run { law: .Some(calibre.Law { censoring: .AsObserved }), ..run.clone() }
+        assert observed.replayed()? == [[inf, inf, 11.0, 10.0, 10.0, 1.0]]
+
+        // Without a law, the first origin is a hit too. Alpha is 0.42, 0.54, 0.66, 0.78 and 0.9 from origin 1 on.
+        assert Run { law: .None, ..run.clone() }.replayed()? == [[inf, inf, 11.0, 10.0, 2.0, 1.0]]
+    }
+}
+
+test "a stepper gives the thresholds of a replay, and a score that comes early waits for its target" {
+    provide { std.tasks.PoolTasks } {
+        assert sold_out_pair().replayed()? == [SOLD_OUT_PAIR.to_vec(), SOLD_OUT_PAIR.to_vec()]
+    }
+    // Just in time, then one period early, then all of them before the first step.
+    for early in [0u64, 1, 9] {
+        assert alone([]).stepped(early)? == [ALONE.to_vec()]
+        assert alone(SEED).stepped(early)? == [SEEDED.to_vec()]
+        assert sold_out_pair().stepped(early)? == [SOLD_OUT_PAIR.to_vec(), SOLD_OUT_PAIR.to_vec()]
+    }
+}
+
+/// Orders of a shop that starts with 4 units, and gets each order before the sales of its period.
+priv fn orders_with(move law: Option<calibre.Law>) -> Vec<f32> needs { std.tasks.Tasks } fails { calibre.Invalid } {
+    let demand: [f32] = [8.0, 7.0, 6.0, 13.0, 5.0, 16.0]
+    let forecasts = calibre.Forecasts { points: Vec.filled<f32>(demand.len(), POINT), count: 1, horizon: 1, origins: [o for o in 0..demand.len()] }
+    let done = calibre.rollout_closed_loop(
+        calibre.InventoryState.new([4.0], [], 0)?, calibre.Policy.new(.OrderUpTo, 0, 1, .None, false, 1)?, forecasts, STEADY, demand, 0.2, 1.0,
+        level: [0.7], law: move law,
+    )?
+    done.rollout.orders.clone()
+}
+
+test "a closed loop orders up to the bounds of the method" {
+    // An order fills the stock up to the forecast 10 plus the threshold, or up to 10 when that is infinite. The scores
+    // are -2, -3, -4 and -3: the 13 units of period 3 meet a stock of 7, so the last one is only a lower limit.
+    //
+    //     period            0     1     2    3    4    5
+    //     threshold         inf   inf   -2   -3   -4   -5
+    //     with a law        inf   inf   -2   -3   inf  -4
+    //     stock before      4     2     3    2    0    1, or 5 with a law
+    provide { std.tasks.PoolTasks } {
+        // Alpha is 0.42, 0.54, 0.66, 0.78 and 0.9 from period 1 on: nothing misses, because the bound limits the sales.
+        assert orders_with(.None)? == [6.0, 8.0, 5.0, 5.0, 6.0, 4.0]
+
+        // In period 4, the law has 1/3 at -4, 1/3 at -3 and 1/3 above every score. The -3+ costs half a miss: alpha is 0.46,
+        // and at most 0.28 can be above the threshold. In period 5, alpha is 0.58, and 1/3 above -4 is below 0.44.
+        assert orders_with(.Some(calibre.Law {}))? == [6.0, 8.0, 5.0, 5.0, 10.0, 1.0]
+    }
+}
+
+/// True when `replay` takes the method, and true when a stepper does.
+priv fn takes<S, M: calibre.Calibrator<S>>(move method: M, law: Option<calibre.Law>) -> (bool, bool) needs { std.tasks.Tasks } fails { calibre.Invalid } {
+    let sales = pair(.None).sales()?
+    let forecasts = calibre.Forecasts { points: Vec.filled<f32>(12, POINT), count: 2, horizon: 1, origins: pair(.None).origins() }
+    let in_replay = (try calibre.replay(forecasts, method, sales, target: .Step, level: [0.7], law: law.clone())).is_ok()
+    let targets = calibre.TargetForecasts { points: Vec.filled<f32>(12, POINT), delays: [1, 1], origins: pair(.None).origins() }
+    let in_steps = (try calibre.CalibratorStepper.new(move targets, move method, [0.7], .Signed, .None, law.clone())).is_ok()
+    (in_replay, in_steps)
+}
+
+test "a law is refused for the methods that the Python calibre never runs on one" {
+    provide { std.tasks.PoolTasks } {
+        for law in [calibre.Law {}, pooled(.Pool)] {
+            assert takes(STEADY, .Some(law.clone()))? == (true, true)
+            assert takes(calibre.DtAci {}, .Some(law.clone()))? == (false, false)
+            assert takes(calibre.ConformalPid {}, .Some(law.clone()))? == (false, false)
+            assert takes(calibre.QuantileTracker { lr: 1.0 }, .Some(law.clone()))? == (false, false)
+        }
+        // The law is the reason: alone, they run.
+        assert takes(calibre.DtAci {}, .None)? == (true, true)
+        assert takes(calibre.ConformalPid {}, .None)? == (true, true)
+        assert takes(calibre.QuantileTracker { lr: 1.0 }, .None)? == (true, true)
+    }
+}
+
+/// A threshold that never moves, and what it asks of the library.
+@derive(Copy)
+priv struct Fixed { reads_truths: bool = false, target_risk: Option<f64> = .None }
+
+impl calibre.Calibrator<()> for Fixed {
+    fn initial_state(m: Self, alpha: f64) -> () {}
+    fn threshold(m: Self, mut now: (), known: calibre.Scores) -> f64 { 3.0 }
+    fn setup(m: Self) -> calibre.Setup { calibre.Setup { reads_truths: m.reads_truths, target_risk: m.target_risk } }
+}
+
+/// True when a closed loop takes the method.
+priv fn takes_orders(method: Fixed) -> bool needs { std.tasks.Tasks } fails { calibre.Invalid } {
+    let demand: [f32] = [8.0, 7.0, 6.0]
+    let forecasts = calibre.Forecasts { points: Vec.filled<f32>(3, POINT), count: 1, horizon: 1, origins: [0, 1, 2] }
+    let stock = calibre.InventoryState.new([4.0], [], 0)?
+    let policy = calibre.Policy.new(.OrderUpTo, 0, 1, .None, false, 1)?
+    (try calibre.rollout_closed_loop(stock, policy, forecasts, method, demand, 0.2, 1.0, level: [0.7])).is_ok()
+}
+
+test "a method that reads the truths runs in a replay, and never one origin at a time" {
+    provide { std.tasks.PoolTasks } {
+        assert takes(Fixed {}, .None)? == (true, true)
+        assert takes_orders(Fixed {})?
+        assert takes(Fixed { reads_truths: true }, .None)? == (true, false)
+        assert !takes_orders(Fixed { reads_truths: true })?
+    }
+}
+
+test "a target risk is strictly between 0 and 1" {
+    provide { std.tasks.PoolTasks } {
+        assert takes(Fixed { target_risk: .Some(0.5) }, .None)? == (true, true)
+        for risk in [7.0f64, 1.0, 0.0, -0.5, std.f64.NAN] {
+            assert takes(Fixed { target_risk: .Some(risk) }, .None)? == (false, false)
+        }
+    }
+}

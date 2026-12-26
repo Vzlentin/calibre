@@ -1,10 +1,9 @@
-// Settings of the calibrators for censored sales.
 namespace calibre
 
-/// How a score counts when a stockout makes the sales a lower limit of the demand.
+/// How a score counts when its truth is censored, and so only a lower limit.
 @derive(Copy, Eq)
 pub enum Censoring {
-    /// The score is a lower limit too, and the law spreads its mass over the larger scores.
+    /// The score is a lower limit too: its mass goes to the larger scores, as Kaplan and Meier do.
     KaplanMeier,
     /// The score counts as it is.
     AsObserved,
@@ -22,28 +21,29 @@ pub enum Scale {
     Residual { window: u64, floor: f64 },
 }
 
-/// Who shares the state that an online method moves.
-@derive(Copy, Eq)
-pub enum Scope { Pool, Node }
-
-/// Nodes with the same label share their scores. Both vectors have one value per node.
+/// Nodes with the same label share their scores.
 pub struct Pool {
+    /// One label per node.
     pub groups: Vec<u32>
-    pub weights: Vec<f64>
+    /// One weight per node, or none when the scores of all the nodes count alike.
+    pub weights: Vec<f64> = []
+    /// Who has what the method remembers: the pool, or each node.
     pub state: Scope = .Pool
 }
 
-/// The Kaplan-Meier law of the scaled scores of the last `window` known origins. An origin with a
-/// missing score counts too.
+/// Who shares scores, in which unit, and what a censored score says: an option of `replay`, of
+/// `CalibratorStepper.new` and of `rollout_closed_loop`, next to any method.
+///
+/// `known.quantile` then reads the weighted law of the scaled scores. Without a `Law`, each node is alone, and
+/// each score counts as it is.
 pub struct Law {
-    pub window: u64
     pub scale: Scale = .Unit
     /// `.None` gives each node its own law.
     pub pool: Option<Pool> = .None
     pub censoring: Censoring = .KaplanMeier
 }
 
-/// Cost, from 0 to 1, of a truth outside its bounds.
+/// What a truth outside its bounds costs, from 0 to 1.
 @derive(Copy)
 pub enum Loss {
     /// 1 for each miss.
@@ -55,8 +55,8 @@ pub enum Loss {
 }
 
 /// Cost of a truth at this distance outside its bounds.
-@inline
-pub fn Loss.cost(l: Loss, shortfall: f64) -> f64 {
+@inline(always)
+priv fn cost_of(l: Loss, shortfall: f64) -> f64 {
     if !(shortfall > 0.0) { return 0.0 }
     match l {
         .Miss => 1.0
@@ -67,10 +67,6 @@ pub fn Loss.cost(l: Loss, shortfall: f64) -> f64 {
 
 /// True for a finite number above 0.
 priv fn is_positive(x: f64) -> bool { x.is_finite() && x > 0.0 }
-
-priv fn check_window(window: u64) fails { Invalid } {
-    if window == 0 { fail Invalid { reason: "the window must be at least 1" } }
-}
 
 /// Refuse the labels of a pool that are not one per node.
 priv fn check_labels(labels: [u32], count: u64) fails { Invalid } {
@@ -87,11 +83,7 @@ priv fn check_per_node(values: [f64], count: u64) fails { Invalid } {
 
 /// Refuse a law that does not fit `count` nodes or the score.
 priv fn check_law(law: Law, count: u64, score: Score) fails { Invalid } {
-    check_window(law.window)?
-    check_single(score)?
-    if law.censoring is .KaplanMeier && !is_monotone(score) {
-        fail Invalid { reason: "a censored sale is no limit of this score" }
-    }
+    if law.censoring is .KaplanMeier && !is_monotone(score) { fail Invalid { reason: "a censored truth is no limit of this score" } }
     let valid = match law.scale {
         .Unit => true
         .Forecast { power, floor } => power.is_finite() && power >= 0.0 && is_positive(floor)
@@ -100,7 +92,7 @@ priv fn check_law(law: Law, count: u64, score: Score) fails { Invalid } {
     if !valid { fail Invalid { reason: "a scale needs a floor above 0, a power of at least 0 and a window of at least 1" } }
     if law.pool is .Some(pool) {
         check_labels(pool.groups, count)?
-        check_per_node(pool.weights, count)?
+        if !pool.weights.is_empty() { check_per_node(pool.weights, count)? }
     }
 }
 
@@ -112,3 +104,17 @@ priv fn check_loss(loss: Loss) fails { Invalid } {
     }
     if !valid { fail Invalid { reason: "the rate or the scale of a loss must be finite and above 0" } }
 }
+
+priv fn check_risk(risk: f64) fails { Invalid } {
+    if !(risk > 0.0 && risk < 1.0) { fail Invalid { reason: "the target risk must be strictly between 0 and 1" } }
+}
+
+/// The law that a method reads, `.None` when it ranks the scores of each node alone.
+priv fn law_of(setup: Setup, law: Option<Law>) -> Option<Law> {
+    if law is .Some(given) { return .Some(given.clone()) }
+    let needed = setup.on_law || !(setup.loss is .Miss) || setup.target_risk.is_some() || setup.candidates > 0
+    if needed { .Some(Law { censoring: .AsObserved }) } else { .None }
+}
+
+/// How a method finds a quantile on a law.
+priv fn ranking_on(setup: Setup, law: Law) -> Ranking { if setup.by_rank && law.censoring is .AsObserved { .Pool } else { .Law } }

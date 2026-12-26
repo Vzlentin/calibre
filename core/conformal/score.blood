@@ -2,6 +2,26 @@
 // unit of the truth.
 namespace calibre
 
+/// How far a truth is from its forecast, and the bounds that a threshold gives.
+///
+/// The last three need quantile forecasts. The curve goes through the quantiles of a forecast in
+/// straight lines, and it goes on past both ends.
+@derive(Copy, Eq)
+pub enum Score {
+    /// `truth - point`: an upper bound only.
+    Signed,
+    /// `|truth - point|`: a symmetric band.
+    Absolute,
+    /// `truth - point`, with a threshold for each side of the band. Each tail gets half of the misses.
+    Asymmetric,
+    /// Distance above the upper quantile or below the lower one: both move out by the threshold.
+    Cqr,
+    /// Probability of the truth on the curve: an upper bound only.
+    UpperQuantiles,
+    /// Probability of the central band of the curve that reaches the truth.
+    NestedQuantiles,
+}
+
 /// Smallest slope of the two ends of a quantile curve, so that the curve increases.
 priv const LEAST_SLOPE: f64 = 1e-6
 
@@ -13,7 +33,7 @@ priv fn on_curve(score: Score) -> bool { score is .UpperQuantiles | .NestedQuant
 
 /// True for a score that never decreases when the truth increases. A censored truth is then a lower
 /// limit of the score too.
-priv fn is_monotone(score: Score) -> bool { score is .Signed | .UpperQuantiles }
+priv fn is_monotone(score: Score) -> bool { score is .Signed | .Asymmetric | .UpperQuantiles }
 
 /// Refuse quantile levels that do not fit the score. Only a score on quantiles has some.
 priv fn check_quantiles(quantiles: [f64], score: Score) fails { Invalid } {
@@ -100,5 +120,17 @@ priv fn score_row(score: Score, quantiles: [f64], cells: [f32], truths: [f32], m
                 out[o] = if known { curve_score(score, knots, quantiles, truths[o].to_f64()).to_f32() } else { std.f32.NAN }
             }
         }
+    }
+}
+
+/// Bounds of one forecast in float64. `knots` has its point, or its quantiles in increasing order.
+@inline(always)
+priv fn bounds_at(score: Score, quantiles: [f64], knots: [f64], lower: f64, upper: f64) -> (f64, f64) {
+    match score {
+        .Signed => (std.f64.NEG_INFINITY, knots[0] + upper)
+        .Absolute => (knots[0] - upper, knots[0] + upper)
+        .Asymmetric => (knots[0] + lower, knots[0] + upper)
+        .Cqr => (knots[0] - upper, knots[1] + upper)
+        .UpperQuantiles | .NestedQuantiles => curve_bounds(score, knots, quantiles, upper)
     }
 }

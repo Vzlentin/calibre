@@ -19,15 +19,16 @@ pub enum TreeRows {
     Given { rows: Vec<u32> },
 }
 
-/// Settings of the forest. The defaults are those of the Python calibre.
-pub struct Forest {
+/// The shortest interval again, as `EnbPi`, with the weights that a quantile forest gives to the last errors. It fits a
+/// forest per node and origin, so it is slow on many nodes. It needs `Score.Asymmetric`, and it runs in `replay` only.
+pub struct Spci {
     /// Last finite errors that count.
     pub window: u64
     /// Errors that forecast the next one.
     pub lags: u64
     /// Fewest training rows for a finite interval.
     pub min_train: u64 = 20
-    /// Splits of the miss rate between the two tails.
+    /// Splits of the miss rate between the two tails that compete.
     pub grid: u64 = 21
     pub trees: u64 = 100
     /// `.None` has no limit.
@@ -37,7 +38,45 @@ pub struct Forest {
     pub rows: TreeRows = .Drawn { seed: 0 }
 }
 
-priv fn check_forest(f: Forest, score: Score) fails { Invalid } {
+/// The last interval, and what gave it.
+priv struct Grown {
+    lower: f64
+    upper: f64
+    /// Known scores of the last interval.
+    known: u64
+    /// How many scores were known at the origin of each score of the history.
+    ready: Vec<u64>
+}
+
+impl Calibrator<Grown> for Spci {
+    fn initial_state(m: Self, alpha: f64) -> Grown { Grown { lower: std.f64.NEG_INFINITY, upper: std.f64.INFINITY, known: std.u64.MAX, ready: [] } }
+
+    fn threshold(m: Self, mut now: Grown, known: Scores) -> f64 { m.interval(mut now, known).1 }
+
+    fn interval(m: Self, mut now: Grown, known: Scores) -> (f64, f64) {
+        if now.ready.is_empty() { now.ready.append_copy(known.seed_known) }
+        now.ready.push(known.known)
+        // It grows again only when a new score is known.
+        if now.known != known.known {
+            now.known = known.known
+            let training = training_of(known.history, known.known, m.window, m.lags, now.ready)
+            let (lower, upper) = if training.targets.len() < m.min_train { (std.f64.NEG_INFINITY, std.f64.INFINITY) } else { forest_interval(training, m, known.band) }
+            now.lower = lower
+            now.upper = upper
+        }
+        (now.lower, now.upper)
+    }
+
+    fn check(m: Self, levels: [f64], score: Score, law: Option<Law>) -> () fails { Invalid } {
+        check_alone(law)?
+        check_forest(m, score)?
+    }
+
+    @inline(always)
+    fn setup(m: Self) -> Setup { Setup { learns: false, steps: false } }
+}
+
+priv fn check_forest(f: Spci, score: Score) fails { Invalid } {
     check_shortest(f.grid, score)?
     if f.lags == 0 || f.min_train == 0 || f.lags >= f.window || f.min_train > f.window - f.lags {
         fail Invalid { reason: "a forest needs a lag, a training row, and a window that holds both" }
@@ -68,8 +107,8 @@ priv struct Training {
 priv fn feature_at(t: Training, end: u64, lag: u64) -> f32 { t.errors[end - t.lags + lag] }
 
 /// The rows of a history whose first `known` scores are known: the errors that were known at the origin
-/// of an error forecast it.
-priv fn training_of(scores: [f32], known: u64, window: u64, lags: u64, when: Schedule) -> Training {
+/// of an error forecast it. `ready` counts them.
+priv fn training_of(scores: [f32], known: u64, window: u64, lags: u64, ready: [u64]) -> Training {
     let kept: Vec<u64> = []
     let j = known
     while j > 0 && kept.len() < window {
@@ -80,8 +119,7 @@ priv fn training_of(scores: [f32], known: u64, window: u64, lags: u64, when: Sch
     let out = Training { errors: [scores[j] for j in kept], ends: [], targets: [], lags }
     let end: u64 = 0
     for j in kept {
-        let ready = if j < when.seeds { when.seed_known[j] } else { when.known[j - when.seeds] }
-        while end < kept.len() && kept[end] < ready { end += 1 }
+        while end < kept.len() && kept[end] < ready[j] { end += 1 }
         if end >= lags {
             out.ends.push(end)
             out.targets.push(scores[j].to_f64())
@@ -138,7 +176,7 @@ priv fn best_split(t: Training, draws: [f64], drawn: Vec<u64>, whole: Moments, m
 
 /// Keep in `held` the training rows that share the leaf of the last errors. `draws` counts each row in
 /// the training set of the tree.
-priv fn keep_leaf(t: Training, f: Forest, draws: [f64], mut held: Vec<u64>) {
+priv fn keep_leaf(t: Training, f: Spci, draws: [f64], mut held: Vec<u64>) {
     let last = t.errors.len()
     let total: f64 = 0.0
     let impurity: f64 = 0.0
@@ -164,7 +202,7 @@ priv fn keep_leaf(t: Training, f: Forest, draws: [f64], mut held: Vec<u64>) {
 }
 
 /// Count the draws of each of the `size` training rows of a tree.
-priv fn draw_rows(f: Forest, tree: u64, size: u64, mut draws: Vec<f64>) {
+priv fn draw_rows(f: Spci, tree: u64, size: u64, mut draws: Vec<f64>) {
     draws.clear()
     for _ in 0..size { draws.push(if f.rows is .Every { 1.0 } else { 0.0 }) }
     match f.rows {
@@ -187,7 +225,7 @@ priv fn draw_rows(f: Forest, tree: u64, size: u64, mut draws: Vec<f64>) {
 priv struct Mass { score: f64, weight: f64 }
 
 /// Shortest interval of the targets, weighted by how often they share the leaf of the last errors.
-priv fn forest_interval(t: Training, f: Forest, level: f64) -> (f32, f32) {
+priv fn forest_interval(t: Training, f: Spci, level: f64) -> (f64, f64) {
     let size = t.targets.len()
     let shares = Vec.filled<f64>(size, 0.0)
     let trees = if f.rows is .Every { 1 } else { f.trees }
@@ -211,28 +249,18 @@ priv fn forest_interval(t: Training, f: Forest, level: f64) -> (f32, f32) {
         if x.weight != law[0].weight { equal = false }
     }
     // Equal weights are a count, which has no rounding.
-    if equal { return shortest(level, f.grid) { q => law[empirical_rank(count, q) - 1].score } }
+    if equal { return shortest(level, f.grid) { low, high => (law[empirical_rank(count, low) - 1].score, law[empirical_rank(count, high) - 1].score) } }
     let sum: f64 = 0.0
     let below: Vec<f64> = []
     for x in law {
         sum += x.weight / largest
         below.push(sum)
     }
-    shortest(level, f.grid) { q => law[std.num.min(std.slice.partition_point(below) { mass => mass / sum < q }, count - 1)].score }
+    shortest(level, f.grid) { low, high => (score_at(law, below, low), score_at(law, below, high)) }
 }
 
-/// Interval of the forest at every origin. It grows again only when a new score is known.
-priv fn replay_forest(s: Solo, f: Forest, when: Schedule, mut out: [f32]) {
-    let n = when.known.len()
-    for o in 0..n {
-        if o > 0 && when.known[o] == when.known[o - 1] {
-            out[o] = out[o - 1]
-            out[n + o] = out[n + o - 1]
-            continue
-        }
-        let training = training_of(s.scores, when.known[o], f.window, f.lags, when)
-        let (lower, upper) = if training.targets.len() < f.min_train { (std.f32.NEG_INFINITY, std.f32.INFINITY) } else { forest_interval(training, f, s.level) }
-        out[o] = lower
-        out[n + o] = upper
-    }
+/// Score where the masses `below` reach a share `q` of their total.
+priv fn score_at(law: [Mass], below: [f64], q: f64) -> f64 {
+    let sum = below[below.len() - 1]
+    law[std.num.min(std.slice.partition_point(below) { mass => mass / sum < q }, law.len() - 1)].score
 }

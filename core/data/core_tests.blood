@@ -21,34 +21,34 @@ priv fn flat() -> Forecasts {
     Forecasts { points: Vec.filled<f32>(2 * 4 * 31, 4.0), count: 2, horizon: 4, origins: [o for o in 5..36u64] }
 }
 
-/// Each method for censored sales, with the same law of the scores.
-priv fn censored_methods(law: Law) -> Vec<Calibrator> {
+/// Each method for censored sales, with the same window and law of the scores.
+priv fn censored_methods(window: u64, law: Law) -> Vec<Listed> {
     [
-        .Censored { law: law.clone(), method: .KmSplit { cap: false } },
-        .Censored { law: law.clone(), method: .KmAdaptive { gamma: 0.2, cap: false } },
-        .Censored { law: law.clone(), method: .Risk { loss: .Miss, gamma: 0.2, target_risk: .None } },
-        bellman(law, [1.0, 1.0]),
+        on(law, .RollingSplit(RollingSplit { window })),
+        on(law, .Aci(Aci { gamma: 0.2, window })),
+        on(law, .OnlineRiskControl(OnlineRiskControl { gamma: 0.2, window })),
+        bellman(window, law, [1.0, 1.0]),
     ]
 }
 
-priv fn bellman(law: Law, cost_weights: [f64]) -> Calibrator {
-    .Censored { law: law.clone(), method: .Bellman { gamma: 0.5, lookahead: 2, grid: 9, lambda_init: 1.0, lambda_max: 20.0, cost_weights: cost_weights.to_vec() } }
+priv fn bellman(window: u64, law: Law, cost_weights: [f64]) -> Listed {
+    on(law, .Bci(Bci { window, lookahead: 2, grid: 9, cost_weights: cost_weights.to_vec() }))
 }
 
 /// Bellman conformal inference with these settings of the plan.
-priv fn planner(lookahead: u64, grid: u64, lambda_init: f64, lambda_max: f64) -> Calibrator {
-    .Censored { law: Law { window: 6 }, method: .Bellman { gamma: 0.5, lookahead, grid, lambda_init, lambda_max, cost_weights: [1.0, 1.0] } }
+priv fn planner(lookahead: u64, grid: u64, lambda_init: f64, lambda_max: f64) -> Listed {
+    on(Law {}, .Bci(Bci { window: 6, lookahead, grid, lambda_init, lambda_max }))
 }
 
 /// Online risk control with this loss and this target risk.
-priv fn risk(loss: Loss, target_risk: Option<f64>) -> Calibrator {
-    .Censored { law: Law { window: 6 }, method: .Risk { loss, gamma: 0.2, target_risk } }
+priv fn risk(loss: Loss, target_risk: Option<f64>) -> Listed {
+    on(Law {}, .OnlineRiskControl(OnlineRiskControl { loss, gamma: 0.2, window: 6, target_risk }))
 }
 
 /// True when `replay` takes these settings for the two nodes of `pair`.
-priv fn accepted(target: Target, levels: [f64], score: Score, method: Calibrator) -> bool needs { std.tasks.Tasks } fails { Invalid } {
+priv fn accepted(target: Target, levels: [f64], score: Score, method: Listed) -> bool needs { std.tasks.Tasks } fails { Invalid } {
     let truth = pair(40)?
-    (try replay(flat(), truth, target, levels, score, method)).is_ok()
+    (try replay_listed(flat(), method, truth, target, levels, score)).is_ok()
 }
 
 test "the sliding window holds the scores of a fresh sort" (seed: u64) {
@@ -166,21 +166,20 @@ test "a node sums the forecasts it has" {
 
 test "a bound never reads a target that is not complete" {
     provide { std.tasks.PoolTasks } {
-        let alone = Law { window: 6 }
-        let pooled = Law { window: 6, scale: .Residual { window: 4, floor: 1.0 }, pool: .Some(Pool { groups: [7, 7], weights: [1.0, 2.0] }) }
-        let methods: Vec<Calibrator> = [.Split { window: 6 }, .Adaptive { gamma: 0.2, window: 6 }]
-        methods.append_move(censored_methods(alone))
+        let pooled = Law { scale: .Residual { window: 4, floor: 1.0 }, pool: .Some(Pool { groups: [7, 7], weights: [1.0, 2.0] }) }
+        let methods: Vec<Listed> = [split(6), aci(0.2, 6)]
+        methods.append_move(censored_methods(6, Law {}))
         let first_pooled = methods.len()
-        methods.append_move(censored_methods(pooled))
+        methods.append_move(censored_methods(6, pooled))
         let f = flat()
         let n = f.origins.len()
         let span = Target.Span { first: 1, last: 3, columns: 2 }
         let whole = pair(40)?
         for m in 0..methods.len() {
-            let x = replay(f, whole, span, [0.6, 0.6], .Signed, methods[m])?
+            let x = replay_listed(f, methods[m], whole, span, [0.6, 0.6], .Signed)?
             let reacts: Vec<bool> = [false, false]
             for cut in 12..=30u64 {
-                let y = replay(f, pair(cut)?, span, [0.6, 0.6], .Signed, methods[m])?
+                let y = replay_listed(f, methods[m], pair(cut)?, span, [0.6, 0.6], .Signed)?
                 for node in 0..2u64 {
                     for i in 0..2 * n {
                         let same = x.of(node, .Upper)[i] == y.of(node, .Upper)[i]
@@ -202,9 +201,8 @@ test "the plain split and the adaptive method use the level of each node" {
         // ranks 3 and 4. The small gamma does not move a rank.
         let truth = full([0.0, 1.0, 2.0, 3.0, 4.0, 0.0, 1.0, 2.0, 3.0, 4.0], 2)?
         let f = Forecasts { points: Vec.filled<f32>(10, 0.0), count: 2, horizon: 1, origins: [0, 1, 2, 3, 4] }
-        let methods: Vec<Calibrator> = [.Split { window: 6 }, .Adaptive { gamma: 0.01, window: 6 }]
-        for method in methods {
-            let bounds = replay(f, truth, .Step, [0.5, 0.75], .Signed, method)?
+        for method in [split(6), aci(0.01, 6)] {
+            let bounds = replay_listed(f, method, truth, .Step, [0.5, 0.75], .Signed)?
             assert bounds.of(0, .Threshold)[4] == 3.0
             assert bounds.of(1, .Threshold)[4] == 4.0
         }
@@ -218,7 +216,7 @@ test "a replay reads the flags of a series that starts after the first period" {
         let flags: Vec<bool> = [i == 2 for i in 0..10u64]
         let truth = Panel.new(named(2), 6, move values, [0, 4, 10], [2, 0])?.with_censored(move flags)?
         let f = Forecasts { points: Vec.filled<f32>(10, 0.0), count: 2, horizon: 1, origins: [1, 2, 3, 4, 5] }
-        let bounds = replay(f, truth, .Step, [0.5, 0.5], .Signed, .Censored { law: Law { window: 6 }, method: .KmSplit { cap: false } })?
+        let bounds = replay(f, RollingSplit { window: 6 }, truth, target: .Step, level: [0.5, 0.5], law: .Some(Law {}))?
         // The mass of the censored 3 goes to the 4. Without that flag, the threshold is 3.
         assert bounds.of(0, .Threshold)[4] == 4.0
     }
@@ -228,28 +226,28 @@ test "a replay refuses settings that do not fit the forecasts or the score" {
     provide { std.tasks.PoolTasks } {
         let span = Target.Span { first: 1, last: 3 }
         let levels: Vec<f64> = [0.6, 0.8]
-        let split = Calibrator.Split { window: 6 }
-        assert accepted(.Span { first: 1, last: 3, columns: 2 }, levels, .Signed, split)?
+        assert accepted(.Span { first: 1, last: 3, columns: 2 }, levels, .Signed, split(6))?
         // The last column covers steps 3 to 5, and the horizon is 4.
-        assert !accepted(.Span { first: 1, last: 3, columns: 3 }, levels, .Signed, split)?
-        assert !accepted(span, [0.6], .Signed, split)?
-        assert !accepted(span, [0.6, 0.8, 0.9], .Signed, split)?
-        let law = Law { window: 6 }
-        for method in censored_methods(law) {
+        assert !accepted(.Span { first: 1, last: 3, columns: 3 }, levels, .Signed, split(6))?
+        // One level for all the nodes, or one per node.
+        assert accepted(span, [0.6], .Signed, split(6))?
+        assert !accepted(span, [], .Signed, split(6))?
+        assert !accepted(span, [0.6, 0.8, 0.9], .Signed, split(6))?
+        for method in censored_methods(6, Law {}) {
             assert accepted(span, levels, .Signed, method)?
             // More demand than sales can lower `|truth - point|`, so a censored score is no limit.
             assert !accepted(span, levels, .Absolute, method)?
         }
-        assert accepted(span, levels, .Absolute, bellman(Law { window: 6, censoring: .AsObserved }, [1.0, 1.0]))?
-        assert !accepted(span, levels, .Absolute, .Censored { law: Law { window: 6, censoring: .AsObserved }, method: .KmAdaptive { gamma: 0.2, cap: false } })?
-        assert !accepted(span, levels, .Signed, bellman(law, [1.0]))?
-        for method in censored_methods(Law { window: 6, pool: .Some(Pool { groups: [0, 0], weights: [1.0, 2.0] }) }) {
+        assert accepted(span, levels, .Absolute, bellman(6, Law { censoring: .AsObserved }, [1.0, 1.0]))?
+        assert !accepted(span, levels, .Absolute, on(Law { censoring: .AsObserved }, .Aci(Aci { gamma: 0.2, window: 6 })))?
+        assert !accepted(span, levels, .Signed, bellman(6, Law {}, [1.0]))?
+        for method in censored_methods(6, Law { pool: .Some(Pool { groups: [0, 0], weights: [1.0, 2.0] }) }) {
             assert accepted(span, levels, .Signed, method)?
         }
-        for method in censored_methods(Law { window: 6, pool: .Some(Pool { groups: [0], weights: [1.0, 2.0] }) }) {
+        for method in censored_methods(6, Law { pool: .Some(Pool { groups: [0], weights: [1.0, 2.0] }) }) {
             assert !accepted(span, levels, .Signed, method)?
         }
-        for method in censored_methods(Law { window: 6, pool: .Some(Pool { groups: [0, 0], weights: [1.0] }) }) {
+        for method in censored_methods(6, Law { pool: .Some(Pool { groups: [0, 0], weights: [1.0] }) }) {
             assert !accepted(span, levels, .Signed, method)?
         }
     }
@@ -259,40 +257,40 @@ test "a replay refuses parameters outside their range" {
     provide { std.tasks.PoolTasks } {
         let span = Target.Span { first: 1, last: 3 }
         let levels: Vec<f64> = [0.6, 0.8]
-        assert !accepted(.Span { first: 1, last: 3, columns: 0 }, levels, .Signed, .Split { window: 6 })?
-        assert !accepted(.Span { first: 0, last: 3 }, levels, .Signed, .Split { window: 6 })?
-        assert !accepted(.Span { first: 3, last: 2 }, levels, .Signed, .Split { window: 6 })?
-        assert !accepted(.Span { first: 1, last: 5 }, levels, .Signed, .Split { window: 6 })?
-        for level in [0.0f64, 1.0, std.f64.NAN] { assert !accepted(span, [0.6, level], .Signed, .Split { window: 6 })? }
+        assert !accepted(.Span { first: 1, last: 3, columns: 0 }, levels, .Signed, split(6))?
+        assert !accepted(.Span { first: 0, last: 3 }, levels, .Signed, split(6))?
+        assert !accepted(.Span { first: 3, last: 2 }, levels, .Signed, split(6))?
+        assert !accepted(.Span { first: 1, last: 5 }, levels, .Signed, split(6))?
+        for level in [0.0f64, 1.0, std.f64.NAN] { assert !accepted(span, [0.6, level], .Signed, split(6))? }
 
-        let law = Law { window: 6 }
         // The methods at the limits of their range.
-        let good: Vec<Calibrator> = [
+        let good: Vec<Listed> = [
             risk(.Miss, .Some(0.3)),
             risk(.Exponential { rate: 0.1 }, .None),
             risk(.Linear { scale: 0.1 }, .None),
             planner(1, 5, 0.0, 20.0),
             planner(1, 5, 20.0, 20.0),
+            planner(std.u64.MAX, 5, 1.0, 20.0),
         ]
         for method in good { assert accepted(span, levels, .Signed, method)? }
 
-        let bad: Vec<Calibrator> = [
-            .Split { window: 0 },
-            .Adaptive { gamma: 0.2, window: 0 },
-            .Censored { law: Law { window: 6, censoring: .AsObserved }, method: .KmSplit { cap: false } },
+        let bad: Vec<Listed> = [
+            split(0),
+            aci(0.2, 0),
+            on(Law { censoring: .AsObserved }, .RollingSplit(RollingSplit { window: 6 })),
             planner(0, 5, 1.0, 20.0),
             planner(1, 4, 1.0, 20.0),
             planner(1, 5, -1.0, 20.0),
             planner(1, 5, 21.0, 20.0),
             planner(1, 5, 0.0, 0.0),
             planner(1, 5, 1.0, std.f64.INFINITY),
-            bellman(law, [1.0, 0.0]),
+            bellman(6, Law {}, [1.0, 0.0]),
         ]
         for gamma in [0.0f64, -0.2, std.f64.INFINITY, std.f64.NAN] {
-            bad.push(.Adaptive { gamma, window: 6 })
-            bad.push(.Censored { law: law.clone(), method: .KmAdaptive { gamma, cap: false } })
-            bad.push(.Censored { law: law.clone(), method: .Risk { loss: .Miss, gamma, target_risk: .None } })
-            bad.push(.Censored { law: law.clone(), method: .Bellman { gamma, lookahead: 1, grid: 5, lambda_init: 1.0, lambda_max: 20.0, cost_weights: [1.0, 1.0] } })
+            bad.push(aci(gamma, 6))
+            bad.push(on(Law {}, .Aci(Aci { gamma, window: 6 })))
+            bad.push(on(Law {}, .OnlineRiskControl(OnlineRiskControl { gamma, window: 6 })))
+            bad.push(on(Law {}, .Bci(Bci { gamma, window: 6, lookahead: 1, grid: 5 })))
         }
         for target in [0.0f64, 1.0, std.f64.NAN] { bad.push(risk(.Miss, .Some(target))) }
         for x in [0.0f64, -1.0, std.f64.INFINITY] {
@@ -313,28 +311,28 @@ test "each method for censored sales refuses a law outside its range" {
         let span = Target.Span { first: 1, last: 3 }
         let levels: Vec<f64> = [0.6, 0.8]
         let good: Vec<Law> = [
-            Law { window: 1, scale: .Forecast { power: 0.0, floor: 0.1 } },
-            Law { window: 1, scale: .Residual { window: 1, floor: 0.1 } },
+            Law { scale: .Forecast { power: 0.0, floor: 0.1 } },
+            Law { scale: .Residual { window: 1, floor: 0.1 } },
         ]
         for law in good {
-            for method in censored_methods(law) { assert accepted(span, levels, .Signed, method)? }
+            for method in censored_methods(1, law) { assert accepted(span, levels, .Signed, method)? }
         }
         let bad: Vec<Law> = [
-            Law { window: 0 },
-            Law { window: 6, scale: .Forecast { power: -1.0, floor: 1.0 } },
-            Law { window: 6, scale: .Forecast { power: std.f64.INFINITY, floor: 1.0 } },
-            Law { window: 6, scale: .Residual { window: 0, floor: 1.0 } },
+            Law { scale: .Forecast { power: -1.0, floor: 1.0 } },
+            Law { scale: .Forecast { power: std.f64.INFINITY, floor: 1.0 } },
+            Law { scale: .Residual { window: 0, floor: 1.0 } },
         ]
         for x in [0.0f64, -1.0, std.f64.INFINITY] {
-            bad.push(Law { window: 6, scale: .Forecast { power: 1.0, floor: x } })
-            bad.push(Law { window: 6, scale: .Residual { window: 4, floor: x } })
-            bad.push(Law { window: 6, pool: .Some(Pool { groups: [0, 0], weights: [1.0, x] }) })
+            bad.push(Law { scale: .Forecast { power: 1.0, floor: x } })
+            bad.push(Law { scale: .Residual { window: 4, floor: x } })
+            bad.push(Law { pool: .Some(Pool { groups: [0, 0], weights: [1.0, x] }) })
         }
         for i in 0..bad.len() {
-            for method in censored_methods(bad[i]) {
+            for method in censored_methods(6, bad[i]) {
                 if accepted(span, levels, .Signed, method)? { std.test.fail_msg("the bad law $i is accepted") }
             }
         }
+        for method in censored_methods(0, Law {}) { assert !accepted(span, levels, .Signed, method)? }
     }
 }
 
@@ -382,14 +380,14 @@ test "a replay refuses forecasts that do not fit the panel" {
         long.points.push(1.0)
         let short = ones(2, 4, [5, 6])
         short.points.truncate(15)
-        assert (try replay(ones(2, 4, [5, 39]), truth, .Step, [0.6, 0.6], .Signed, .Split { window: 6 })).is_ok()
+        assert (try replay(ones(2, 4, [5, 39]), RollingSplit { window: 6 }, truth, target: .Step, level: [0.6, 0.6])).is_ok()
         let bad: Vec<Forecasts> = [
             ones(2, 4, []), ones(2, 4, [5, 40]), ones(2, 4, [5, 5]), ones(2, 4, [6, 5]),
             ones(1, 4, [5, 6]), ones(3, 4, [5, 6]), ones(2, 0, [5, 6]), move long, move short,
         ]
         for i in 0..bad.len() {
             let levels = Vec.filled<f64>(bad[i].count, 0.6)
-            if (try replay(bad[i], truth, .Step, levels, .Signed, .Split { window: 6 })).is_ok() { std.test.fail_msg("the bad forecasts $i are accepted") }
+            if (try replay(bad[i], RollingSplit { window: 6 }, truth, target: .Step, level: levels)).is_ok() { std.test.fail_msg("the bad forecasts $i are accepted") }
         }
     }
 }

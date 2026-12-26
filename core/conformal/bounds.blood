@@ -1,0 +1,146 @@
+namespace calibre
+
+/// Bounds of `N` nodes, `C` target columns and `O` origins, and what they claim.
+///
+/// The fields of a node lie next to each other: `cells` is `[N, F, C, O]`. With `Target.Step` and
+/// point forecasts, `points` is empty: the forecast of a column is the forecast of its step. With a
+/// span, `points` is `[N, C, O]`. With quantile forecasts, it is `[N, C, O, Q]`, each cell in
+/// increasing order.
+pub struct Bounds {
+    pub cells: Vec<f32>
+    pub points: Vec<f32>
+    /// True `[N, C, O]` where a step of the target is censored, empty without flags in the panel.
+    pub censored: Vec<bool>
+    pub count: u64
+    pub columns: u64
+    pub origins: Vec<u64>
+    pub claim: Claim
+}
+
+/// What `Bounds` holds of each target.
+@derive(Copy, Eq)
+pub enum Field {
+    Truth,
+    Score,
+    /// The threshold of the upper bound, and of the lower one when they share it.
+    Threshold,
+    Lower,
+    Upper,
+    /// The threshold of the lower bound. It equals `Threshold`, except with `Score.Asymmetric`.
+    LowThreshold,
+}
+
+/// Fields of a node: only a score with a threshold for each tail has `LowThreshold`.
+priv fn fields_of(score: Score) -> u64 { if score is .Asymmetric { 6 } else { 5 } }
+
+/// First value of a field in the block of a node, for fields of `size` values.
+priv fn place_of(field: Field, size: u64) -> u64 {
+    let index: u64 = match field {
+        .Truth => 0
+        .Score => 1
+        .Threshold => 2
+        .Lower => 3
+        .Upper => 4
+        .LowThreshold => 5
+    }
+    index * size
+}
+
+/// Values `[C, O]` of one field of a node.
+pub fn Bounds.of(b: Bounds, node: u64, field: Field) -> [f32] {
+    let size = b.columns * b.origins.len()
+    let row = b.cells.len() / b.count
+    // A row without a threshold for each tail ends before `LowThreshold`.
+    let own = place_of(field, size)
+    let at = node * row + (if own < row { own } else { place_of(.Threshold, size) })
+    b.cells.view_of()[at..at + size]
+}
+
+/// Values `[N, C, O]` of one field.
+pub fn Bounds.all(b: Bounds, field: Field) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(b.count * b.columns * b.origins.len())
+    for node in 0..b.count { out.append_copy(b.of(node, field).to_vec()) }
+    out
+}
+
+/// Value of a field at the last origin, in the first column.
+pub fn Bounds.last(b: Bounds, node: u64, field: Field) -> f32 { b.of(node, field)[b.origins.len() - 1] }
+
+/// Share of the known truths that are inside their bounds, NaN when none is known.
+pub fn Bounds.coverage(b: Bounds) -> f64 {
+    let inside: u64 = 0
+    let known: u64 = 0
+    for node in 0..b.count {
+        let truth = b.of(node, .Truth)
+        let lower = b.of(node, .Lower)
+        let upper = b.of(node, .Upper)
+        for i in 0..truth.len() {
+            if truth[i].is_nan() || upper[i].is_nan() { continue }
+            known += 1
+            if lower[i] <= truth[i] && truth[i] <= upper[i] { inside += 1 }
+        }
+    }
+    inside.to_f64() / known.to_f64()
+}
+
+/// Write the thresholds `[O]` of a column, or the lower and the upper ones `[2, O]` of a `pair`.
+priv fn write_thresholds(thresholds: [f32], pair: bool, c: u64, size: u64, mut block: [f32]) {
+    let n = if pair { thresholds.len() / 2 } else { thresholds.len() }
+    let low = place_of(.LowThreshold, size) + c * n
+    let high = place_of(.Threshold, size) + c * n
+    if pair { let _ = std.slice.copy_from(mut block[low..low + n], thresholds[0..n]) }
+    let _ = std.slice.copy_from(mut block[high..high + n], thresholds[thresholds.len() - n..])
+}
+
+/// Write the bounds of a column from its forecasts and thresholds.
+priv fn write_bounds(score: Score, quantiles: [f64], cells: [f32], c: u64, size: u64, mut block: [f32]) {
+    let depth = depth_of(quantiles)
+    let n = cells.len() / depth
+    let limits = place_of(.Threshold, size) + c * n
+    let lower = place_of(.Lower, size) + c * n
+    let upper = place_of(.Upper, size) + c * n
+    match score {
+        .Signed | .Absolute => {
+            for o in 0..n {
+                let threshold = block[limits + o]
+                block[lower + o] = if score is .Absolute { cells[o] - threshold } else if cells[o].is_nan() { std.f32.NAN } else { std.f32.NEG_INFINITY }
+                block[upper + o] = cells[o] + threshold
+            }
+        }
+        .Asymmetric => {
+            let low = place_of(.LowThreshold, size) + c * n
+            for o in 0..n {
+                block[lower + o] = cells[o] + block[low + o]
+                block[upper + o] = cells[o] + block[limits + o]
+            }
+        }
+        .Cqr => {
+            for o in 0..n {
+                block[lower + o] = cells[2 * o] - block[limits + o]
+                block[upper + o] = cells[2 * o + 1] + block[limits + o]
+            }
+        }
+        .UpperQuantiles | .NestedQuantiles => {
+            let knots: Vec<f64> = []
+            for o in 0..n {
+                let known = load_knots(cells[o * depth..(o + 1) * depth], mut knots)
+                let (low, high) = if known { curve_bounds(score, knots, quantiles, block[limits + o].to_f64()) } else { (std.f64.NAN, std.f64.NAN) }
+                block[lower + o] = low.to_f32()
+                block[upper + o] = high.to_f32()
+            }
+        }
+    }
+}
+
+/// Upper bound of one target from its forecast and its thresholds. On a curve, it is not rounded to
+/// the `f32` that `write_bounds` writes.
+priv fn upper_bound(score: Score, quantiles: [f64], cell: [f32], thresholds: [f32]) -> f64 {
+    if on_curve(score) {
+        let knots: Vec<f64> = []
+        return if load_knots(cell, mut knots) { curve_bounds(score, knots, quantiles, thresholds[0].to_f64()).1 } else { std.f64.NAN }
+    }
+    let block = Vec.filled<f32>(fields_of(score), 0.0)
+    write_thresholds(thresholds, score is .Asymmetric, 0, 1, mut block)
+    write_bounds(score, quantiles, cell, 0, 1, mut block)
+    block[place_of(.Upper, 1)].to_f64()
+}

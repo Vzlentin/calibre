@@ -111,11 +111,13 @@ priv fn run_closed(mut w: Words, mut out: std.bytes.Bytes) needs { std.tasks.Tas
     let count = state.count()
     let origins = points.len() / (count * horizon * std.num.max(s.quantiles.len(), 1))
     let forecasts = calibre.Forecasts { points: move points, count, horizon, origins: [origin + o for o in 0..origins], quantiles: s.quantiles.clone() }
-    let seed: Option<calibre.Seed> = if errors.is_empty() { .None } else { .Some(calibre.Seed { errors: move errors, origins: move error_origins }) }
+    let seed = seed_of(move errors, count, horizon, move error_origins)?
     let policy = policy_of(rule, stock.lead_time)?
-    let r = calibre.rollout_closed_loop(state, forecasts, demand, move policy, s.levels, score, method_of(s), stock.holding, stock.shortage, seed, .Some(stock.order_steps))?
+    let start_step = stock.start_step
+    let job: Job = .ClosedLoop { state: move state, policy: move policy, forecasts: move forecasts, demand: move demand, stock: move stock, seed: move seed }
+    let .ClosedLoop { result: r } = run_job(job, s, s.levels)? else { return }
     let all: Vec<f32> = []
-    put_outcome(mut all, r.rollout, false, stock.start_step)
+    put_outcome(mut all, r.rollout, false, start_step)
     put_replay(mut all, r.replay, score)
     put(mut out, all)
 }
@@ -215,11 +217,12 @@ priv fn run_vn2(mut w: Words, mut out: std.bytes.Bytes) needs { std.tasks.Tasks 
     let errors = calibre.one_step_errors(mixed, truth, choice.fit_origins(truth.periods, span.first..first_order)?)?
     let nodes = calibre.reconcile(mixed, calibre.MinTShrink { errors: move errors }, tree)?
     let level = calibre.critical_ratio(stock.holding, stock.shortage)?
-    let bounds = calibre.replay(nodes, truth, policy.target(), Vec.filled<f64>(nodes.count, level), score_of(s), method_of(s))?
+    let coherent = last_origins(nodes.points, origins.len(), orders)
+    let levels = Vec.filled<f64>(nodes.count, level)
+    let .Replay { bounds } = run_job(.Replay { forecasts: move nodes, truth: truth.clone(), target: policy.target(), seed: .None }, s, levels)? else { return }
 
     let all: Vec<f32> = []
     for model in choice.select(models, truth, tree.level)? { all.push(if model is .Some(m) { m.to_f32() } else { -1.0 }) }
-    let coherent = last_origins(nodes.points, origins.len(), orders)
     all.append_copy(coherent)
     let upper: Vec<f32> = []
     for b in 0..count { upper.append_move(last_origins(bounds.of(b, .Upper), origins.len(), orders)) }

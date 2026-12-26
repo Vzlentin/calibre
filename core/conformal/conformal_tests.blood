@@ -1,7 +1,7 @@
 namespace calibre
 
 /// A method and the score that it calibrates.
-priv struct Trial { score: Score, method: Calibrator }
+priv struct Trial { score: Score, method: Listed }
 
 /// Forecasts with the shape of `flat`, and these quantiles in each cell.
 priv fn fan(cell: [f32], quantiles: [f64]) -> Forecasts {
@@ -19,42 +19,63 @@ priv fn target_of(score: Score) -> Target {
 }
 
 /// Two nodes and two columns, whose targets end 3 and 4 periods after the origins 5 to 35.
-priv fn columns_of(score: Score) -> Columns {
+priv fn columns_of(score: Score) -> TargetForecasts {
     let points = forecasts_of(score).points.view_of()
-    Columns { points: points[0..points.len() / 2].to_vec(), delays: [3, 4, 3, 4], origins: [o for o in 5..36u64], quantiles: forecasts_of(score).quantiles }
+    TargetForecasts { points: points[0..points.len() / 2].to_vec(), delays: [3, 4, 3, 4], origins: [o for o in 5..36u64], columns: 2, quantiles: forecasts_of(score).quantiles }
 }
 
 /// True when `replay` takes this method, score and seed for the two nodes of `pair`.
-priv fn replayed(score: Score, method: Calibrator, seed: Option<Seed>) -> bool needs { std.tasks.Tasks } fails { Invalid } {
+priv fn replayed(score: Score, method: Listed, seed: Option<FitErrors>) -> bool needs { std.tasks.Tasks } fails { Invalid } {
     let truth = pair(40)?
-    (try replay(forecasts_of(score), truth, target_of(score), [0.6, 0.8], score, method, seed)).is_ok()
+    (try replay_listed(forecasts_of(score), method, truth, target_of(score), [0.6, 0.8], score, seed)).is_ok()
 }
 
 /// A controller that forecasts its scores.
-priv fn controller() -> Pid { Pid { lr: 0.3, window: 6, scorecast: .Some(Scorecast { model: .Ar1 { slope_limit: 0.9 } }) } }
+priv fn controller() -> ConformalPid { ConformalPid { lr: 0.3, window: 6, scorecast: .Some(Scorecast { model: .Ar1 { slope_limit: 0.9 } }) } }
 
-priv fn experts(gammas: [f64], interval: u64, window: u64, cap: bool) -> Calibrator { .Experts { gammas: gammas.to_vec(), interval, window, cap } }
+priv fn split(window: u64) -> Listed { alone(.RollingSplit(RollingSplit { window })) }
+
+/// The split where the nodes of a label rank their scores together.
+priv fn pooled_split(window: u64, groups: [u32]) -> Listed {
+    on(Law { pool: .Some(Pool { groups: groups.to_vec() }), censoring: .AsObserved }, .RollingSplit(RollingSplit { window }))
+}
+
+priv fn aci(gamma: f64, window: u64) -> Listed { alone(.Aci(Aci { gamma, window })) }
+
+priv fn tracker(lr: f64, start: f64) -> Listed { alone(.QuantileTracker(QuantileTracker { lr, start })) }
+
+priv fn nexcp(rho: f64, window: u64) -> Listed { alone(.NexCp(NexCp { rho, window })) }
+
+priv fn enbpi(window: u64, grid: u64) -> Listed { alone(.EnbPi(EnbPi { window, grid })) }
+
+priv fn pid(settings: ConformalPid) -> Listed { alone(.ConformalPid(settings.clone())) }
+
+priv fn spci(settings: Spci) -> Listed { alone(.Spci(settings.clone())) }
+
+priv fn grid_control(loss: Loss, grid: Grid) -> Listed { alone(.RiskControl(RiskControl { loss, grid: grid.clone() })) }
+
+priv fn experts(gammas: [f64], interval: u64, window: u64, cap: bool) -> Listed { alone(.DtAci(DtAci { gammas: gammas.to_vec(), interval, window, cap })) }
 
 /// A small forest, with rows drawn from a seed.
-priv fn forest(seed: u64) -> Forest { Forest { window: 9, lags: 2, min_train: 2, grid: 5, trees: 4, min_leaf: 1, rows: .Drawn { seed } } }
+priv fn forest(seed: u64) -> Spci { Spci { window: 9, lags: 2, min_train: 2, grid: 5, trees: 4, min_leaf: 1, rows: .Drawn { seed } } }
 
 /// Risk control over five candidates, for the kind of threshold of the score.
-priv fn risk_grid(score: Score) -> Calibrator {
+priv fn risk_grid(score: Score) -> Listed {
     let unit: f64 = if on_curve(score) { 0.001 } else { 1.0 }
-    .Risk { loss: .Miss, grid: Grid {
+    grid_control(.Miss, Grid {
         upper: [unit * x for x in [1.0f64, 5.0, 20.0, 400.0, 990.0]]
         lower: if score is .Asymmetric { [0.0, -5.0, -20.0, -400.0, -990.0] } else { [] }
-    } }
+    })
 }
 
 /// The methods that have no steps.
 priv fn batch_trials() -> Vec<Trial> {
     let out: Vec<Trial> = [
-        Trial { score: .Asymmetric, method: .Shortest { window: 6, grid: 5 } },
-        Trial { score: .Asymmetric, method: .Forest { forest: forest(3) } },
+        Trial { score: .Asymmetric, method: enbpi(6, 5) },
+        Trial { score: .Asymmetric, method: spci(forest(3)) },
     ]
     for score in [Score.Signed, Score.Absolute, Score.Asymmetric, Score.Cqr, Score.UpperQuantiles, Score.NestedQuantiles] {
-        out.push(Trial { score, method: .Recent { rho: 0.95, window: 6 } })
+        out.push(Trial { score, method: nexcp(0.95, 6) })
         out.push(Trial { score, method: risk_grid(score) })
     }
     out
@@ -67,10 +88,10 @@ priv fn all_trials() -> Vec<Trial> {
 }
 
 /// True when `replay` takes this method for the score.
-priv fn taken(score: Score, method: Calibrator) -> bool needs { std.tasks.Tasks } fails { Invalid } { replayed(score, method, .None)? }
+priv fn taken(score: Score, method: Listed) -> bool needs { std.tasks.Tasks } fails { Invalid } { replayed(score, method, .None)? }
 
 /// Check that `replay` takes each method of `good`, and none of `bad`.
-priv fn check_limits(score: Score, good: Vec<Calibrator>, bad: Vec<Calibrator>) needs { std.tasks.Tasks, std.test.Asserts } fails { Invalid } {
+priv fn check_limits(score: Score, good: Vec<Listed>, bad: Vec<Listed>) needs { std.tasks.Tasks, std.test.Asserts } fails { Invalid } {
     for i in 0..good.len() {
         if !taken(score, good[i])? { std.test.fail_msg("the good method $i is refused") }
     }
@@ -84,30 +105,30 @@ priv fn check_limits(score: Score, good: Vec<Calibrator>, bad: Vec<Calibrator>) 
 priv fn trials() -> Vec<Trial> {
     let out: Vec<Trial> = []
     for score in [Score.Signed, Score.Absolute, Score.Asymmetric, Score.Cqr, Score.UpperQuantiles, Score.NestedQuantiles] {
-        out.push(Trial { score, method: .Split { window: 6 } })
-        out.push(Trial { score, method: .Split { window: 6, groups: .Some([7, 3]) } })
-        out.push(Trial { score, method: .Tracker { lr: if on_curve(score) { 0.1 } else { 2.0 } } })
+        out.push(Trial { score, method: split(6) })
+        out.push(Trial { score, method: pooled_split(6, [7, 3]) })
+        out.push(Trial { score, method: tracker(if on_curve(score) { 0.1 } else { 2.0 }, 0.0) })
         if !(score is .Asymmetric) {
-            out.push(Trial { score, method: .Adaptive { gamma: 0.2, window: 6 } })
+            out.push(Trial { score, method: aci(0.2, 6) })
             out.push(Trial { score, method: experts([0.05, 0.3], 10, 6, false) })
-            out.push(Trial { score, method: .Pid { pid: controller() } })
+            out.push(Trial { score, method: pid(controller()) })
         }
         if score is .Signed | .UpperQuantiles {
-            for method in censored_methods(Law { window: 6 }) { out.push(Trial { score, method: method.clone() }) }
+            for method in censored_methods(6, Law {}) { out.push(Trial { score, method: method.clone() }) }
         }
     }
     out
 }
 
 /// Errors of `flat` at the origins 0 to 4. The changed origins have much lower errors than the others.
-priv fn seed(changed: Vec<u64>) -> Seed {
+priv fn seed(changed: Vec<u64>) -> FitErrors fails { Invalid } {
     let errors: Vec<f32> = []
     for node in 0..2u64 {
         for h in 0..4u64 {
             for k in 0..5u64 { errors.push(if changed.contains(k) { -300.0 - (k * 50).to_f32() } else { ((node + h + k * 3) % 7).to_f32() - 3.0 }) }
         }
     }
-    Seed { errors: move errors, origins: [0, 1, 2, 3, 4] }
+    FitErrors.new(move errors, 2, 4, [0, 1, 2, 3, 4])?
 }
 
 /// Lower then upper bounds `[2, C, O]` of a node, as bits.
@@ -130,28 +151,16 @@ priv fn flags_at(end: u64, other: bool) -> Vec<bool> { [end % 11 == 3, (end % 11
 
 test "the split and the adaptive method refuse settings outside their range" {
     provide { std.tasks.PoolTasks } {
-        let good: Vec<Calibrator> = [
-            .Split { window: 1 },
-            .Split { window: std.u64.MAX, groups: .Some([4, 4]) },
-            .Adaptive { gamma: 0.001, window: 1 },
-            .Adaptive { gamma: 5.0, window: std.u64.MAX, cap: true },
-        ]
-        let bad: Vec<Calibrator> = [
-            .Split { window: 0 },
-            .Split { window: 0, groups: .Some([4, 4]) },
-            .Split { window: 6, groups: .Some([]) },
-            .Split { window: 6, groups: .Some([4]) },
-            .Split { window: 6, groups: .Some([4, 4, 4]) },
-            .Adaptive { gamma: 0.2, window: 0 },
-        ]
-        for gamma in [0.0f64, -0.2, std.f64.INFINITY, std.f64.NAN] { bad.push(.Adaptive { gamma, window: 6 }) }
+        let good: Vec<Listed> = [split(1), pooled_split(std.u64.MAX, [4, 4]), aci(0.001, 1), alone(.Aci(Aci { gamma: 5.0, window: std.u64.MAX, cap: true }))]
+        let bad: Vec<Listed> = [split(0), pooled_split(0, [4, 4]), pooled_split(6, []), pooled_split(6, [4]), pooled_split(6, [4, 4, 4]), aci(0.2, 0)]
+        for gamma in [0.0f64, -0.2, std.f64.INFINITY, std.f64.NAN] { bad.push(aci(gamma, 6)) }
         for i in 0..good.len() {
             if !replayed(.Signed, good[i], .None)? { std.test.fail_msg("replay refuses the good method $i") }
-            if !(try Stepper.new(columns_of(.Signed), [0.6, 0.8], .Signed, good[i])).is_ok() { std.test.fail_msg("the stepper refuses the good method $i") }
+            if !takes_steps(columns_of(.Signed), good[i], [0.6, 0.8], .Signed) { std.test.fail_msg("the stepper refuses the good method $i") }
         }
         for i in 0..bad.len() {
             if replayed(.Signed, bad[i], .None)? { std.test.fail_msg("replay takes the bad method $i") }
-            if (try Stepper.new(columns_of(.Signed), [0.6, 0.8], .Signed, bad[i])).is_ok() { std.test.fail_msg("the stepper takes the bad method $i") }
+            if takes_steps(columns_of(.Signed), bad[i], [0.6, 0.8], .Signed) { std.test.fail_msg("the stepper takes the bad method $i") }
         }
     }
 }
@@ -159,18 +168,18 @@ test "the split and the adaptive method refuse settings outside their range" {
 test "a level of a tail must be below the decay of the weights" {
     provide { std.tasks.PoolTasks } {
         // The levels are 0.6 and 0.8, and the tail of a pair is at 0.9.
-        check_limits(.Signed, [.Recent { rho: 0.801, window: 1 }, .Recent { rho: 1.0, window: std.u64.MAX }], [
-            .Recent { rho: 0.8, window: 6 }, .Recent { rho: 0.9, window: 0 }, .Recent { rho: 1.001, window: 6 }, .Recent { rho: 0.0, window: 6 }, .Recent { rho: std.f64.NAN, window: 6 },
+        check_limits(.Signed, [nexcp(0.801, 1), nexcp(1.0, std.u64.MAX)], [
+            nexcp(0.8, 6), nexcp(0.9, 0), nexcp(1.001, 6), nexcp(0.0, 6), nexcp(std.f64.NAN, 6),
         ])?
-        check_limits(.Asymmetric, [.Recent { rho: 0.901, window: 6 }], [.Recent { rho: 0.9, window: 6 }])?
+        check_limits(.Asymmetric, [nexcp(0.901, 6)], [nexcp(0.9, 6)])?
     }
 }
 
 test "without a decay, the weighted quantile is the split" {
     provide { std.tasks.PoolTasks } {
         for score in [Score.Signed, Score.Asymmetric] {
-            let x = replay(flat(), pair(40)?, target_of(score), [0.6, 0.8], score, .Recent { rho: 1.0, window: 6 })?
-            let y = replay(flat(), pair(40)?, target_of(score), [0.6, 0.8], score, .Split { window: 6 })?
+            let x = replay(flat(), NexCp { rho: 1.0, window: 6 }, pair(40)?, target: target_of(score), level: [0.6, 0.8], score: score)?
+            let y = replay(flat(), RollingSplit { window: 6 }, pair(40)?, target: target_of(score), level: [0.6, 0.8], score: score)?
             assert bits(x, 0) == bits(y, 0) && bits(x, 1) == bits(y, 1)
         }
     }
@@ -178,33 +187,33 @@ test "without a decay, the weighted quantile is the split" {
 
 test "a shortest interval refuses settings outside their range" {
     provide { std.tasks.PoolTasks } {
-        check_limits(.Asymmetric, [.Shortest { window: 1, grid: 2 }], [.Shortest { window: 0, grid: 2 }, .Shortest { window: 1, grid: 1 }])?
+        check_limits(.Asymmetric, [enbpi(1, 2)], [enbpi(0, 2), enbpi(1, 1)])?
     }
 }
 
 test "a forest refuses settings outside their range" {
     provide { std.tasks.PoolTasks } {
-        let least = Forest { window: 2, lags: 1, min_train: 1, grid: 2, trees: 1, depth: .Some(1), min_leaf: 1 }
+        let least = Spci { window: 2, lags: 1, min_train: 1, grid: 2, trees: 1, depth: .Some(1), min_leaf: 1 }
         // Two trees, on the training sets of 2 and of 3 rows.
-        let given = Forest { window: 4, lags: 1, min_train: 2, trees: 2, rows: .Given { rows: [0, 1, 1, 1, 0, 1, 2, 2, 2, 2] }, ..least.clone() }
-        let good: Vec<Forest> = [least.clone(), Forest { window: 5, lags: 2, min_train: 3, depth: .None, rows: .Every, ..least.clone() }, given.clone()]
-        let bad: Vec<Forest> = [
-            Forest { lags: 0, ..least.clone() },
-            Forest { min_train: 0, ..least.clone() },
-            Forest { window: 1, ..least.clone() },
-            Forest { window: 4, lags: 2, min_train: 3, ..least.clone() },
-            Forest { lags: std.u64.MAX, ..least.clone() },
-            Forest { min_train: std.u64.MAX, ..least.clone() },
-            Forest { grid: 1, ..least.clone() },
-            Forest { trees: 0, ..least.clone() },
-            Forest { depth: .Some(0), ..least.clone() },
-            Forest { min_leaf: 0, ..least.clone() },
+        let given = Spci { window: 4, lags: 1, min_train: 2, trees: 2, rows: .Given { rows: [0, 1, 1, 1, 0, 1, 2, 2, 2, 2] }, ..least.clone() }
+        let good: Vec<Spci> = [least.clone(), Spci { window: 5, lags: 2, min_train: 3, depth: .None, rows: .Every, ..least.clone() }, given.clone()]
+        let bad: Vec<Spci> = [
+            Spci { lags: 0, ..least.clone() },
+            Spci { min_train: 0, ..least.clone() },
+            Spci { window: 1, ..least.clone() },
+            Spci { window: 4, lags: 2, min_train: 3, ..least.clone() },
+            Spci { lags: std.u64.MAX, ..least.clone() },
+            Spci { min_train: std.u64.MAX, ..least.clone() },
+            Spci { grid: 1, ..least.clone() },
+            Spci { trees: 0, ..least.clone() },
+            Spci { depth: .Some(0), ..least.clone() },
+            Spci { min_leaf: 0, ..least.clone() },
             // One row too few, one too many, and a row outside the first training set.
-            Forest { rows: .Given { rows: [0, 1, 1, 1, 0, 1, 2, 2, 2] }, ..given.clone() },
-            Forest { rows: .Given { rows: [0, 1, 1, 1, 0, 1, 2, 2, 2, 2, 2] }, ..given.clone() },
-            Forest { rows: .Given { rows: [0, 1, 2, 1, 0, 1, 2, 2, 2, 2] }, ..given.clone() },
+            Spci { rows: .Given { rows: [0, 1, 1, 1, 0, 1, 2, 2, 2] }, ..given.clone() },
+            Spci { rows: .Given { rows: [0, 1, 1, 1, 0, 1, 2, 2, 2, 2, 2] }, ..given.clone() },
+            Spci { rows: .Given { rows: [0, 1, 2, 1, 0, 1, 2, 2, 2, 2] }, ..given.clone() },
         ]
-        check_limits(.Asymmetric, [.Forest { forest: f.clone() } for f in good], [.Forest { forest: f.clone() } for f in bad])?
+        check_limits(.Asymmetric, [spci(f) for f in good], [spci(f) for f in bad])?
     }
 }
 
@@ -213,8 +222,8 @@ test "the seed of a forest decides its rows" {
         let runs: Vec<Vec<u32>> = []
         for seed in [3u64, 3, 4] {
             // A leaf of one row, so that the rows of the trees show in the bounds.
-            let one: Calibrator = .Forest { forest: Forest { window: 20, lags: 2, trees: 3, ..forest(seed) } }
-            runs.push(bits(replay(flat(), pair(40)?, .Span { first: 1, last: 3 }, [0.6, 0.6], .Asymmetric, one)?, 0))
+            let one = Spci { window: 20, lags: 2, trees: 3, ..forest(seed) }
+            runs.push(bits(replay(flat(), one, pair(40)?, target: .Span { first: 1, last: 3 }, level: [0.6, 0.6], score: .Asymmetric)?, 0))
         }
         assert runs[0] == runs[1]
         assert runs[0] != runs[2]
@@ -223,7 +232,7 @@ test "the seed of a forest decides its rows" {
 
 test "the experts refuse settings outside their range" {
     provide { std.tasks.PoolTasks } {
-        let bad: Vec<Calibrator> = [experts([], 2, 1, false), experts([0.1], 1, 1, false), experts([0.1], 2, 0, false)]
+        let bad: Vec<Listed> = [experts([], 2, 1, false), experts([0.1], 1, 1, false), experts([0.1], 2, 0, false)]
         for gamma in [0.0f64, -0.1, std.f64.INFINITY, std.f64.NAN] { bad.push(experts([0.1, gamma], 2, 1, false)) }
         check_limits(.Signed, [experts([0.001], 2, 1, true), experts([0.1, 5.0], std.u64.MAX, std.u64.MAX, false)], bad)?
     }
@@ -231,20 +240,20 @@ test "the experts refuse settings outside their range" {
 
 test "a controller refuses settings outside their range" {
     provide { std.tasks.PoolTasks } {
-        let good: Vec<Pid> = [Pid {}, Pid { lr: 0.0, ki: 0.0, c_sat: 0.001, window: 1 }]
-        let bad: Vec<Pid> = [Pid { window: 0 }]
+        let good: Vec<ConformalPid> = [ConformalPid {}, ConformalPid { lr: 0.0, ki: 0.0, c_sat: 0.001, window: 1 }]
+        let bad: Vec<ConformalPid> = [ConformalPid { window: 0 }]
         for x in [-0.001f64, std.f64.INFINITY, std.f64.NAN] {
-            bad.push(Pid { lr: x })
-            bad.push(Pid { ki: x })
-            bad.push(Pid { c_sat: x })
+            bad.push(ConformalPid { lr: x })
+            bad.push(ConformalPid { ki: x })
+            bad.push(ConformalPid { c_sat: x })
         }
-        bad.push(Pid { c_sat: 0.0 })
+        bad.push(ConformalPid { c_sat: 0.0 })
         let casts: Vec<Scorecast> = [
             Scorecast { model: .SeasonalNaive { season: 1 }, window: 1, min_history: 1 },
             Scorecast { model: .WindowAverage { window: 4 }, min_history: 4 },
             Scorecast { model: .Ar1 { slope_limit: 0.999 } },
         ]
-        for cast in casts { good.push(Pid { scorecast: .Some(cast) }) }
+        for cast in casts { good.push(ConformalPid { scorecast: .Some(cast) }) }
         let wrong: Vec<Scorecast> = [
             Scorecast { model: .SeasonalNaive { season: 1 }, window: 0 },
             Scorecast { model: .SeasonalNaive { season: 0 } },
@@ -254,17 +263,17 @@ test "a controller refuses settings outside their range" {
             Scorecast { model: .Ar1 { slope_limit: 0.9 }, min_history: 2 },
         ]
         for slope_limit in [0.0f64, 1.0, std.f64.NAN] { wrong.push(Scorecast { model: .Ar1 { slope_limit } }) }
-        for cast in wrong { bad.push(Pid { scorecast: .Some(cast) }) }
-        check_limits(.Signed, [.Pid { pid } for pid in good], [.Pid { pid } for pid in bad])?
+        for cast in wrong { bad.push(ConformalPid { scorecast: .Some(cast) }) }
+        check_limits(.Signed, [pid(settings) for settings in good], [pid(settings) for settings in bad])?
     }
 }
 
 test "a tracker refuses settings outside their range" {
     provide { std.tasks.PoolTasks } {
-        let bad: Vec<Calibrator> = []
-        for x in [0.0f64, -1.0, std.f64.INFINITY, std.f64.NAN] { bad.push(.Tracker { lr: x }) }
-        for start in [std.f64.INFINITY, std.f64.NEG_INFINITY, std.f64.NAN] { bad.push(.Tracker { lr: 1.0, start }) }
-        check_limits(.Signed, [.Tracker { lr: 0.001 }, .Tracker { lr: 1.0, start: -900.0 }], bad)?
+        let bad: Vec<Listed> = []
+        for x in [0.0f64, -1.0, std.f64.INFINITY, std.f64.NAN] { bad.push(tracker(x, 0.0)) }
+        for start in [std.f64.INFINITY, std.f64.NEG_INFINITY, std.f64.NAN] { bad.push(tracker(1.0, start)) }
+        check_limits(.Signed, [tracker(0.001, 0.0), tracker(1.0, -900.0)], bad)?
     }
 }
 
@@ -283,9 +292,9 @@ test "risk control refuses a grid that does not widen, or that does not fit the 
             Grid { upper: [], per_node: true },
             Grid { upper: [1.0], lower: [-1.0] },
         ]
-        check_limits(.Signed, [.Risk { loss: .Miss, grid: g.clone() } for g in good], [.Risk { loss: .Miss, grid: g.clone() } for g in bad])?
-        check_limits(.Signed, [.Risk { loss: .Linear { scale: 0.1 }, grid: Grid { upper: [1.0] } }], [
-            .Risk { loss: .Linear { scale: 0.0 }, grid: Grid { upper: [1.0] } }, .Risk { loss: .Exponential { rate: 0.0 }, grid: Grid { upper: [1.0] } },
+        check_limits(.Signed, [grid_control(.Miss, g) for g in good], [grid_control(.Miss, g) for g in bad])?
+        check_limits(.Signed, [grid_control(.Linear { scale: 0.1 }, Grid { upper: [1.0] })], [
+            grid_control(.Linear { scale: 0.0 }, Grid { upper: [1.0] }), grid_control(.Exponential { rate: 0.0 }, Grid { upper: [1.0] }),
         ])?
         let pairs: Vec<Grid> = [Grid { upper: [1.0, 2.0], lower: [3.0, 2.0] }]
         let wrong: Vec<Grid> = [
@@ -294,7 +303,7 @@ test "risk control refuses a grid that does not widen, or that does not fit the 
             Grid { upper: [1.0, 2.0], lower: [0.0, 0.0] },
             Grid { upper: [1.0, 2.0], lower: [0.0, std.f64.NEG_INFINITY] },
         ]
-        check_limits(.Asymmetric, [.Risk { loss: .Miss, grid: g.clone() } for g in pairs], [.Risk { loss: .Miss, grid: g.clone() } for g in wrong])?
+        check_limits(.Asymmetric, [grid_control(.Miss, g) for g in pairs], [grid_control(.Miss, g) for g in wrong])?
     }
 }
 
@@ -302,7 +311,7 @@ test "risk control reads the row of the grid of each node" {
     provide { std.tasks.PoolTasks } {
         // No score is above the candidates, so each node gets its first one once enough targets are known.
         let grid = Grid { upper: [500.0, 600.0, 700.0, 800.0], per_node: true }
-        let b = replay(flat(), pair(40)?, .Step, [0.6, 0.6], .Signed, .Risk { loss: .Miss, grid: move grid })?
+        let b = replay(flat(), RiskControl { grid: move grid }, pair(40)?, target: .Step, level: [0.6, 0.6])?
         assert b.of(0, .Threshold)[30] == 500.0
         assert b.of(1, .Threshold)[30] == 700.0
     }
@@ -311,8 +320,8 @@ test "risk control reads the row of the grid of each node" {
 test "risk control refuses a seed only when one of its targets is known at the first origin" {
     provide { std.tasks.PoolTasks } {
         // The first origin is 5, and the first column ends 3 periods after an origin.
-        let late = Seed { errors: Vec.filled<f32>(8, 1.0), origins: [3] }
-        let known = Seed { errors: Vec.filled<f32>(8, 1.0), origins: [2] }
+        let late = FitErrors.new(Vec.filled<f32>(8, 1.0), 2, 4, [3])?
+        let known = FitErrors.new(Vec.filled<f32>(8, 1.0), 2, 4, [2])?
         assert replayed(.Signed, risk_grid(.Signed), .Some(move late))?
         assert !replayed(.Signed, risk_grid(.Signed), .Some(move known))?
     }
@@ -320,29 +329,30 @@ test "risk control refuses a seed only when one of its targets is known at the f
 
 test "a pending seed must end before the first origin, and joins the history when its target is complete" {
     provide { std.tasks.PoolTasks } {
-        let pending: Calibrator = .Pid { pid: Pid { window: 6, rolling_scale: true, pending: true } }
-        let dropped: Calibrator = .Pid { pid: Pid { window: 6, rolling_scale: true } }
+        let pending = pid(ConformalPid { window: 6, rolling_scale: true, pending: true })
+        let dropped = pid(ConformalPid { window: 6, rolling_scale: true })
         for origin in [4u64, 5] {
-            let one = Seed { errors: Vec.filled<f32>(8, 1.0), origins: [origin] }
+            let one = FitErrors.new(Vec.filled<f32>(8, 1.0), 2, 4, [origin])?
             assert replayed(.Signed, pending, .Some(one.clone()))? == (origin < 5)
             assert replayed(.Signed, dropped, .Some(one.clone()))?
             let scores = SeedScores { scores: Vec.filled<f32>(4, 1.0), censored: Vec.filled<bool>(4, false), origins: [origin] }
-            assert (try Stepper.new(columns_of(.Signed), [0.6, 0.8], .Signed, pending, .Some(scores.clone()))).is_ok() == (origin < 5)
-            assert (try Stepper.new(columns_of(.Signed), [0.6, 0.8], .Signed, dropped, .Some(scores.clone()))).is_ok()
+            assert takes_steps(columns_of(.Signed), pending, [0.6, 0.8], .Signed, .Some(scores.clone())) == (origin < 5)
+            assert takes_steps(columns_of(.Signed), dropped, [0.6, 0.8], .Signed, .Some(scores.clone()))
         }
         // The targets of the origin 4 end at the periods 7 and 8.
         let span: Target = .Span { first: 1, last: 3, columns: 2 }
         let truth = pair(40)?
-        for method in [pending, dropped] {
-            let x = replay(flat(), truth, span, [0.6, 0.6], .Signed, method, .Some(seed([])))?
-            let y = replay(flat(), truth, span, [0.6, 0.6], .Signed, method, .Some(seed([4])))?
+        for waits in [true, false] {
+            let method = pid(ConformalPid { window: 6, rolling_scale: true, pending: waits })
+            let x = replay_listed(flat(), method, truth, span, [0.6, 0.6], .Signed, .Some(seed([])?))?
+            let y = replay_listed(flat(), method, truth, span, [0.6, 0.6], .Signed, .Some(seed([4])?))?
             let reacts = false
             for at in 0..62u64 {
                 if x.of(0, .Upper)[at] == y.of(0, .Upper)[at] { continue }
                 assert 5 + at % 31 >= 7 + at / 31
                 reacts = true
             }
-            assert reacts == is_pending(method)
+            assert reacts == waits
         }
     }
 }
@@ -351,7 +361,7 @@ test "a stepper refuses a method without steps" {
     provide { std.tasks.PoolTasks } {
         for one in batch_trials() {
             assert taken(one.score, one.method)?
-            assert (try Stepper.new(columns_of(one.score), [0.6, 0.8], one.score, one.method)).is_err()
+            assert !takes_steps(columns_of(one.score), one.method, [0.6, 0.8], one.score)
         }
     }
 }
@@ -359,34 +369,31 @@ test "a stepper refuses a method without steps" {
 test "a method refuses a score that it cannot calibrate" {
     provide { std.tasks.PoolTasks } {
         let scores: Vec<Score> = [.Signed, .Absolute, .Asymmetric, .Cqr, .UpperQuantiles, .NestedQuantiles]
-        let law = Law { window: 6 }
-        let observed = Law { window: 6, censoring: .AsObserved }
-        let split: Calibrator = .Split { window: 6 }
-        let adaptive: Calibrator = .Adaptive { gamma: 0.2, window: 6 }
+        let observed = Law { censoring: .AsObserved }
         for score in scores {
             let pair_score = score is .Asymmetric
             let upper = score is .Signed | .UpperQuantiles
-            assert replayed(score, split, .None)?
+            assert replayed(score, split(6), .None)?
             // This method moves one threshold.
-            for method in [adaptive.clone(), experts([0.2], 10, 6, false), Calibrator.Pid { pid: controller() }] { assert taken(score, method)? != pair_score }
+            for method in [aci(0.2, 6), experts([0.2], 10, 6, false), pid(controller())] { assert taken(score, method)? != pair_score }
             // These two look for an interval of the errors.
-            assert taken(score, .Shortest { window: 6, grid: 5 })? == pair_score
-            assert taken(score, .Forest { forest: forest(3) })? == pair_score
+            assert taken(score, enbpi(6, 5))? == pair_score
+            assert taken(score, spci(forest(3)))? == pair_score
             // A censored score is a lower limit only when the score increases with the sales.
-            for method in censored_methods(law) {
+            for method in censored_methods(6, Law {}) {
                 assert replayed(score, method, .None)? == upper
-                assert (try Stepper.new(columns_of(score), [0.6, 0.8], score, method)).is_ok() == upper
+                assert takes_steps(columns_of(score), method, [0.6, 0.8], score) == upper
             }
-            assert replayed(score, .Censored { law: observed.clone(), method: .KmAdaptive { gamma: 0.2, cap: false } }, .None)? == upper
-            assert replayed(score, bellman(observed, [1.0, 1.0]), .None)? != pair_score
-            assert (try Stepper.new(columns_of(score), [0.6, 0.8], score, split)).is_ok()
-            assert (try Stepper.new(columns_of(score), [0.6, 0.8], score, adaptive)).is_ok() != pair_score
+            assert replayed(score, on(observed, .Aci(Aci { gamma: 0.2, window: 6 })), .None)? == upper
+            assert replayed(score, bellman(6, observed, [1.0, 1.0]), .None)? != pair_score
+            assert takes_steps(columns_of(score), split(6), [0.6, 0.8], score)
+            assert takes_steps(columns_of(score), aci(0.2, 6), [0.6, 0.8], score) != pair_score
         }
         // Off the scale of the truth, only a miss has a cost, and a threshold on the curve has no size.
         assert replayed(.UpperQuantiles, risk(.Miss, .None), .None)?
         assert !replayed(.UpperQuantiles, risk(.Linear { scale: 1.0 }, .None), .None)?
         assert !replayed(.UpperQuantiles, risk(.Exponential { rate: 1.0 }, .None), .None)?
-        assert !replayed(.UpperQuantiles, bellman(Law { window: 6, scale: .Forecast { power: 1.0, floor: 1.0 } }, [1.0, 1.0]), .None)?
+        assert !replayed(.UpperQuantiles, bellman(6, Law { scale: .Forecast { power: 1.0, floor: 1.0 } }, [1.0, 1.0]), .None)?
     }
 }
 
@@ -394,20 +401,20 @@ test "a replay refuses quantile forecasts that do not fit the score or the targe
     provide { std.tasks.PoolTasks } {
         let truth = pair(40)?
         let levels: Vec<f64> = [0.6, 0.8]
-        let split: Calibrator = .Split { window: 6 }
+        let split = RollingSplit { window: 6 }
         let step: Target = .Span { first: 2, last: 2 }
         let two = forecasts_of(.Cqr)
         let three = fan([2.0, 4.0, 6.0], [0.001, 0.5, 0.999])
         for score in [Score.Cqr, Score.UpperQuantiles, Score.NestedQuantiles] {
-            assert (try replay(two, truth, step, levels, score, split)).is_ok()
-            assert (try replay(two, truth, .Step, levels, score, split)).is_ok()
+            assert (try replay(two, split, truth, target: step, level: levels, score: score)).is_ok()
+            assert (try replay(two, split, truth, target: .Step, level: levels, score: score)).is_ok()
             // A sum of quantiles is no quantile of the sum.
-            assert (try replay(two, truth, .Span { first: 1, last: 2 }, levels, score, split)).is_err()
-            assert (try replay(flat(), truth, step, levels, score, split)).is_err()
+            assert (try replay(two, split, truth, target: .Span { first: 1, last: 2 }, level: levels, score: score)).is_err()
+            assert (try replay(flat(), split, truth, target: step, level: levels, score: score)).is_err()
             // `CQR` moves a lower and an upper quantile.
-            assert (try replay(three, truth, step, levels, score, split)).is_ok() == !(score is .Cqr)
+            assert (try replay(three, split, truth, target: step, level: levels, score: score)).is_ok() == !(score is .Cqr)
         }
-        for score in [Score.Signed, Score.Absolute, Score.Asymmetric] { assert (try replay(two, truth, step, levels, score, split)).is_err() }
+        for score in [Score.Signed, Score.Absolute, Score.Asymmetric] { assert (try replay(two, split, truth, target: step, level: levels, score: score)).is_err() }
         let bad: Vec<Forecasts> = [
             fan([2.0], [0.5]),
             fan([2.0, 6.0], [0.5, 0.5]),
@@ -421,7 +428,7 @@ test "a replay refuses quantile forecasts that do not fit the score or the targe
         ]
         for i in 0..bad.len() {
             for score in [Score.Cqr, Score.UpperQuantiles, Score.NestedQuantiles] {
-                if (try replay(bad[i], truth, step, levels, score, split)).is_ok() { std.test.fail_msg("the bad quantile forecast $i is accepted") }
+                if (try replay(bad[i], split, truth, target: step, level: levels, score: score)).is_ok() { std.test.fail_msg("the bad quantile forecast $i is accepted") }
             }
         }
     }
@@ -431,28 +438,24 @@ test "a replay refuses a seed that does not fit the forecasts or the method" {
     provide { std.tasks.PoolTasks } {
         // The errors of points are no scores of quantiles.
         for one in all_trials() {
-            assert replayed(one.score, one.method, .Some(seed([])))? == !(reads_quantiles(one.score) || one.method is .Risk { .. })
+            assert replayed(one.score, one.method, .Some(seed([])?))? == !(reads_quantiles(one.score) || one.method.method is .RiskControl(_))
         }
 
-        let good: Vec<Seed> = [
-            // The last period, long after the first origin.
-            Seed { errors: Vec.filled<f32>(8, 1.0), origins: [39] },
-            Seed { errors: Vec.filled<f32>(8, std.f32.NAN), origins: [0] },
-        ]
-        for one in good { assert replayed(.Signed, .Split { window: 6 }, .Some(one.clone()))? }
-        let bad: Vec<Seed> = [
-            Seed { errors: [], origins: [] },
-            Seed { errors: Vec.filled<f32>(7, 1.0), origins: [0] },
-            Seed { errors: Vec.filled<f32>(8, 1.0), origins: [0, 1] },
-            Seed { errors: Vec.filled<f32>(16, 1.0), origins: [1, 1] },
-            Seed { errors: Vec.filled<f32>(16, 1.0), origins: [1, 0] },
-            Seed { errors: Vec.filled<f32>(8, 1.0), origins: [40] },
-            Seed { errors: Vec.filled<f32>(8, std.f32.INFINITY), origins: [0] },
-            Seed { errors: Vec.filled<f32>(8, std.f32.NEG_INFINITY), origins: [0] },
-        ]
-        for i in 0..bad.len() {
-            if replayed(.Signed, .Split { window: 6 }, .Some(bad[i].clone()))? { std.test.fail_msg("the bad seed $i is accepted") }
+        // The last period, long after the first origin, then errors that are not known.
+        assert replayed(.Signed, split(6), .Some(FitErrors.new(Vec.filled<f32>(8, 1.0), 2, 4, [39])?))?
+        assert replayed(.Signed, split(6), .Some(FitErrors.new(Vec.filled<f32>(8, std.f32.NAN), 2, 4, [0])?))?
+        // A period after the panel, and errors of other nodes or steps.
+        assert !replayed(.Signed, split(6), .Some(FitErrors.new(Vec.filled<f32>(8, 1.0), 2, 4, [40])?))?
+        assert !replayed(.Signed, split(6), .Some(FitErrors.new(Vec.filled<f32>(8, 1.0), 4, 2, [0])?))?
+        assert !replayed(.Signed, split(6), .Some(FitErrors.new(Vec.filled<f32>(4, 1.0), 1, 4, [0])?))?
+
+        // `FitErrors.new` refuses the other ones.
+        let sizes: Vec<u64> = [0, 7, 8, 16, 16]
+        let origins: Vec<Vec<u64>> = [[], [0], [0, 1], [1, 1], [1, 0]]
+        for i in 0..sizes.len() {
+            if (try FitErrors.new(Vec.filled<f32>(sizes[i], 1.0), 2, 4, origins[i].clone())).is_ok() { std.test.fail_msg("the bad seed $i is accepted") }
         }
+        for x in [std.f32.INFINITY, std.f32.NEG_INFINITY] { assert (try FitErrors.new(Vec.filled<f32>(8, x), 2, 4, [0])).is_err() }
     }
 }
 
@@ -464,10 +467,10 @@ test "a bound on points or on quantiles never reads a target that is not complet
             let score = trials[i].score
             let f = forecasts_of(score)
             let n = f.origins.len()
-            let x = replay(f, whole, target_of(score), [0.6, 0.6], score, trials[i].method)?
+            let x = replay_listed(f, trials[i].method, whole, target_of(score), [0.6, 0.6], score)?
             let reacts = false
             for cut in 12..=30u64 {
-                let y = replay(f, pair(cut)?, target_of(score), [0.6, 0.6], score, trials[i].method)?
+                let y = replay_listed(f, trials[i].method, pair(cut)?, target_of(score), [0.6, 0.6], score)?
                 // The first series never changes.
                 if bits(x, 0) != bits(y, 0) { std.test.fail_msg("method $i mixes the nodes") }
                 let before = bits(x, 1)
@@ -487,17 +490,17 @@ test "a bound never reads a seed whose target is not complete" {
     provide { std.tasks.PoolTasks } {
         let trials = all_trials()
         // Risk control takes no seed.
-        trials.retain { one => !reads_quantiles(one.score) && !(one.method is .Risk { .. }) }
+        trials.retain { one => !reads_quantiles(one.score) && !(one.method.method is .RiskControl(_)) }
         let truth = pair(40)?
         let span: Target = .Span { first: 1, last: 3, columns: 2 }
         for i in 0..trials.len() {
             let score = trials[i].score
             // Two or three known scores reach this level in each tail, and the lowest one moves the bounds.
             let low: Vec<f64> = [0.2, 0.2]
-            let bounds = replay(flat(), truth, span, low, score, trials[i].method, .Some(seed([])))?
+            let bounds = replay_listed(flat(), trials[i].method, truth, span, low, score, .Some(seed([])?))?
             // The first origin is 5. The targets of the origins 3 and 4 end after it, in both columns.
-            let late = replay(flat(), truth, span, low, score, trials[i].method, .Some(seed([3, 4])))?
-            let known = replay(flat(), truth, span, low, score, trials[i].method, .Some(seed([0, 1])))?
+            let late = replay_listed(flat(), trials[i].method, truth, span, low, score, .Some(seed([3, 4])?))?
+            let known = replay_listed(flat(), trials[i].method, truth, span, low, score, .Some(seed([0, 1])?))?
             for node in 0..2u64 {
                 if bits(bounds, node) != bits(late, node) { std.test.fail_msg("method $i reads a seed too early") }
                 if bits(bounds, node) == bits(known, node) { std.test.fail_msg("method $i does not react to its seed") }
@@ -513,22 +516,26 @@ test "a score that comes early waits for the end of its target" {
             let score = trials[i].score
             let reacts = false
             for cut in 12..=30u64 {
-                let on_time = Stepper.new(columns_of(score), [0.6, 0.6], score, trials[i].method)?
-                let early = Stepper.new(columns_of(score), [0.6, 0.6], score, trials[i].method)?
+                // The targets that end at each origin, just before its step.
+                let on_time: Vec<Event> = []
+                for origin in 5..36u64 {
+                    for c in 0..2u64 {
+                        if origin >= 5 + 3 + c { on_time.push(Event { before: origin - 5, j: origin - 8 - c, c, scores: scores_at(score, origin, false), flags: flags_at(origin, false) }) }
+                    }
+                }
                 // All the scores come early, and those of the targets that end after the cut are other scores.
+                let early: Vec<Event> = []
                 for j in 0..31u64 {
                     for c in 0..2u64 {
                         let end = 5 + j + 3 + c
-                        early.record(j, c, scores_at(score, end, end > cut), flags_at(end, end > cut))?
+                        early.push(Event { before: 0, j, c, scores: scores_at(score, end, end > cut), flags: flags_at(end, end > cut) })
                     }
                 }
+                let one = step_listed(columns_of(score), trials[i].method, [0.6, 0.6], score, move on_time)?
+                let other = step_listed(columns_of(score), trials[i].method, [0.6, 0.6], score, move early)?
                 for origin in 5..36u64 {
-                    // The targets that end at this origin.
-                    for c in 0..2u64 {
-                        if origin >= 5 + 3 + c { on_time.record(origin - 8 - c, c, scores_at(score, origin, false), flags_at(origin, false))? }
-                    }
-                    let x: Vec<u32> = [t.to_bits() for t in on_time.step(origin - 5)?]
-                    let y: Vec<u32> = [t.to_bits() for t in early.step(origin - 5)?]
+                    let x: Vec<u32> = [t.to_bits() for t in one.steps[origin - 5]]
+                    let y: Vec<u32> = [t.to_bits() for t in other.steps[origin - 5]]
                     let half = x.len() / 2
                     if x.view_of()[0..half] != y.view_of()[0..half] { std.test.fail_msg("method $i reads an early score, or mixes the nodes") }
                     if x == y { continue }
@@ -545,25 +552,24 @@ test "a stepper with the scores of a replay gives its thresholds and its claim" 
     provide { std.tasks.PoolTasks } {
         let trials = trials()
         for cap in [false, true] {
-            trials.push(Trial { score: .Signed, method: .Adaptive { gamma: 0.2, window: 6, cap } })
+            trials.push(Trial { score: .Signed, method: alone(.Aci(Aci { gamma: 0.2, window: 6, cap })) })
             trials.push(Trial { score: .Signed, method: experts([0.05, 0.3], 10, 6, cap) })
-            trials.push(Trial { score: .Signed, method: .Censored { law: Law { window: 6 }, method: .KmSplit { cap } } })
+            trials.push(Trial { score: .Signed, method: on(Law {}, .RollingSplit(RollingSplit { window: 6, cap })) })
         }
         for i in 0..trials.len() {
             let score = trials[i].score
-            let b = replay(forecasts_of(score), pair(40)?, target_of(score), [0.6, 0.95], score, trials[i].method)?
+            let b = replay_listed(forecasts_of(score), trials[i].method, pair(40)?, target_of(score), [0.6, 0.95], score)?
             // The first column ends 2 periods after the origin for quantiles, and 3 for points.
             let first: u64 = if reads_quantiles(score) { 2 } else { 3 }
-            let columns = Columns { points: b.points.clone(), delays: [first, first + 1, first, first + 1], origins: [o for o in 5..36u64], quantiles: forecasts_of(score).quantiles }
-            let stepper = Stepper.new(columns, [0.6, 0.95], score, trials[i].method)?
+            let columns = TargetForecasts { points: b.points.clone(), delays: [first, first + 1, first, first + 1], origins: b.origins.clone(), columns: 2, quantiles: forecasts_of(score).quantiles }
+            let events: Vec<Event> = []
             for j in 0..31u64 {
                 for c in 0..2u64 {
                     let at = c * 31 + j
-                    stepper.record(j, c, [b.of(0, .Score)[at], b.of(1, .Score)[at]], [b.censored[at], b.censored[62 + at]])?
+                    events.push(Event { before: 0, j, c, scores: [b.of(0, .Score)[at], b.of(1, .Score)[at]], flags: [b.censored[at], b.censored[62 + at]] })
                 }
             }
-            for o in 0..31u64 { let _ = stepper.step(o)? }
-            let (thresholds, claim) = stepper.finish()
+            let Stepped { thresholds, claim, .. } = step_listed(columns, trials[i].method, [0.6, 0.95], score, move events)?
             let tails = thresholds.len() / 124
             for at in 0..124u64 {
                 let node = at / 62
@@ -572,7 +578,13 @@ test "a stepper with the scores of a replay gives its thresholds and its claim" 
             }
             assert claim.capped == b.claim.capped
             assert claim.covers == b.claim.covers
-            assert (claim.capped > 0.0) == (trials[i].method is .Adaptive { cap: true, .. } | .Experts { cap: true, .. } | .Censored { method: .KmSplit { cap: true }, .. })
+            let caps = match trials[i].method.method {
+                .RollingSplit(m) => m.cap
+                .Aci(m) => m.cap
+                .DtAci(m) => m.cap
+                _ => false
+            }
+            assert (claim.capped > 0.0) == caps
         }
     }
 }
@@ -580,7 +592,7 @@ test "a stepper with the scores of a replay gives its thresholds and its claim" 
 test "the lower threshold is the shared one, except with a threshold for each tail" {
     provide { std.tasks.PoolTasks } {
         for score in [Score.Signed, Score.Absolute, Score.Asymmetric, Score.Cqr, Score.UpperQuantiles, Score.NestedQuantiles] {
-            let b = replay(forecasts_of(score), pair(40)?, target_of(score), [0.6, 0.8], score, .Split { window: 6 })?
+            let b = replay(forecasts_of(score), RollingSplit { window: 6 }, pair(40)?, target: target_of(score), level: [0.6, 0.8], score: score)?
             for node in 0..2u64 {
                 let low: Vec<u32> = [x.to_bits() for x in b.of(node, .LowThreshold)]
                 let high: Vec<u32> = [x.to_bits() for x in b.of(node, .Threshold)]
@@ -593,41 +605,41 @@ test "the lower threshold is the shared one, except with a threshold for each ta
 test "a stepper refuses columns and seeds of the wrong shape" {
     provide { std.tasks.PoolTasks } {
         let levels: Vec<f64> = [0.6, 0.8]
-        let split: Calibrator = .Split { window: 6 }
+        let split = split(6)
         let plain = columns_of(.Signed)
-        assert (try Stepper.new(plain, levels, .Signed, split)).is_ok()
+        assert takes_steps(plain, split, levels, .Signed)
         let short: Vec<f32> = plain.points.view_of()[1..].to_vec()
-        let bad: Vec<Columns> = [
-            Columns { points: move short, ..plain.clone() },
-            Columns { delays: [3, 4, 3], ..plain.clone() },
+        let bad: Vec<TargetForecasts> = [
+            TargetForecasts { points: move short, ..plain.clone() },
+            TargetForecasts { delays: [3, 4, 3], ..plain.clone() },
             // The points fit one column, and the delays have one more.
-            Columns { points: plain.points.view_of()[0..62].to_vec(), delays: [3, 4, 3], ..plain.clone() },
-            Columns { delays: [], ..plain.clone() },
-            Columns { delays: [3, 4, 3, 0], ..plain.clone() },
-            Columns { points: [], origins: [], ..plain.clone() },
-            Columns { origins: [if o == 6 { 5 } else { o } for o in 5..36u64], ..plain.clone() },
+            TargetForecasts { points: plain.points.view_of()[0..62].to_vec(), delays: [3, 4, 3], ..plain.clone() },
+            TargetForecasts { delays: [], ..plain.clone() },
+            TargetForecasts { delays: [3, 4, 3, 0], ..plain.clone() },
+            TargetForecasts { points: [], origins: [], ..plain.clone() },
+            TargetForecasts { origins: [if o == 6 { 5 } else { o } for o in 5..36u64], ..plain.clone() },
             columns_of(.UpperQuantiles),
         ]
         for i in 0..bad.len() {
-            if (try Stepper.new(bad[i], levels, .Signed, split)).is_ok() { std.test.fail_msg("the bad columns $i are accepted") }
+            if takes_steps(bad[i], split, levels, .Signed) { std.test.fail_msg("the bad columns $i are accepted") }
         }
         let curve = columns_of(.UpperQuantiles)
-        assert (try Stepper.new(plain, levels, .UpperQuantiles, split)).is_err()
-        assert (try Stepper.new(Columns { quantiles: [0.9, 0.1], ..curve.clone() }, levels, .UpperQuantiles, split)).is_err()
-        assert (try Stepper.new(Columns { quantiles: [0.1, 0.5, 0.9], ..curve.clone() }, levels, .UpperQuantiles, split)).is_err()
-        for wrong in [0.0f64, 1.0, std.f64.NAN] { assert (try Stepper.new(plain, [0.6, wrong], .Signed, split)).is_err() }
+        assert !takes_steps(plain, split, levels, .UpperQuantiles)
+        assert !takes_steps(TargetForecasts { quantiles: [0.9, 0.1], ..curve.clone() }, split, levels, .UpperQuantiles)
+        assert !takes_steps(TargetForecasts { quantiles: [0.1, 0.5, 0.9], ..curve.clone() }, split, levels, .UpperQuantiles)
+        for wrong in [0.0f64, 1.0, std.f64.NAN] { assert !takes_steps(plain, split, [0.6, wrong], .Signed) }
         // Four delays are no whole number of columns for three nodes.
-        assert (try Stepper.new(plain, [0.6, 0.6, 0.6], .Signed, split)).is_err()
+        assert !takes_steps(plain, split, [0.6, 0.6, 0.6], .Signed)
 
         // The nodes of a column can end at different periods, but not in one plan over the columns.
-        let uneven = Columns { delays: [3, 4, 2, 4], ..plain.clone() }
-        assert (try Stepper.new(uneven, levels, .Signed, split)).is_ok()
-        assert (try Stepper.new(uneven, levels, .Signed, bellman(Law { window: 6 }, [1.0, 1.0]))).is_err()
+        let uneven = TargetForecasts { delays: [3, 4, 2, 4], ..plain.clone() }
+        assert takes_steps(uneven, split, levels, .Signed)
+        assert !takes_steps(uneven, bellman(6, Law {}, [1.0, 1.0]), levels, .Signed)
 
         let scores: Vec<f32> = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]
         let flags = Vec.filled<bool>(8, false)
         let past = SeedScores { scores: move scores, censored: move flags, origins: [3, 4] }
-        assert (try Stepper.new(plain, levels, .Signed, split, .Some(past.clone()))).is_ok()
+        assert takes_steps(plain, split, levels, .Signed, .Some(past.clone()))
         let seeds: Vec<SeedScores> = [
             SeedScores { scores: Vec.filled<f32>(7, 1.0), ..past.clone() },
             SeedScores { censored: Vec.filled<bool>(7, false), ..past.clone() },
@@ -635,37 +647,14 @@ test "a stepper refuses columns and seeds of the wrong shape" {
             SeedScores { origins: [4, 3], ..past.clone() },
         ]
         for i in 0..seeds.len() {
-            if (try Stepper.new(plain, levels, .Signed, split, .Some(seeds[i].clone()))).is_ok() { std.test.fail_msg("the bad seed $i is accepted") }
+            if takes_steps(plain, split, levels, .Signed, .Some(seeds[i].clone())) { std.test.fail_msg("the bad seed $i is accepted") }
         }
     }
 }
 
-test "a stepper refuses an origin out of order and a target outside its columns or origins" {
+test "a stepper refuses a step after its last origin, and a target outside its columns or origins" {
     provide { std.tasks.PoolTasks } {
-        for one in trials() {
-            let stepper = Stepper.new(columns_of(one.score), [0.6, 0.8], one.score, one.method)?
-            let twin = Stepper.new(columns_of(one.score), [0.6, 0.8], one.score, one.method)?
-            let flags: Vec<bool> = [false, false]
-            for o in 0..31u64 {
-                // The refused calls change nothing: the twin sees none of them.
-                assert (try stepper.step(o + 1)).is_err()
-                if o > 0 { assert (try stepper.step(o - 1)).is_err() }
-                assert (try stepper.record(31, 0, [90.0, 90.0], flags)).is_err()
-                assert (try stepper.record(0, 2, [90.0, 90.0], flags)).is_err()
-                assert (try stepper.record(0, 0, [90.0], flags)).is_err()
-                assert (try stepper.record(0, 0, [90.0, 90.0, 90.0], flags)).is_err()
-                assert (try stepper.record(0, 0, [90.0, 90.0], [false])).is_err()
-                // The last target of the last column is inside.
-                for c in 0..2u64 {
-                    let score = (o * 7 % 11).to_f32()
-                    stepper.record(o, c, [score, -score], flags)?
-                    twin.record(o, c, [score, -score], flags)?
-                }
-                assert [x.to_bits() for x in stepper.step(o)?] == [x.to_bits() for x in twin.step(o)?]
-            }
-            assert (try stepper.step(31)).is_err()
-            assert (try stepper.step(0)).is_err()
-        }
+        for one in trials() { let _ = use_listed(one.method, .Refusals { targets: columns_of(one.score), level: [0.6, 0.8], score: one.score })? }
     }
 }
 
@@ -673,27 +662,27 @@ test "spans per node refuse a node outside the horizon, and one plan needs one d
     provide { std.tasks.PoolTasks } {
         let truth = pair(40)?
         let levels: Vec<f64> = [0.6, 0.8]
-        let split: Calibrator = .Split { window: 6 }
-        let plan = bellman(Law { window: 6 }, [1.0, 1.0])
+        let split = RollingSplit { window: 6 }
+        let plan = Bci { gamma: 0.5, window: 6, lookahead: 2, grid: 9 }
         let one: Vec<u64> = [1, 1]
         let ends: Vec<u64> = [3, 2]
         let same: Vec<u64> = [3, 3]
         let late: Vec<u64> = [3, 4]
         let zero: Vec<u64> = [1, 0]
         let short: Vec<u64> = [1]
-        assert (try replay(flat(), truth, .Spans { first: one, last: ends, columns: 2 }, levels, .Signed, split)).is_ok()
+        assert (try replay(flat(), split, truth, target: .Spans { first: one, last: ends, columns: 2 }, level: levels, score: .Signed)).is_ok()
         // The last column of the second node covers steps 2 to 5, and the horizon is 4.
-        assert (try replay(flat(), truth, .Spans { first: one, last: late, columns: 2 }, levels, .Signed, split)).is_err()
-        assert (try replay(flat(), truth, .Spans { first: zero, last: ends }, levels, .Signed, split)).is_err()
-        assert (try replay(flat(), truth, .Spans { first: late, last: same }, levels, .Signed, split)).is_err()
-        assert (try replay(flat(), truth, .Spans { first: short, last: ends }, levels, .Signed, split)).is_err()
-        assert (try replay(flat(), truth, .Spans { first: one, last: short }, levels, .Signed, split)).is_err()
-        assert (try replay(flat(), truth, .Spans { first: one, last: ends, columns: 0 }, levels, .Signed, split)).is_err()
-        assert (try replay(flat(), truth, .Spans { first: one, last: same }, levels, .Signed, plan)).is_ok()
-        assert (try replay(flat(), truth, .Spans { first: one, last: ends }, levels, .Signed, plan)).is_err()
+        assert (try replay(flat(), split, truth, target: .Spans { first: one, last: late, columns: 2 }, level: levels, score: .Signed)).is_err()
+        assert (try replay(flat(), split, truth, target: .Spans { first: zero, last: ends }, level: levels, score: .Signed)).is_err()
+        assert (try replay(flat(), split, truth, target: .Spans { first: late, last: same }, level: levels, score: .Signed)).is_err()
+        assert (try replay(flat(), split, truth, target: .Spans { first: short, last: ends }, level: levels, score: .Signed)).is_err()
+        assert (try replay(flat(), split, truth, target: .Spans { first: one, last: short }, level: levels, score: .Signed)).is_err()
+        assert (try replay(flat(), split, truth, target: .Spans { first: one, last: ends, columns: 0 }, level: levels, score: .Signed)).is_err()
+        assert (try replay(flat(), plan, truth, target: .Spans { first: one, last: same }, level: levels, score: .Signed)).is_ok()
+        assert (try replay(flat(), plan, truth, target: .Spans { first: one, last: ends }, level: levels, score: .Signed)).is_err()
         // Each node reads quantiles of one step.
-        assert (try replay(forecasts_of(.Cqr), truth, .Spans { first: ends, last: ends }, levels, .Cqr, split)).is_ok()
-        assert (try replay(forecasts_of(.Cqr), truth, .Spans { first: one, last: ends }, levels, .Cqr, split)).is_err()
+        assert (try replay(forecasts_of(.Cqr), split, truth, target: .Spans { first: ends, last: ends }, level: levels, score: .Cqr)).is_ok()
+        assert (try replay(forecasts_of(.Cqr), split, truth, target: .Spans { first: one, last: ends }, level: levels, score: .Cqr)).is_err()
     }
 }
 
@@ -719,4 +708,221 @@ test "the mean pinball loss refuses a level outside its range and rows of two le
     assert (try pinball_loss(truths, truths, 0.9)).is_ok()
     assert (try pinball_loss(truths, truths.view_of()[0..1], 0.9)).is_err()
     for tau in [0.0f64, 1.0, std.f64.NAN] { assert (try pinball_loss(truths, truths, tau)).is_err() }
+}
+
+test "a method of the library refuses a law that the Python calibre has no answer for" {
+    provide { std.tasks.PoolTasks } {
+        let ranks = Pool { groups: [4, 4] }
+        let observed = Law { censoring: .AsObserved }
+        let laws: Vec<Law> = [Law {}, observed.clone(), Law { pool: .Some(ranks.clone()), censoring: .AsObserved }]
+        for law in laws {
+            // These methods read the scores of each node alone.
+            let good: Vec<Listed> = [nexcp(0.95, 6), experts([0.2], 10, 6, false), pid(controller()), tracker(1.0, 0.0), risk_grid(.Signed)]
+            for one in good {
+                assert taken(.Signed, one)?
+                assert !taken(.Signed, on(law, one.method.clone()))?
+            }
+            for one in [enbpi(6, 5), spci(forest(3))] {
+                assert taken(.Asymmetric, one)?
+                assert !taken(.Asymmetric, on(law, one.method.clone()))?
+            }
+            // A pair of thresholds has a law only when it counts the ranks of a pool.
+            for method in censored_methods(6, law) {
+                assert taken(.Asymmetric, method)? == (method.method is .RollingSplit(_) && law.pool.is_some())
+            }
+        }
+        // A split without a model of the censored scores counts the ranks of a pool.
+        check_limits(.Signed, [
+            on(Law { pool: .Some(ranks.clone()), censoring: .AsObserved }, .RollingSplit(RollingSplit {})),
+            on(Law {}, .RollingSplit(RollingSplit { cap: true })),
+        ], [
+            on(observed, .RollingSplit(RollingSplit {})),
+            on(Law { pool: .Some(Pool { weights: [1.0, 1.0], ..ranks.clone() }), censoring: .AsObserved }, .RollingSplit(RollingSplit {})),
+            on(Law { pool: .Some(ranks.clone()), scale: .Residual { window: 4, floor: 1.0 }, censoring: .AsObserved }, .RollingSplit(RollingSplit {})),
+            on(Law { pool: .Some(ranks.clone()), censoring: .AsObserved }, .RollingSplit(RollingSplit { cap: true })),
+            alone(.RollingSplit(RollingSplit { cap: true })),
+        ])?
+        // Without a law too, this one needs a score that increases with the truth.
+        assert taken(.Signed, alone(.OnlineRiskControl(OnlineRiskControl {})))?
+        assert !taken(.Absolute, alone(.OnlineRiskControl(OnlineRiskControl {})))?
+        assert !taken(.Absolute, on(observed, .OnlineRiskControl(OnlineRiskControl {})))?
+    }
+}
+
+/// Bits of both nodes, then the claim.
+priv fn all_bits(b: Bounds) -> (Vec<u32>, Quantity, Scope, bool) {
+    let out = bits(b, 0)
+    out.append_move(bits(b, 1))
+    (move out, b.claim.covers, b.claim.scope, b.claim.censoring_aware)
+}
+
+test "a method on a law reads that of each node alone when the call gives none" {
+    provide { std.tasks.PoolTasks } {
+        let methods: Vec<Method> = [.OnlineRiskControl(OnlineRiskControl { gamma: 0.2, window: 6 }), .Bci(Bci { window: 6, lookahead: 2, grid: 9 })]
+        for method in methods {
+            let none = replay_listed(flat(), alone(move method.clone()), pair(40)?, target_of(.Signed), [0.6, 0.8], .Signed)?
+            let given = replay_listed(flat(), on(Law { censoring: .AsObserved }, move method.clone()), pair(40)?, target_of(.Signed), [0.6, 0.8], .Signed)?
+            assert all_bits(none) == all_bits(given)
+        }
+    }
+}
+
+test "a pool without weights is a pool with weights of 1" {
+    provide { std.tasks.PoolTasks } {
+        for censoring in [Censoring.AsObserved, Censoring.KaplanMeier] {
+            let plain = Law { pool: .Some(Pool { groups: [4, 4] }), censoring }
+            let ones = Law { pool: .Some(Pool { groups: [4, 4], weights: [1.0, 1.0] }), censoring }
+            let x = replay_listed(flat(), on(plain, .Aci(Aci { gamma: 0.2, window: 6 })), pair(40)?, target_of(.Signed), [0.6, 0.8], .Signed)?
+            let y = replay_listed(flat(), on(ones, .Aci(Aci { gamma: 0.2, window: 6 })), pair(40)?, target_of(.Signed), [0.6, 0.8], .Signed)?
+            assert all_bits(x) == all_bits(y)
+        }
+    }
+}
+
+test "a split of a pool covers the true values until one is censored, and a law as observed never does" {
+    provide { std.tasks.PoolTasks } {
+        let ranks = Law { pool: .Some(Pool { groups: [4, 4] }), censoring: .AsObserved }
+        for flagged in [false, true] {
+            let truth = Panel { censored: if flagged { pair(40)?.censored.clone() } else { .None }, ..pair(40)? }
+            assert replay_listed(flat(), on(ranks, .RollingSplit(RollingSplit {})), truth, .Step, [0.6], .Signed)?.claim.covers == (if flagged { .Observed } else { .Latent })
+            assert replay_listed(flat(), on(ranks, .Aci(Aci {})), truth, .Step, [0.6], .Signed)?.claim.covers == .Observed
+            assert replay_listed(flat(), on(Law {}, .Aci(Aci {})), truth, .Step, [0.6], .Signed)?.claim.covers == .Latent
+        }
+    }
+}
+
+/// A pair of thresholds that start at -1 and 1. A miss moves its threshold out by 0.75, and a hit moves it in by 0.25.
+@derive(Copy)
+priv struct Fence {}
+
+@derive(Copy)
+priv struct Posts { lower: f64, upper: f64 }
+
+impl Calibrator<Posts> for Fence {
+    fn initial_state(m: Self, alpha: f64) -> Posts { Posts { lower: -1.0, upper: 1.0 } }
+    fn threshold(m: Self, mut now: Posts, known: Scores) -> f64 { now.upper }
+    fn interval(m: Self, mut now: Posts, known: Scores) -> (f64, f64) { (now.lower, now.upper) }
+    fn learn(m: Self, mut now: Posts, seen: Outcome) {
+        now.lower -= seen.lower_error
+        now.upper += seen.error
+    }
+    fn check(m: Self, levels: [f64], score: Score, law: Option<Law>) -> () fails { Invalid } {}
+}
+
+test "a pair of thresholds learns on a law, also from a censored score" {
+    provide { std.tasks.PoolTasks } {
+        // The scores of the origins 0 to 3 are 0, 3, -5 and -5, and the last one is only a lower limit. Each tail
+        // allows a quarter of misses. Nothing is known at the origin 0, so its target teaches nothing.
+        let truth = Panel.complete(named(1), [0.0, 0.0, 3.0, -5.0, -5.0, 0.0])?.with_censored([false, false, false, false, true, false])?
+        let f = Forecasts { points: Vec.filled<f32>(5, 0.0), count: 1, horizon: 1, origins: [0, 1, 2, 3, 4] }
+        let inf = std.f32.INFINITY
+        // At the origin 4, the law has 1/4 at -5, and 3/8 at each of 0 and 3. So the last score costs 1/4 of a miss
+        // below -1.5, which is the target, and 3/8 of a miss above 1.5.
+        let b = replay(f, Fence {}, truth, target: .Step, level: [0.5], score: .Asymmetric, law: .Some(Law {}))?
+        assert b.of(0, .LowThreshold).to_vec() == [-inf, -1.0, -0.75, -1.5, -1.5]
+        assert b.of(0, .Threshold).to_vec() == [inf, 1.0, 1.75, 1.5, 1.625]
+        // As it is, the last score is a miss below and a hit above.
+        let o = replay(f, Fence {}, truth, target: .Step, level: [0.5], score: .Asymmetric, law: .Some(Law { censoring: .AsObserved }))?
+        assert o.of(0, .LowThreshold).to_vec() == [-inf, -1.0, -0.75, -1.5, -2.25]
+        assert o.of(0, .Threshold).to_vec() == [inf, 1.0, 1.75, 1.5, 1.25]
+        // The absolute score of a censored truth has no lower limit, for any method.
+        assert (try replay(f, Fence {}, truth, target: .Step, level: [0.5], score: .Absolute, law: .Some(Law {}))).is_err()
+    }
+}
+
+/// A threshold that moves by the error, from 0 on. The settings are those of the loop.
+@derive(Copy)
+priv struct Plain { loss: Loss = .Miss, window: Window = .All, capped: bool = false, start: f64 = 0.0 }
+
+impl Calibrator<f64> for Plain {
+    fn initial_state(m: Self, alpha: f64) -> f64 { m.start }
+    fn threshold(m: Self, mut now: f64, known: Scores) -> f64 { now }
+    fn learn(m: Self, mut now: f64, seen: Outcome) { now += seen.error }
+    fn setup(m: Self) -> Setup { Setup { window: m.window, capped: m.capped, loss: m.loss } }
+}
+
+test "the loop applies the settings of any method, also without a law" {
+    provide { std.tasks.PoolTasks } {
+        // The scores of the origins 0 to 3 are 1, 3, -2 and 4.
+        let truth = full([0.0, 1.0, 3.0, -2.0, 4.0, 0.0], 1)?
+        let f = Forecasts { points: Vec.filled<f32>(5, 0.0), count: 1, horizon: 1, origins: [0, 1, 2, 3, 4] }
+        let inf = std.f32.INFINITY
+        // The mean cost to aim at is 0.5, and a unit above the threshold costs 0.25. The 3 costs 0.75, the -2
+        // nothing and the 4 is 4.25 above, which costs 1. Nothing is known at the origin 0.
+        let b = replay(f, Plain { loss: .Linear { scale: 4.0 } }, truth, target: .Step, level: [0.5])?
+        assert b.of(0, .Threshold).to_vec() == [inf, 0.0, 0.25, -0.25, 0.25]
+        // The largest known score replaces infinity, in the window that the method names.
+        for window in [Window.All, .Scores { last: 9 }, .Origins { last: 9 }] {
+            let c = replay(f, Plain { window, capped: true, start: std.f64.INFINITY }, truth, target: .Step, level: [0.5])?
+            assert c.of(0, .Threshold).to_vec() == [inf, 1.0, 3.0, 3.0, 4.0]
+            assert c.claim.capped == 1.0
+        }
+        assert (try replay(f, Plain { window: .Scores { last: 0 } }, truth, target: .Step, level: [0.5])).is_err()
+        assert (try replay(f, Plain { window: .Origins { last: 0 } }, truth, target: .Step, level: [0.5])).is_err()
+        assert (try replay(f, Plain { loss: .Linear { scale: 0.0 } }, truth, target: .Step, level: [0.5])).is_err()
+    }
+}
+
+/// The quantile at the level 0, which no score reaches.
+@derive(Copy)
+priv struct Lowest { window: Window }
+
+impl Calibrator<()> for Lowest {
+    fn initial_state(m: Self, alpha: f64) -> () {}
+    fn threshold(m: Self, mut now: (), known: Scores) -> f64 { known.quantile(0.0) }
+    fn setup(m: Self) -> Setup { Setup { window: m.window, by_rank: true } }
+}
+
+test "without a score, a quantile is infinite at any level, for each window and each law" {
+    provide { std.tasks.PoolTasks } {
+        // The first origin has no forecast, so its target has no score when it is complete at the origin 1.
+        let f = Forecasts { points: [std.f32.NAN, 0.0, 0.0, 0.0], count: 1, horizon: 1, origins: [0, 1, 2, 3] }
+        let truth = full([0.0, 1.0, 2.0, 3.0, 4.0], 1)?
+        let inf = std.f32.INFINITY
+        let pool: Law = Law { pool: .Some(Pool { groups: [0] }), censoring: .AsObserved }
+        for window in [Window.All, .Scores { last: 9 }, .Origins { last: 9 }] {
+            for law in [Option<Law>.None, .Some(Law {}), .Some(pool.clone())] {
+                let b = replay(f, Lowest { window }, truth, target: .Step, level: [0.5], law: law.clone())?
+                assert b.of(0, .Threshold).to_vec() == [inf, inf, -inf, -inf]
+            }
+        }
+    }
+}
+
+/// Remembers the score and the threshold of the last target that it learned from.
+@derive(Copy)
+priv struct Echo {}
+
+impl Calibrator<f64> for Echo {
+    fn initial_state(m: Self, alpha: f64) -> f64 { 0.0 }
+    fn threshold(m: Self, mut last: f64, known: Scores) -> f64 { last }
+    fn learn(m: Self, mut last: f64, seen: Outcome) { last = if seen.score.is_nan() && seen.threshold.is_nan() { 100.0 } else { seen.score } }
+}
+
+test "a state that a pool shares sees no score of one node" {
+    provide { std.tasks.PoolTasks } {
+        let truth = full([0.0, 1.0, 2.0, 3.0, 0.0, 5.0, 6.0, 7.0], 2)?
+        let f = Forecasts { points: Vec.filled<f32>(8, 0.0), count: 2, horizon: 1, origins: [0, 1, 2, 3] }
+        for state in [Scope.Pool, Scope.Node] {
+            let b = replay(f, Echo {}, truth, target: .Step, level: [0.5], law: .Some(Law { pool: .Some(Pool { groups: [4, 4], state }) }))?
+            // The target of the origin 1 is complete at the origin 2.
+            assert [b.of(node, .Threshold)[2] for node in 0..2u64] == (if state is .Pool { [100.0f32, 100.0] } else { [2.0f32, 6.0] })
+        }
+    }
+}
+
+test "the values of all the nodes, the last ones, and the share of truths inside" {
+    provide { std.tasks.PoolTasks } {
+        // Thresholds of 1: the scores 0, 1 and 2 of the first node have one miss, and 3, 0 and 0 of the second one too.
+        let truth = full([0.0, 0.0, 1.0, 2.0, 0.0, 3.0, 0.0, 0.0], 2)?
+        let f = Forecasts { points: Vec.filled<f32>(8, 0.0), count: 2, horizon: 1, origins: [0, 1, 2, 3] }
+        // The step is too small to show in the bounds.
+        let b = replay(f, QuantileTracker { lr: 1e-30, start: 1.0 }, truth, target: .Step, level: [0.5])?
+        assert b.origins == [0, 1, 2, 3]
+        assert b.all(.Upper) == Vec.filled<f32>(8, 1.0)
+        assert b.last(1, .Upper) == 1.0
+        assert b.last(1, .Truth).is_nan()
+        // The last target of each node is after the panel. 4 of the other 6 are inside.
+        assert std.f64.abs(b.coverage() - 4.0 / 6.0) < 1e-12
+    }
 }

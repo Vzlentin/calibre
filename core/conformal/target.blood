@@ -1,0 +1,113 @@
+namespace calibre
+
+/// Forecast steps that a bound covers.
+@derive(Copy, Eq)
+pub enum Target {
+    /// One bound per step.
+    Step,
+    /// Bounds on totals: column `c` sums the 1-based steps `first + c..=last + c`.
+    Span { first: u64, last: u64, columns: u64 = 1 },
+    /// A span with its own first and last step for each node.
+    Spans { first: [u64], last: [u64], columns: u64 = 1 },
+}
+
+/// First and last step that a column of a node covers.
+priv fn covered(t: Target, node: u64, c: u64) -> (u64, u64) {
+    match t {
+        .Step => (c + 1, c + 1)
+        .Span { first, last, .. } => (first + c, last + c)
+        .Spans { first, last, .. } => (first[node] + c, last[node] + c)
+    }
+}
+
+/// Refuse a target that does not fit the forecasts, and return its number of columns.
+priv fn check_target(t: Target, f: Forecasts) -> u64 fails { Invalid } {
+    let columns = match t {
+        .Step => f.horizon
+        .Span { columns, .. } | .Spans { columns, .. } => columns
+    }
+    if t is .Spans { first, last, .. } && (first.len() != f.count || last.len() != f.count) {
+        fail Invalid { reason: "each node needs a first and a last step" }
+    }
+    for node in 0..(if t is .Spans { .. } { f.count } else { 1 }) {
+        let (first, last) = covered(t, node, 0)
+        if first == 0 || first > last || last > f.horizon || columns == 0 || columns - 1 > f.horizon - last {
+            fail Invalid { reason: "a span needs 1 <= first <= last, a column, and a last column inside the horizon" }
+        }
+        if !f.quantiles.is_empty() && first != last { fail Invalid { reason: "a sum of quantiles is no quantile of the sum: these columns need one step" } }
+    }
+    columns
+}
+
+/// Observations of a node at `origins[o] + step`, NaN outside its history.
+priv fn observe(p: Panel, node: u64, origins: [u64], step: u64, mut out: [f32]) {
+    let n = origins.len()
+    let from = origins[0] + step
+    let start = p.starts[node]
+    let row = row_of(p, node)
+    if origins[n - 1] - origins[0] == n - 1 && from >= start && from - start + n <= row.len() {
+        let _ = std.slice.copy_from(mut out, row[from - start..from - start + n])
+    } else {
+        for o in 0..n { out[o] = p.at(node, origins[o] + step) }
+    }
+}
+
+/// Sum over `steps` of the rows that `read` writes. NaN in one step makes the total NaN.
+priv fn total(mut out: [f32], first: u64, last: u64, read: (u64, mut [f32]) -> ()) {
+    let n = out.len()
+    let sum = Vec.filled<f64>(n, 0.0)
+    for step in first..=last {
+        read(step, mut out[0..n])
+        accumulate(mut sum, out)
+    }
+    for o in 0..n { out[o] = sum[o].to_f32() }
+}
+
+/// True `[O]` where a target has a censored step, and a truth among `truths`.
+priv fn flag_censored(p: Panel, node: u64, origins: [u64], first: u64, last: u64, truths: [f32], mut out: [bool]) {
+    for o in 0..out.len() { out[o] = any_censored(p, node, origins[o], first, last) && !truths[o].is_nan() }
+}
+
+/// True when one of the steps `first..=last` after `origin` is censored.
+priv fn any_censored(p: Panel, node: u64, origin: u64, first: u64, last: u64) -> bool {
+    for step in first..=last {
+        if is_censored_at(p, node, origin + step) { return true }
+    }
+    false
+}
+
+/// Forecasts of the targets: totals of points `[N, C, O]`, or quantiles `[N, C, O, Q]` in increasing
+/// order. A cell without one of its quantiles has none.
+priv fn target_points(f: Forecasts, target: Target, columns: u64) -> Vec<f32> needs { std.tasks.Tasks } {
+    let n = f.origins.len()
+    let depth = depth_of(f.quantiles)
+    let row = n * depth
+    let points = Vec.filled<f32>(f.count * columns * row, 0.0)
+    std.tasks.par_for_chunks_mut(mut points, columns * row) { node, mut out =>
+        for c in 0..columns {
+            let (first, last) = covered(target, node, c)
+            if depth == 1 {
+                total(mut out[c * n..(c + 1) * n], first, last) { step, mut sums =>
+                    let _ = std.slice.copy_from(mut sums, block_of(f, node)[(step - 1) * n..step * n])
+                }
+                continue
+            }
+            let knots: Vec<f64> = []
+            for o in 0..n {
+                let from = ((node * f.horizon + first - 1) * n + o) * depth
+                let known = load_knots(f.points.view_of()[from..from + depth], mut knots)
+                for q in 0..depth { out[(c * n + o) * depth + q] = if known { knots[q].to_f32() } else { std.f32.NAN } }
+            }
+        }
+    }
+    points
+}
+
+/// Periods from an origin to the end of each column: a row per node, or one row when every node has the same.
+priv fn delays_of(target: Target, count: u64, columns: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for node in 0..(if target is .Spans { .. } { count } else { 1 }) {
+        for c in 0..columns { out.push(covered(target, node, c).1) }
+    }
+    out
+}

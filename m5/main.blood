@@ -50,11 +50,7 @@ priv fn dump_bounds(dir: str, name: str, b: calibre.Bounds) needs { std.sys.Fs }
     dump_field(dir, "${name}_upper", b, .Upper)?
 }
 
-priv fn dump_field(dir: str, name: str, b: calibre.Bounds, field: calibre.Field) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let all = Vec.with_capacity<f32>(b.count * b.columns * b.origins)
-    for node in 0..b.count { all.append_copy(b.of(node, field).to_vec()) }
-    dump(dir, name, all)?
-}
+priv fn dump_field(dir: str, name: str, b: calibre.Bounds, field: calibre.Field) needs { std.sys.Fs } fails { std.sys.IoError } { dump(dir, name, b.all(field))? }
 
 /// Run both workloads and return the JSON report.
 priv fn run(move sales: Sales, out: Option<str>) -> str needs { std.tasks.Tasks, std.sys.Fs } fails { calibre.Invalid, std.sys.IoError } {
@@ -74,10 +70,10 @@ priv fn run(move sales: Sales, out: Option<str>) -> str needs { std.tasks.Tasks,
     gate.lap("forecast_s")
     let coherent = calibre.reconcile(base, calibre.BottomUp {}, hierarchy)?
     gate.lap("reconcile_s")
-    let level = Vec.filled<f64>(hierarchy.count(), LEVEL)
-    let steps = calibre.replay(coherent, truth, .Step, level, .Absolute, .Split { window: WINDOW })?
+    let split = calibre.RollingSplit { window: WINDOW }
+    let steps = calibre.replay(coherent, split, truth, target: .Step, level: [LEVEL], score: .Absolute)?
     gate.lap("split_steps_s")
-    let span = calibre.replay(coherent, truth, .Span { first: 1, last: 7 }, level, .Signed, .Split { window: WINDOW })?
+    let span = calibre.replay(coherent, split, truth, target: .Span { first: 1, last: 7 }, level: [LEVEL])?
     gate.lap("split_span_s")
     if out is .Some(dir) {
         dump(dir, "truth", truth.data)?
@@ -95,7 +91,7 @@ priv fn run(move sales: Sales, out: Option<str>) -> str needs { std.tasks.Tasks,
     ensemble.lap("combine_s")
     let whole = calibre.reconcile(mixed, calibre.BottomUp {}, hierarchy)?
     ensemble.lap("reconcile_s")
-    let aci = calibre.replay(whole, truth, .Span { first: 1, last: 7 }, level, .Signed, .Adaptive { gamma: 0.05, window: WINDOW })?
+    let aci = calibre.replay(whole, calibre.Aci { window: WINDOW }, truth, target: .Span { first: 1, last: 7 }, level: [LEVEL])?
     ensemble.lap("aci_span_s")
     if out is .Some(dir) {
         dump(dir, "mixed", whole.points)?

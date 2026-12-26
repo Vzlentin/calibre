@@ -1,0 +1,262 @@
+namespace calibre
+
+pub struct ReplayOptions {
+    /// The steps that a bound covers.
+    pub target: Target
+    /// Level of the bounds, between 0 and 1: one for all the nodes, or one per node.
+    pub level: [f64]
+    pub score: Score = .Signed
+    /// Pools of nodes, scaled scores and censored values. `.None` leaves each node alone.
+    pub law: Option<Law> = .None
+    /// Errors of the same forecasts from before the first origin. They start the history of the scores. They
+    /// have no bound, so a method never learns from them.
+    pub seed: Option<FitErrors> = .None
+}
+
+/// The bounds that a method would have given at each origin, as if in real time: a bound reads only the
+/// targets that were complete at its origin. The first ones know few scores, so they can be infinite.
+///
+///     replay(forecasts, calibre.Aci {}, sales, target: .Span { first: 1, last: 7 }, level: [0.9])?
+///
+/// The errors of a seed whose target is complete at the first origin come first in the history. Only a
+/// `ConformalPid` with `pending` waits for the other ones.
+pub fn replay<S, M: Calibrator<S>>(forecasts: Forecasts, method: M, truth: Panel, how: ReplayOptions) -> Bounds needs { std.tasks.Tasks } fails { Invalid } {
+    let levels = each_level(how.level, forecasts.count)?
+    let columns = check_inputs(forecasts, truth, how.target, how.score)?
+    let delays = delays_of(how.target, forecasts.count, columns)
+    let setup = check_method(method, levels, how.score, how.law, delays, columns)?
+    let past = read_seed(how.seed, setup, forecasts, truth, how.target, columns, how.score)?
+    let calendar = schedules(move delays, forecasts.origins, past.origins, setup.pending)
+    if setup.reads_truths && calendar.any({ when => when.seeds > 0 }) { fail Invalid { reason: "this method needs the truths, and a seed has none" } }
+
+    // The forecasts of a step are already in the order of the columns.
+    let in_place = how.target is .Step && forecasts.quantiles.is_empty()
+    let points: Vec<f32> = if in_place { [] } else { target_points(forecasts, how.target, columns) }
+    let work = Work {
+        forecasts, truth, target: how.target, score: how.score, levels, columns, points: if in_place { forecasts.points } else { points }
+        seeds: past.scores, seed_width: past.origins.len(), calendar
+    }
+
+    // A node alone gets its thresholds with its scores. The nodes of a law need the scores of the other ones first.
+    let law = law_of(setup, how.law)
+    let (cells, slices) = calibrate_nodes(work, method, setup, law.is_none())
+    let censored = censored_targets(work, cells)
+    if law is .Some(shared) { slices = calibrate_law(work, method, shared, censored, mut cells) }
+    let claim = claim_of(setup, law, slices, censored.contains(true))
+    Bounds { cells: move cells, points: move points, censored: move censored, count: forecasts.count, columns, origins: forecasts.origins.clone(), claim }
+}
+
+/// What a replay reads, after the checks. Each node has a block of the fields `[F, C, O]`, as in `Bounds.cells`.
+priv struct Work {
+    forecasts: view Forecasts
+    truth: view Panel
+    target: Target
+    score: Score
+    levels: [f64]
+    columns: u64
+    /// Forecasts of the targets `[N, C, O]`, or `[N, C, O, Q]`.
+    points: [f32]
+    /// Scores of the seed `[N, C, K]`.
+    seeds: [f32]
+    seed_width: u64
+    calendar: [Schedule]
+}
+
+/// Forecasts of a target column of a node.
+priv fn row_cells(w: Work, node: u64, c: u64) -> [f32] {
+    let row = w.forecasts.origins.len() * depth_of(w.forecasts.quantiles)
+    let at = (node * w.columns + c) * row
+    w.points[at..at + row]
+}
+
+/// The blocks, with the truths and the scores of every node. When the nodes are `alone`, also their
+/// thresholds, their bounds, and a tally per column and schedule.
+priv fn calibrate_nodes<S, M: Calibrator<S>>(w: Work, method: M, setup: Setup, alone: bool) -> (Vec<f32>, Vec<Tally>) needs { std.tasks.Tasks } {
+    let origins = w.forecasts.origins.view_of()
+    let quantiles = w.forecasts.quantiles.view_of()
+    let count = w.forecasts.count
+    let n = origins.len()
+    let size = w.columns * n
+    let row = fields_of(w.score) * size
+    let pair = w.score is .Asymmetric
+    let slices = std.sync.Mutex.new(Vec.filled<Tally>(w.columns * w.calendar.len(), Tally {}))
+    let cells = Vec.filled<f32>(count * row, 0.0)
+    std.tasks.par_for_chunks_mut(mut cells, row) { node, mut block =>
+        let known = new_scores(setup, count, w.seed_width + n)
+        let lowers: Vec<f32> = if pair { Vec.filled<f32>(n, 0.0) } else { [] }
+        let read: Vec<f32> = if setup.reads_truths { Vec.filled<f32>(n, 0.0) } else { [] }
+        for c in 0..w.columns {
+            let truths = place_of(.Truth, size) + c * n
+            let scores = place_of(.Score, size) + c * n
+            let limits = place_of(.Threshold, size) + c * n
+            let cell = row_cells(w, node, c)
+            let (first, last) = covered(w.target, node, c)
+            if first == last {
+                observe(w.truth, node, origins, last, mut block[truths..truths + n])
+            } else {
+                total(mut block[truths..truths + n], first, last) { step, mut sums => observe(w.truth, node, origins, step, mut sums) }
+            }
+            let slot = schedule_at(w.calendar, last)
+            let past = w.calendar[slot].seeds
+            score_row(w.score, quantiles, cell, block[truths..truths + n], mut known.history.slice_mut(past, past + n))
+            let _ = std.slice.copy_from(mut block[scores..scores + n], known.history.view_of()[past..past + n])
+            if !alone { continue }
+            let at = (node * w.columns + c) * w.seed_width
+            let _ = std.slice.copy_from(mut known.history.slice_mut(0, past), w.seeds[at..at + past])
+            if setup.reads_truths { let _ = std.slice.copy_from(mut read, block[truths..truths + n]) }
+            restart(mut known, w.calendar[slot], node, w.levels[node], pair)
+            let targets = Targets { score: w.score, quantiles, cells: cell, truths: read }
+            let now = method.initial_state(1.0 - known.level)
+            let tally = Tally {}
+            if pair {
+                follow(method, mut now, mut known, w.calendar[slot], targets, 0, n, true, mut tally, mut lowers.slice_mut(0, n), mut block[limits..limits + n])
+                let low = place_of(.LowThreshold, size) + c * n
+                let _ = std.slice.copy_from(mut block[low..low + n], lowers)
+            } else {
+                follow(method, mut now, mut known, w.calendar[slot], targets, 0, n, false, mut tally, mut lowers, mut block[limits..limits + n])
+            }
+            if setup.capped { count_tally(slices, c * w.calendar.len() + slot, tally) }
+            write_bounds(w.score, quantiles, cell, c, size, mut block)
+        }
+    }
+    (move cells, std.sync.Mutex.into_inner(move slices))
+}
+
+priv fn count_tally(slices: view std.sync.Mutex<Vec<Tally>>, at: u64, more: Tally) {
+    slices.with { mut held => add_tally(mut held[at], more) }
+}
+
+/// True `[N, C, O]` where a target with a truth has a censored step, empty without flags in the panel.
+priv fn censored_targets(w: Work, cells: [f32]) -> Vec<bool> needs { std.tasks.Tasks } {
+    if w.truth.censored is .None { return [] }
+    let truth = w.truth
+    let columns = w.columns
+    let origins = w.forecasts.origins.view_of()
+    let n = origins.len()
+    let row = cells.len() / w.forecasts.count
+    let out = Vec.filled<bool>(w.forecasts.count * columns * n, false)
+    std.tasks.par_for_chunks_mut(mut out, columns * n) { node, mut flags =>
+        for c in 0..columns {
+            let (first, last) = covered(w.target, node, c)
+            let at = node * row + c * n
+            flag_censored(truth, node, origins, first, last, cells[at..at + n], mut flags[c * n..(c + 1) * n])
+        }
+    }
+    out
+}
+
+/// Write the thresholds and the bounds of the nodes that read a law. Returns a tally per column and schedule.
+priv fn calibrate_law<S, M: Calibrator<S>>(w: Work, method: M, law: Law, censored: [bool], mut cells: Vec<f32>) -> Vec<Tally> needs { std.tasks.Tasks } {
+    let count = w.forecasts.count
+    let n = w.forecasts.origins.len()
+    let quantiles = w.forecasts.quantiles.view_of()
+    let size = w.columns * n
+    let row = fields_of(w.score) * size
+    let slots = Vec.with_capacity<u32>(count * w.columns)
+    for node in 0..count {
+        for c in 0..w.columns { slots.push(schedule_at(w.calendar, covered(w.target, node, c).1).to_u32()) }
+    }
+    let read = Trajectory {
+        score: w.score, quantiles, levels: w.levels, columns: w.columns, origins: n, points: w.points
+        scores: cells.view_of()[place_of(.Score, size)..], stride: row, censored
+        seeds: w.seeds, seed_censored: Vec.filled<bool>(w.seeds.len(), false), seed_width: w.seed_width, schedules: w.calendar, slots
+    }
+    let tails = tails_of(w.score)
+    let run = run_teams(read, method, law)
+    std.tasks.par_for_chunks_mut(mut cells, row) { node, mut block =>
+        for c in 0..w.columns {
+            let (part, at) = run.places[node * w.columns + c]
+            write_thresholds(run.parts[part].thresholds.view_of()[at..at + tails * n], tails == 2, c, size, mut block)
+            write_bounds(w.score, quantiles, row_cells(w, node, c), c, size, mut block)
+        }
+    }
+    move run.slices
+}
+
+/// The level of each node.
+priv fn each_level(level: [f64], count: u64) -> Vec<f64> fails { Invalid } {
+    if level.len() != 1 && level.len() != count { fail Invalid { reason: "give one level, or one per node" } }
+    for x in level { check_level(x)? }
+    if level.len() == count { level.to_vec() } else { Vec.filled<f64>(count, level[0]) }
+}
+
+priv fn check_level(level: f64) fails { Invalid } {
+    if !(level > 0.0 && level < 1.0) { fail Invalid { reason: "a level must be strictly between 0 and 1" } }
+}
+
+/// Refuse forecasts and truths that do not fit each other, the target or the score. Returns the number of columns.
+priv fn check_inputs(f: Forecasts, truth: Panel, target: Target, score: Score) -> u64 fails { Invalid } {
+    check_origins(truth, f.origins)?
+    if truth.count() != f.count { fail Invalid { reason: "forecasts and truth must have the same nodes" } }
+    check_forecasts(f, score)?
+    check_target(target, f)?
+}
+
+/// Refuse forecasts that do not fit the score, or without a value per node, step, origin and quantile.
+priv fn check_forecasts(f: Forecasts, score: Score) fails { Invalid } {
+    check_quantiles(f.quantiles, score)?
+    if f.points.len() != f.count * f.horizon * f.origins.len() * depth_of(f.quantiles) { fail Invalid { reason: "forecasts need a value per node, step, origin and quantile" } }
+}
+
+/// Refuse a method, levels, a score, a law and delays that do not fit each other. `delays` has a row of
+/// `columns` delays per node, or one row for all.
+priv fn check_method<S, M: Calibrator<S>>(m: M, levels: [f64], score: Score, law: Option<Law>, delays: [u64], columns: u64) -> Setup fails { Invalid } {
+    m.check(levels, score, law)?
+    let setup = m.setup()
+    check_window(longest(setup.window))?
+    check_loss(setup.loss)?
+    if setup.target_risk is .Some(risk) { check_risk(risk)? }
+    if law is .Some(shared) { check_law(shared, levels.len(), score)? }
+    if setup.candidates > 0 {
+        for at in columns..delays.len() {
+            if delays[at] != delays[at - columns] { fail Invalid { reason: "one plan needs the same delay for every node of a column" } }
+        }
+    }
+    setup
+}
+
+/// Origins `[K]` of a seed, and its scores `[N, C, K]`. Both are empty without one.
+priv struct PastScores { origins: Vec<u64>, scores: Vec<f32> }
+
+/// Refuse a seed that does not fit the forecasts, the score or the panel, and score it.
+priv fn read_seed(seed: Option<FitErrors>, setup: Setup, f: Forecasts, truth: Panel, target: Target, columns: u64, score: Score) -> PastScores fails { Invalid } {
+    let .Some(past) = seed else { return PastScores { origins: [], scores: [] } }
+    check_seed(past, f, score)?
+    if past.origins[past.origins.len() - 1] >= truth.periods { fail Invalid { reason: "the origins of a seed must be periods of the panel" } }
+    check_pending(setup, past.origins, f.origins)?
+    PastScores { origins: past.origins.clone(), scores: seed_scores(past, f, target, columns, score) }
+}
+
+/// Refuse a seed that does not fit the forecasts or the score.
+priv fn check_seed(seed: FitErrors, f: Forecasts, score: Score) fails { Invalid } {
+    if reads_quantiles(score) { fail Invalid { reason: "the errors of a seed need a score on point forecasts" } }
+    if seed.count != f.count || seed.horizon != f.horizon { fail Invalid { reason: "a seed needs an error per node, step and origin" } }
+}
+
+/// Refuse a pending seed that is not before the first origin.
+priv fn check_pending(setup: Setup, seed_origins: [u64], origins: [u64]) fails { Invalid } {
+    if setup.pending && !seed_origins.is_empty() && seed_origins[seed_origins.len() - 1] >= origins[0] {
+        fail Invalid { reason: "the origins of a pending seed must be before the first origin" }
+    }
+}
+
+/// Scores `[N, C, K]` of the errors of a seed.
+priv fn seed_scores(seed: FitErrors, f: Forecasts, target: Target, columns: u64, score: Score) -> Vec<f32> {
+    let k = seed.origins.len()
+    let out = Vec.filled<f32>(f.count * columns * k, 0.0)
+    let sums = Vec.filled<f32>(k, 0.0)
+    // An error is the truth of a forecast of 0.
+    let zeros = Vec.filled<f32>(k, 0.0)
+    for node in 0..f.count {
+        for c in 0..columns {
+            let (first, last) = covered(target, node, c)
+            total(mut sums, first, last) { step, mut row =>
+                let at = (node * f.horizon + step - 1) * k
+                let _ = std.slice.copy_from(mut row, seed.errors.view_of()[at..at + k])
+            }
+            let at = (node * columns + c) * k
+            score_row(score, [], zeros, sums, mut out.slice_mut(at, at + k))
+        }
+    }
+    out
+}

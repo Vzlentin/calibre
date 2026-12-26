@@ -73,8 +73,8 @@ priv fn put_stages(mut w: Words, mut out: std.bytes.Bytes) needs { std.tasks.Tas
     let span = calibre.Target.Span { first, last }
     for score in [calibre.Score.Signed, calibre.Score.Absolute] {
         for target in [calibre.Target.Step, span] {
-            put_bounds(mut out, calibre.replay(nodes, truth, target, levels.view_of()[0..nodes.count], score, .Split { window: memory })?)
-            put_bounds(mut out, calibre.replay(nodes, truth, target, levels.view_of()[0..nodes.count], score, .Adaptive { gamma, window: memory })?)
+            put_bounds(mut out, calibre.replay(nodes, calibre.RollingSplit { window: memory }, truth, target: target, level: levels.view_of()[0..nodes.count], score: score)?)
+            put_bounds(mut out, calibre.replay(nodes, calibre.Aci { gamma, window: memory }, truth, target: target, level: levels.view_of()[0..nodes.count], score: score)?)
         }
     }
 }

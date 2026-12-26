@@ -9,34 +9,39 @@ pub enum Regime {
     LongRun,
 }
 
+/// What the bounds cover.
 @derive(Copy, Eq)
 pub enum Quantity {
-    /// The true demand, also where the sales are censored.
-    Demand,
-    /// The observed series: censored sales count as demand.
-    Sales,
+    /// The true values, also where the panel has only a lower limit.
+    Latent,
+    /// The observed values: a lower limit counts as the truth.
+    Observed,
 }
 
 /// What the level controls.
 @derive(Copy, Eq)
 pub enum Metric { Coverage, Risk }
 
-/// The guarantee that a method claims for its bounds.
+/// Who shares something: a pool of nodes, or each node alone.
+@derive(Copy, Eq)
+pub enum Scope { Pool, Node }
+
+/// The guarantee that a method claims for its bounds. The defaults claim nothing.
 @derive(Copy)
 pub struct Claim {
-    pub regime: Regime
+    pub regime: Regime = .Unproven
     /// A score counts only once its target is complete.
-    pub delay_aware: bool
+    pub delay_aware: bool = true
     /// The regime holds with these settings.
-    pub holds: bool
-    /// Share of the thresholds that a cap made finite, as the mean over the slices. For Bellman, the
-    /// share issued at the largest lambda.
-    pub capped: f64
-    pub covers: Quantity
-    pub metric: Metric
-    pub scope: Scope
-    /// The method models the censored sales.
-    pub censoring_aware: bool
+    pub holds: bool = false
+    /// Share of the thresholds that a cap made finite, as the mean over the slices. For `Bci`, the share
+    /// issued at the largest lambda.
+    pub capped: f64 = 0.0
+    pub covers: Quantity = .Latent
+    pub metric: Metric = .Coverage
+    pub scope: Scope = .Node
+    /// The law models the censored values.
+    pub censoring_aware: bool = false
 }
 
 /// Thresholds that the scores of a slice gave, and those that a cap replaced.
@@ -66,40 +71,14 @@ priv fn capped_share(slices: [Tally]) -> f64 {
     if count == 0 { 0.0 } else { sum / count.to_f64() }
 }
 
-/// The claim of a method. `flagged` tells that a target of the origins is censored.
-priv fn claim_of(method: Calibrator, slices: [Tally], flagged: bool) -> Claim {
-    let plain = Claim {
-        regime: .Unproven
-        delay_aware: true
-        holds: false
-        capped: capped_share(slices)
-        covers: if flagged { .Sales } else { .Demand }
-        metric: .Coverage
-        scope: .Node
-        censoring_aware: false
-    }
-    match method {
-        .Split { groups, .. } => Claim { scope: if groups is .Some(_) { .Pool } else { .Node }, ..plain }
-        .Recent { .. } | .Shortest { .. } | .Forest { .. } => plain
-        .Adaptive { cap, .. } | .Experts { cap, .. } => Claim { regime: .LongRun, holds: !cap, ..plain }
-        // The integral bounds the sum of the errors. Without it, nothing does.
-        .Pid { pid } => Claim { regime: .LongRun, holds: pid.ki > 0.0, ..plain }
-        .Tracker { .. } => Claim { regime: .LongRun, holds: true, ..plain }
-        .Risk { .. } => Claim { metric: .Risk, ..plain }
-        .Censored { law, method: censored } => {
-            let aware = law.censoring is .KaplanMeier
-            let modelled = Claim {
-                covers: if aware { .Demand } else { .Sales }
-                scope: if law.pool is .Some(_) { .Pool } else { .Node }
-                censoring_aware: aware
-                ..plain
-            }
-            match censored {
-                .KmSplit { .. } => modelled
-                .KmAdaptive { cap, .. } => Claim { regime: .LongRun, holds: !cap, ..modelled }
-                .Risk { .. } => Claim { regime: .LongRun, holds: true, metric: .Risk, ..modelled }
-                .Bellman { .. } => Claim { regime: .LongRun, ..modelled }
-            }
-        }
-    }
+/// The claim of a method on these scores. `flagged` tells that a target of the origins is censored.
+priv fn claim_of(setup: Setup, law: Option<Law>, slices: [Tally], flagged: bool) -> Claim {
+    let claim = Claim { capped: capped_share(slices), covers: if flagged { .Observed } else { .Latent }, ..setup.claim }
+    let .Some(shared) = law else { return claim }
+    claim.scope = if shared.pool is .Some(_) { .Pool } else { .Node }
+    // Ranks take the scores as they are, so only a flag makes a difference.
+    if ranking_on(setup, shared) is .Pool { return claim }
+    claim.censoring_aware = shared.censoring is .KaplanMeier
+    claim.covers = if claim.censoring_aware { .Latent } else { .Observed }
+    claim
 }

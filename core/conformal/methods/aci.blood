@@ -1,0 +1,34 @@
+// Adaptive conformal inference with a delay (Gibbs and Candès, 2021).
+namespace calibre
+
+/// Moves the miss rate that it aims at: down after a miss, up after a hit.
+///
+/// With a Kaplan-Meier `Law`, it is KMACI: a censored score counts as the miss that the law expects.
+@derive(Copy)
+pub struct Aci {
+    /// Step of the miss rate. A larger one adapts faster and gives less stable bounds.
+    pub gamma: f64 = 0.05
+    /// Last known origins that count.
+    pub window: u64 = 52
+    /// The largest score of the window replaces an infinite threshold. The guarantee then does not hold.
+    pub cap: bool = false
+}
+
+impl Calibrator<f64> for Aci {
+    fn initial_state(m: Self, alpha: f64) -> f64 { alpha }
+
+    @inline(always)
+    fn threshold(m: Self, mut rate: f64, known: Scores) -> f64 { known.quantile(1.0 - rate) }
+
+    @inline(always)
+    fn learn(m: Self, mut rate: f64, seen: Outcome) { rate -= m.gamma * seen.error }
+
+    fn check(m: Self, levels: [f64], score: Score, law: Option<Law>) -> () fails { Invalid } {
+        check_single(score)?
+        check_step(m.gamma)?
+        if law is .Some(_) { check_monotone(score)? }
+    }
+
+    @inline(always)
+    fn setup(m: Self) -> Setup { Setup { window: .Origins { last: m.window }, capped: m.cap, claim: Claim { regime: .LongRun, holds: !m.cap } } }
+}

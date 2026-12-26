@@ -1,0 +1,56 @@
+// Online quantile tracking, the first term of conformal PID control.
+namespace calibre
+
+/// A threshold that moves up by `lr * level` after a miss, and down by `lr * (1 - level)` after a hit. It starts at
+/// the conformal quantile of the seed when that is finite, or else at `start`.
+@derive(Copy)
+pub struct QuantileTracker {
+    /// Step, in the unit of the scores.
+    pub lr: f64
+    pub start: f64 = 0.0
+}
+
+/// The upper threshold, and the opposite of the lower one. Both have a value once `started`.
+@derive(Copy)
+priv struct Tracks { upper: f64, lower: f64, started: bool }
+
+impl Calibrator<Tracks> for QuantileTracker {
+    fn initial_state(m: Self, alpha: f64) -> Tracks { Tracks { upper: 0.0, lower: 0.0, started: false } }
+
+    @inline(always)
+    fn threshold(m: Self, mut now: Tracks, known: Scores) -> f64 {
+        if !now.started { now = tracks_from(m, known) }
+        now.upper
+    }
+
+    @inline(always)
+    fn interval(m: Self, mut now: Tracks, known: Scores) -> (f64, f64) {
+        if !now.started { now = tracks_from(m, known) }
+        (-now.lower, now.upper)
+    }
+
+    @inline(always)
+    fn learn(m: Self, mut now: Tracks, seen: Outcome) {
+        now.upper += m.lr * seen.error
+        now.lower += m.lr * seen.lower_error
+    }
+
+    fn check(m: Self, levels: [f64], score: Score, law: Option<Law>) -> () fails { Invalid } {
+        check_alone(law)?
+        if !is_positive(m.lr) { fail Invalid { reason: "lr must be finite and above 0" } }
+        if !m.start.is_finite() { fail Invalid { reason: "the first threshold must be finite" } }
+    }
+
+    @inline(always)
+    fn setup(m: Self) -> Setup { Setup { claim: Claim { regime: .LongRun, holds: true } } }
+}
+
+/// The conformal quantiles of the seed, or `start` where they are not finite. The lower tail is the upper one
+/// of the opposite scores.
+priv fn tracks_from(m: QuantileTracker, known: Scores) -> Tracks {
+    if known.known == 0 { return Tracks { upper: m.start, lower: m.start, started: true } }
+    let seed = sorted_scores(known)
+    let rank = conformal_rank(seed.len(), known.level)
+    if seed.is_empty() || rank > seed.len() { return Tracks { upper: m.start, lower: m.start, started: true } }
+    Tracks { upper: seed[rank - 1].to_f64(), lower: -seed[seed.len() - rank].to_f64(), started: true }
+}

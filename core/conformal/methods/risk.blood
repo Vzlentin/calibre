@@ -1,0 +1,146 @@
+// Conformal control of an expected loss: on a grid of thresholds (Angelopoulos et al., 2024), and online. The level is
+// one minus the risk to aim at.
+namespace calibre
+
+/// Slack on the mean cost, so that float drift cannot refuse a threshold that is exactly at the target.
+priv const COST_SLACK: f64 = 1e-12
+
+/// Candidate thresholds, from the tightest bounds to the widest ones.
+pub struct Grid {
+    /// Thresholds of the upper bound `[G]`, or `[N, G]` with `per_node`. A row increases.
+    pub upper: Vec<f64>
+    /// The matching thresholds of the lower bound, for `Score.Asymmetric`. A row decreases.
+    pub lower: Vec<f64> = []
+    /// One row per node, instead of one for all.
+    pub per_node: bool = false
+}
+
+/// The first candidate whose mean loss over all the known targets is at most one minus the level. It reads the
+/// truths, so it takes no seed, and it runs in `replay` only.
+pub struct RiskControl {
+    pub loss: Loss = .Miss
+    pub grid: Grid
+}
+
+/// The candidates of a node, and what they cost so far.
+priv struct Costs {
+    /// First candidate of the node in the grid.
+    from: u64
+    /// Sum of the costs of each candidate over the known targets, empty before the first origin.
+    sums: Vec<f64>
+    count: u64
+}
+
+impl Calibrator<Costs> for RiskControl {
+    fn initial_state(m: Self, alpha: f64) -> Costs { Costs { from: 0, sums: [], count: 0 } }
+
+    @inline(always)
+    fn threshold(m: Self, mut now: Costs, known: Scores) -> f64 {
+        if first_within(m.grid, mut now, known) is .Some(k) { m.grid.upper[k] } else { std.f64.INFINITY }
+    }
+
+    @inline(always)
+    fn interval(m: Self, mut now: Costs, known: Scores) -> (f64, f64) {
+        if first_within(m.grid, mut now, known) is .Some(k) { (m.grid.lower[k], m.grid.upper[k]) } else { (std.f64.NEG_INFINITY, std.f64.INFINITY) }
+    }
+
+    @inline(always)
+    fn learn(m: Self, mut now: Costs, seen: Outcome) {
+        let size = now.sums.len()
+        let sums = now.sums.slice_mut(0, size)
+        let uppers = m.grid.upper.view_of()[now.from..now.from + size]
+        if m.grid.lower.is_empty() {
+            for k in 0..size { sums[k] += cost_of(m.loss, shortfall_at(seen, 0.0, uppers[k])) }
+        } else {
+            let lowers = m.grid.lower.view_of()[now.from..now.from + size]
+            for k in 0..size { sums[k] += cost_of(m.loss, shortfall_at(seen, lowers[k], uppers[k])) }
+        }
+        now.count += 1
+    }
+
+    fn check(m: Self, levels: [f64], score: Score, law: Option<Law>) -> () fails { Invalid } {
+        check_alone(law)?
+        check_loss(m.loss)?
+        check_grid(m.grid, levels.len(), score)?
+    }
+
+    @inline(always)
+    fn setup(m: Self) -> Setup { Setup { claim: Claim { metric: .Risk }, reads_truths: true, steps: false } }
+}
+
+/// Position in the grid of the first candidate whose mean cost is at most the target, with one more origin of
+/// cost 1.
+@inline(always)
+priv fn first_within(g: Grid, mut now: Costs, known: Scores) -> Option<u64> {
+    if now.sums.is_empty() {
+        let size = g.upper.len() / (if g.per_node { known.nodes } else { 1 })
+        now.from = if g.per_node { known.node * size } else { 0 }
+        now.sums = Vec.filled<f64>(size, 0.0)
+    }
+    let most = (1.0 - known.band) * (now.count + 1).to_f64() + COST_SLACK
+    let first = std.slice.find_index(now.sums) { sum => sum + 1.0 <= most }
+    if first is .Some(k) { .Some(now.from + k) } else { .None }
+}
+
+priv fn check_grid(g: Grid, count: u64, score: Score) fails { Invalid } {
+    let rows = if g.per_node { count } else { 1 }
+    let size = g.upper.len()
+    if size == 0 || size % rows != 0 { fail Invalid { reason: "a grid needs a candidate, and as many for each node" } }
+    if g.lower.len() != (if score is .Asymmetric { size } else { 0 }) { fail Invalid { reason: "a grid needs a lower candidate for each upper one with the asymmetric score, and none with another" } }
+    for at in 0..size {
+        let first = at % (size / rows) == 0
+        let upper = g.upper[at].is_finite() && (first || g.upper[at] > g.upper[at - 1])
+        let lower = g.lower.is_empty() || (g.lower[at].is_finite() && (first || g.lower[at] < g.lower[at - 1]))
+        if !upper || !lower { fail Invalid { reason: "the candidates must be finite, and widen strictly" } }
+    }
+}
+
+/// A threshold that moves by `gamma * (loss - target risk)`. It starts at the first conformal quantile that the
+/// scores give, or at the largest score when that is infinite.
+///
+/// With a Kaplan-Meier `Law`, a censored score costs the loss that the law expects.
+@derive(Copy)
+pub struct OnlineRiskControl {
+    pub loss: Loss = .Miss
+    pub gamma: f64 = 0.05
+    /// Last known origins that count.
+    pub window: u64 = 52
+    /// The mean loss to aim at, one minus the level by default.
+    pub target_risk: Option<f64> = .None
+}
+
+/// The threshold, NaN before the first score, and the risk that starts it.
+@derive(Copy)
+priv struct Steered { threshold: f64, alpha: f64 }
+
+impl Calibrator<Steered> for OnlineRiskControl {
+    fn initial_state(m: Self, alpha: f64) -> Steered { Steered { threshold: std.f64.NAN, alpha } }
+
+    @inline(always)
+    fn threshold(m: Self, mut now: Steered, known: Scores) -> f64 {
+        if now.threshold.is_nan() && known.law.len() > 0 {
+            let first = known.quantile(1.0 - now.alpha)
+            now.threshold = if first == std.f64.INFINITY { known.law.largest() } else { first }
+        }
+        now.threshold
+    }
+
+    @inline(always)
+    fn learn(m: Self, mut now: Steered, seen: Outcome) { now.threshold += m.gamma * seen.error }
+
+    fn check(m: Self, levels: [f64], score: Score, law: Option<Law>) -> () fails { Invalid } {
+        check_single(score)?
+        check_monotone(score)?
+        check_step(m.gamma)?
+        if !(m.loss is .Miss) && !(score is .Signed) { fail Invalid { reason: "a loss in units of the truth needs the signed score" } }
+        for level in levels {
+            // One minus a tiny level rounds to 1.
+            check_risk(m.target_risk ?? 1.0 - level)?
+        }
+    }
+
+    @inline(always)
+    fn setup(m: Self) -> Setup {
+        Setup { window: .Origins { last: m.window }, loss: m.loss, target_risk: m.target_risk, claim: Claim { regime: .LongRun, holds: true, metric: .Risk }, on_law: true }
+    }
+}

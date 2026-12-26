@@ -1,12 +1,14 @@
 namespace calibre
 
 /// Forecasts of the targets of a stepper: `N` nodes, `C` columns and `O` origins.
-pub struct Columns {
+pub struct TargetForecasts {
     /// Forecasts `[N, C, O]`, or `[N, C, O, Q]` with `quantiles`. NaN is no forecast.
     pub points: Vec<f32>
     /// Periods `[N, C]` from an origin to the end of its target, at least 1.
     pub delays: Vec<u64>
     pub origins: Vec<u64>
+    /// Number of columns `C`.
+    pub columns: u64 = 1
     /// Levels `[Q]` in increasing order, empty for point forecasts.
     pub quantiles: Vec<f64> = []
 }
@@ -18,36 +20,44 @@ pub struct SeedScores {
     pub origins: Vec<u64>
 }
 
-/// A calibration in real time, one origin after the other.
+/// A replay that takes its scores one at a time, as a closed loop finds them.
 ///
 /// `record` gives the scores of a target at any time, and again when they change. `step` gives the
 /// thresholds of the next origin. They read a score only when its target is complete, and a complete
 /// target without a recorded score has none. With the scores of a `replay`, they are its thresholds.
 ///
 /// A late or changed score counts from the next step on, in the window and in the scales. It does not
-/// change the state of an online method, which learns from a score once, when its target is complete.
-/// `Recent`, `Shortest`, `Forest` and `Risk` have no steps.
-pub struct Stepper {
-    priv method: Calibrator
+/// change what the method remembers: a method learns from a score once, when its target is complete.
+/// `NexCp`, `EnbPi`, `Spci` and `RiskControl` have no steps.
+pub struct CalibratorStepper<S, M> {
+    priv method: M
+    priv setup: Setup
     priv book: Book
-    /// One state per node and column for a method that runs alone. Empty for one that runs on teams.
-    priv solos: Vec<Solo>
-    priv law: Law
+    /// One row per node and column when each node is alone, empty with a law.
+    priv rows: Vec<Row<S>>
+    /// The law of a method that reads one, and its teams.
+    priv law: Option<Law>
     priv teams: Teams
-    priv states: Vec<Team>
-    priv stage: Stage
+    priv states: Vec<Team<S>>
     /// Issued thresholds `[N, C, T, O]`: the lower one, then the upper one, when a score has a pair.
     priv thresholds: Vec<f32>
     priv next: u64
+}
+
+/// The scores of one node and column, and what the method remembers of them.
+priv struct Row<S> {
+    known: Scores
+    now: S
+    /// The lower thresholds `[O]` of a pair.
+    lowers: Vec<f32>
+    tally: Tally
 }
 
 /// The settings of a stepper, and the scores that it got.
 priv struct Book {
     score: Score
     levels: Vec<f64>
-    columns: Columns
-    /// Number of columns.
-    width: u64
+    targets: TargetForecasts
     seed: SeedScores
     schedules: Vec<Schedule>
     /// Schedule `[N, C]` of each node and column.
@@ -59,85 +69,95 @@ priv struct Book {
 
 priv fn trajectory_of(b: Book) -> Trajectory {
     Trajectory {
-        score: b.score, quantiles: b.columns.quantiles, levels: b.levels, columns: b.width, origins: b.columns.origins.len()
-        points: b.columns.points, scores: b.scores, stride: b.width * b.columns.origins.len(), censored: b.censored
+        score: b.score, quantiles: b.targets.quantiles, levels: b.levels, columns: b.targets.columns, origins: b.targets.origins.len()
+        points: b.targets.points, scores: b.scores, stride: b.targets.columns * b.targets.origins.len(), censored: b.censored
         seeds: b.seed.scores, seed_censored: b.seed.censored, seed_width: b.seed.origins.len()
         schedules: b.schedules, slots: b.slots
     }
 }
 
-/// Thresholds per cell.
-priv fn tails_of(score: Score) -> u64 { if score is .Asymmetric { 2 } else { 1 } }
-
-/// Start a stepper. `levels` has one level per node.
-pub fn Stepper.new(columns: Columns, levels: [f64], score: Score, method: Calibrator, seed: Option<SeedScores> = .None) -> Stepper fails { Invalid } {
-    let count = levels.len()
-    let n = columns.origins.len()
-    if count == 0 || n == 0 || !is_increasing(columns.origins) { fail Invalid { reason: "a stepper needs a node, and strictly increasing origins" } }
-    check_levels(levels, count)?
-    let width = columns.delays.len() / count
-    if width == 0 || columns.delays.len() != count * width { fail Invalid { reason: "each node and column needs a delay" } }
-    if columns.delays.contains(0) { fail Invalid { reason: "a target ends at least 1 period after its origin" } }
-    check_quantiles(columns.quantiles, score)?
-    if columns.points.len() != count * width * n * depth_of(columns.quantiles) {
-        fail Invalid { reason: "forecasts need a value per node, column, origin and quantile" }
-    }
-    check_method(method, levels, score)?
-    if method is .Recent { .. } | .Shortest { .. } | .Forest { .. } | .Risk { .. } { fail Invalid { reason: "only a replay takes this method" } }
-    check_delays(method, columns.delays, width)?
+/// Start before the first origin. `level` has one value for all the nodes, or one per node.
+pub fn CalibratorStepper.new<S, M: Calibrator<S>>(
+    move targets: TargetForecasts,
+    move method: M,
+    level: [f64],
+    score: Score,
+    seed: Option<SeedScores> = .None,
+    law: Option<Law> = .None,
+) -> CalibratorStepper<S, M> fails { Invalid } {
+    let n = targets.origins.len()
+    let width = targets.columns
+    let cells = targets.delays.len()
+    if n == 0 || !is_increasing(targets.origins) { fail Invalid { reason: "a stepper needs strictly increasing origins" } }
+    if width == 0 || cells == 0 || cells % width != 0 { fail Invalid { reason: "each node and column needs a delay" } }
+    if targets.delays.contains(0) { fail Invalid { reason: "a target ends at least 1 period after its origin" } }
+    check_quantiles(targets.quantiles, score)?
+    if targets.points.len() != cells * n * depth_of(targets.quantiles) { fail Invalid { reason: "forecasts need a value per node, column, origin and quantile" } }
+    let count = cells / width
+    let levels = each_level(level, count)?
+    let setup = check_method(method, levels, score, law, targets.delays, width)?
+    if !setup.steps || setup.reads_truths { fail Invalid { reason: "only a replay takes this method" } }
     let past = if seed is .Some(given) { given.clone() } else { SeedScores { scores: [], censored: [], origins: [] } }
-    let size = count * width * past.origins.len()
+    let size = cells * past.origins.len()
     if past.scores.len() != size || past.censored.len() != size || !is_increasing(past.origins) {
         fail Invalid { reason: "a seed needs a score and a flag per node, column and origin, and strictly increasing origins" }
     }
+    check_pending(setup, past.origins, targets.origins)?
 
-    check_pending(method, past.origins, columns.origins)?
-    let calendar = schedules(columns.delays.clone(), columns.origins, past.origins, is_pending(method))
-    let slots = [schedule_at(calendar, delay).to_u32() for delay in columns.delays]
-    let solos: Vec<Solo> = []
+    let calendar = schedules(targets.delays.clone(), targets.origins, past.origins, setup.pending)
+    let slots = [schedule_at(calendar, delay).to_u32() for delay in targets.delays]
+    let book = Book {
+        score, levels: move levels, targets: move targets, seed: move past, schedules: move calendar, slots: move slots
+        scores: Vec.filled<f32>(cells * n, std.f32.NAN), censored: Vec.filled<bool>(cells * n, false)
+    }
+    let read = law_of(setup, law)
+    let rows: Vec<Row<S>> = []
     let teams = Teams { order: [], weights: [], posts: [], columns: 1, shared: false }
-    let states: Vec<Team> = []
-    let law = team_law(method)
-    if is_solo(method) {
-        for at in 0..slots.len() {
-            let seeds = calendar[slots[at].to_u64()].seeds
-            let solo = new_solo(method, seeds + n)
-            let from = at * past.origins.len()
-            let _ = std.slice.copy_from(mut solo.scores.slice_mut(0, seeds), past.scores.view_of()[from..from + seeds])
-            start_solo(mut solo, method, calendar[slots[at].to_u64()], levels[at / width], score is .Asymmetric)
-            solos.push(move solo)
+    let states: Vec<Team<S>> = []
+    if read is .Some(shared) {
+        teams = form_teams(shared.pool, count, width, setup.candidates > 0, book.slots, book.schedules.len())
+        for post in teams.posts {
+            let team: Team<S> = new_team(setup, shared, count, teams.columns)
+            start_team(mut team, method, trajectory_of(book), members_of(teams, post))
+            states.push(move team)
         }
     } else {
-        teams = form_teams(law.pool, count, width, team_rule(method) is .Plan { .. }, slots, calendar.len())
-        states = [new_team(teams.columns) for _ in 0..teams.posts.len()]
+        for at in 0..cells { rows.push(start_row(method, setup, book, at)) }
     }
-    let cells = count * width * n
-    let book = Book {
-        score, levels: levels.to_vec(), columns: columns.clone(), width, seed: move past, schedules: move calendar, slots: move slots
-        scores: Vec.filled<f32>(cells, std.f32.NAN), censored: Vec.filled<bool>(cells, false)
-    }
-    for p in 0..states.len() { start_team(mut states[p], team_rule(method), trajectory_of(book), members_of(teams, teams.posts[p])) }
-    Stepper {
-        method: method.clone(), book: move book
-        solos: move solos, law: move law, teams: move teams, states: move states, stage: new_stage(method, width)
-        thresholds: Vec.filled<f32>(cells * tails_of(score), std.f32.NAN), next: 0
+    CalibratorStepper {
+        method: move method, setup, book: move book, rows: move rows, law: move read, teams: move teams, states: move states
+        thresholds: Vec.filled<f32>(cells * tails_of(score) * n, std.f32.NAN), next: 0
     }
 }
 
-/// Give the scores and censoring flags, one per node, of the target of origin `j` in column `c`.
-pub fn Stepper.record(mut s: Stepper, j: u64, c: u64, scores: [f32], censored: [bool]) fails { Invalid } {
+/// The schedule of the row `at` of `[N, C]`.
+priv fn schedule_of(b: Book, at: u64) -> view Schedule { b.schedules[b.slots[at].to_u64()] }
+
+/// Start the row `at` of `[N, C]` from the scores of the seed.
+priv fn start_row<S, M: Calibrator<S>>(m: M, setup: Setup, b: Book, at: u64) -> Row<S> {
+    let when = schedule_of(b, at)
+    let known = new_scores(setup, b.levels.len(), when.seeds + b.targets.origins.len())
+    let from = at * b.seed.origins.len()
+    let _ = std.slice.copy_from(mut known.history.slice_mut(0, when.seeds), b.seed.scores.view_of()[from..from + when.seeds])
+    restart(mut known, when, at / b.targets.columns, b.levels[at / b.targets.columns], b.score is .Asymmetric)
+    let now = m.initial_state(1.0 - known.level)
+    Row { known: move known, now: move now, lowers: if b.score is .Asymmetric { Vec.filled<f32>(b.targets.origins.len(), std.f32.NAN) } else { [] }, tally: Tally {} }
+}
+
+/// Give the scores and censoring flags, one per node, of the target of origin number `j` in column `c`.
+pub fn CalibratorStepper.record<S, M: Calibrator<S>>(mut s: CalibratorStepper<S, M>, j: u64, c: u64, scores: [f32], censored: [bool]) fails { Invalid } {
     let count = s.book.levels.len()
-    let n = s.book.columns.origins.len()
-    if j >= n || c >= s.book.width { fail Invalid { reason: "this target is outside the origins or the columns" } }
+    let n = s.book.targets.origins.len()
+    if j >= n || c >= s.book.targets.columns { fail Invalid { reason: "this target is outside the origins or the columns" } }
     if scores.len() != count || censored.len() != count { fail Invalid { reason: "each node needs a score and a flag" } }
     for node in 0..count {
-        let at = node * s.book.width + c
+        let at = node * s.book.targets.columns + c
         s.book.scores[at * n + j] = scores[node]
         s.book.censored[at * n + j] = censored[node]
-        if !s.solos.is_empty() {
-            let place = s.book.schedules[s.book.slots[at].to_u64()].seeds + j
-            s.solos[at].scores[place] = scores[node]
-            if place < s.solos[at].known { s.solos[at].stale = true }
+        if !s.rows.is_empty() {
+            let place = schedule_of(s.book, at).seeds + j
+            s.rows[at].known.history[place] = scores[node]
+            if place < s.rows[at].known.known { s.rows[at].known.stale = true }
         }
     }
     for p in 0..s.states.len() {
@@ -146,73 +166,88 @@ pub fn Stepper.record(mut s: Stepper, j: u64, c: u64, scores: [f32], censored: [
     }
 }
 
-/// Thresholds `[N, C]` of the origin `o`, which must be the next one. For a score with a pair of them,
-/// `[N, C, 2]`, the lower one first.
-pub fn Stepper.step(mut s: Stepper, o: u64) -> Vec<f32> fails { Invalid } {
-    let n = s.book.columns.origins.len()
-    if o != s.next || o >= n { fail Invalid { reason: "the origins of a stepper come in order" } }
+/// Thresholds `[N, C]` of the next origin. For `Score.Asymmetric`, `[N, C, 2]`, the lower one first.
+pub fn CalibratorStepper.step<S, M: Calibrator<S>>(mut s: CalibratorStepper<S, M>) -> Vec<f32> fails { Invalid } {
+    let n = s.book.targets.origins.len()
+    let o = s.next
+    if o >= n { fail Invalid { reason: "the stepper has no origin left" } }
     let tails = tails_of(s.book.score)
-    for at in 0..s.solos.len() {
-        step_solo(mut s.solos[at], s.method, s.book.schedules[s.book.slots[at].to_u64()], o, o + 1, mut s.thresholds.slice_mut(at * tails * n, (at + 1) * tails * n))
+    for at in 0..s.rows.len() {
+        let when = schedule_of(s.book, at)
+        // The upper thresholds come after the lower ones.
+        let uppers = s.thresholds.slice_mut((at * tails + tails - 1) * n, (at + 1) * tails * n)
+        let targets = Targets { score: s.book.score, quantiles: [], cells: [], truths: [] }
+        if tails == 2 {
+            follow(s.method, mut s.rows[at].now, mut s.rows[at].known, when, targets, o, o + 1, true, mut s.rows[at].tally, mut s.rows[at].lowers, mut uppers)
+            s.thresholds[at * tails * n + o] = s.rows[at].lowers[o]
+        } else {
+            follow(s.method, mut s.rows[at].now, mut s.rows[at].known, when, targets, o, o + 1, false, mut s.rows[at].tally, mut s.rows[at].lowers, mut uppers)
+        }
     }
-    for p in 0..s.states.len() {
-        let who = members_of(s.teams, s.teams.posts[p])
-        let rows = who.columns * tails
-        let now = Vec.filled<f32>(who.nodes.len() * rows, 0.0)
-        step_team(mut s.states[p], team_rule(s.method), s.law, trajectory_of(s.book), who, o, mut s.stage, mut now)
-        for i in 0..who.nodes.len() {
-            let to = (who.nodes[i] * s.book.width + who.first) * tails
-            for k in 0..rows { s.thresholds[(to + k) * n + o] = now[i * rows + k] }
+    if s.law is .Some(law) {
+        for p in 0..s.states.len() {
+            let who = members_of(s.teams, s.teams.posts[p])
+            let rows = who.columns * tails
+            let now = Vec.filled<f32>(who.nodes.len() * rows, 0.0)
+            step_team(mut s.states[p], s.method, law, trajectory_of(s.book), who, o, mut now)
+            for i in 0..who.nodes.len() {
+                let to = (who.nodes[i] * s.book.targets.columns + who.first) * tails
+                for k in 0..rows { s.thresholds[(to + k) * n + o] = now[i * rows + k] }
+            }
         }
     }
     s.next += 1
     [s.thresholds[k * n + o] for k in 0..s.thresholds.len() / n]
 }
 
-/// The steps as the bounds of a `replay`, with the truths `[N, C, O]` that gave the recorded scores.
-priv fn into_bounds(move s: Stepper, truths: [f32]) -> Bounds {
-    let count = s.book.levels.len()
-    let n = s.book.columns.origins.len()
-    let size = s.book.width * n
-    let score = s.book.score
-    let pair = score is .Asymmetric
-    let limits = tails_of(score) * n
-    let row = fields_of(score) * size
-    let cells = Vec.filled<f32>(count * row, 0.0)
-    let depth = depth_of(s.book.columns.quantiles)
-    for node in 0..count {
-        let block = cells.slice_mut(node * row, (node + 1) * row)
-        let (truth, scores) = (place_of(.Truth, size), place_of(.Score, size))
-        let _ = std.slice.copy_from(mut block[truth..truth + size], truths[node * size..(node + 1) * size])
-        let _ = std.slice.copy_from(mut block[scores..scores + size], s.book.scores.view_of()[node * size..(node + 1) * size])
-        for c in 0..s.book.width {
-            let at = node * s.book.width + c
-            write_thresholds(s.thresholds.view_of()[at * limits..(at + 1) * limits], pair, c, size, mut block)
-            write_bounds(score, s.book.columns.quantiles, s.book.columns.points.view_of()[at * n * depth..(at + 1) * n * depth], c, size, mut block)
-        }
-    }
-    let points = s.book.columns.points.clone()
-    let censored = s.book.censored.clone()
-    let columns = s.book.width
-    let (_, claim) = s.finish()
-    Bounds { cells: move cells, points: move points, censored: move censored, count, columns, origins: n, claim }
-}
-
 /// All thresholds `[N, C, O]`, or `[N, C, O, 2]` with a pair of them, and their claim. A threshold is
 /// NaN at an origin without a step.
-pub fn Stepper.finish(move s: Stepper) -> (Vec<f32>, Claim) {
-    let slices = Vec.filled<Tally>(s.book.width * s.book.schedules.len(), Tally {})
-    for at in 0..s.solos.len() { add_tally(mut slices[at % s.book.width * s.book.schedules.len() + s.book.slots[at].to_u64()], s.solos[at].tally) }
-    for p in 0..s.states.len() { add_tally(mut slices[slice_of(trajectory_of(s.book), s.teams, s.teams.posts[p])], s.states[p].tally) }
-    let claim = claim_of(s.method, slices, s.book.censored.contains(true))
+pub fn CalibratorStepper.finish<S, M: Calibrator<S>>(move s: CalibratorStepper<S, M>) -> (Vec<f32>, Claim) {
+    let claim = claim_so_far(s)
     let tails = tails_of(s.book.score)
     if tails == 1 { return (move s.thresholds, claim) }
-    let n = s.book.columns.origins.len()
+    let n = s.book.targets.origins.len()
     let out = Vec.with_capacity<f32>(s.thresholds.len())
-    for at in 0..s.book.levels.len() * s.book.width {
+    for at in 0..s.book.levels.len() * s.book.targets.columns {
         for o in 0..n {
             for tail in 0..tails { out.push(s.thresholds[(at * tails + tail) * n + o]) }
         }
     }
     (move out, claim)
+}
+
+priv fn claim_so_far<S, M: Calibrator<S>>(s: CalibratorStepper<S, M>) -> Claim {
+    let slices = Vec.filled<Tally>(s.book.targets.columns * s.book.schedules.len(), Tally {})
+    for at in 0..s.rows.len() { add_tally(mut slices[at % s.book.targets.columns * s.book.schedules.len() + s.book.slots[at].to_u64()], s.rows[at].tally) }
+    for p in 0..s.states.len() { add_tally(mut slices[slice_of(trajectory_of(s.book), s.teams, s.teams.posts[p])], s.states[p].tally) }
+    claim_of(s.setup, s.law, slices, s.book.censored.contains(true))
+}
+
+/// The steps as the bounds of a `replay`, with the origins and the truths `[N, C, O]` that gave the recorded
+/// scores.
+priv fn stepped_bounds<S, M: Calibrator<S>>(s: CalibratorStepper<S, M>, truths: [f32], origins: [u64]) -> Bounds {
+    let count = s.book.levels.len()
+    let n = origins.len()
+    let size = s.book.targets.columns * n
+    let score = s.book.score
+    let pair = score is .Asymmetric
+    let limits = tails_of(score) * n
+    let row = fields_of(score) * size
+    let cells = Vec.filled<f32>(count * row, 0.0)
+    let depth = depth_of(s.book.targets.quantiles)
+    for node in 0..count {
+        let block = cells.slice_mut(node * row, (node + 1) * row)
+        let (truth, scores) = (place_of(.Truth, size), place_of(.Score, size))
+        let _ = std.slice.copy_from(mut block[truth..truth + size], truths[node * size..(node + 1) * size])
+        let _ = std.slice.copy_from(mut block[scores..scores + size], s.book.scores.view_of()[node * size..(node + 1) * size])
+        for c in 0..s.book.targets.columns {
+            let at = node * s.book.targets.columns + c
+            write_thresholds(s.thresholds.view_of()[at * limits..(at + 1) * limits], pair, c, size, mut block)
+            write_bounds(score, s.book.targets.quantiles, s.book.targets.points.view_of()[at * n * depth..(at + 1) * n * depth], c, size, mut block)
+        }
+    }
+    Bounds {
+        cells: move cells, points: s.book.targets.points.clone(), censored: s.book.censored.clone(), count, columns: s.book.targets.columns
+        origins: origins.to_vec(), claim: claim_so_far(s)
+    }
 }

@@ -13,4 +13,8 @@
 /// A period is a position on the calendar of the panel, from 0. An origin is the last period that a
 /// forecast has seen, and step 1 is the period after it. A node is a series, or a group of series that
 /// `Hierarchy` adds up. NaN is an unknown value. The library reads no file, clock or environment.
+///
+/// A conformal method is a type that fills the contract `Calibrator`: one of the library, or your own. A `Law` is an
+/// option of the call, next to any method, for pools of nodes and for censored values. Papers have other names for two of
+/// these pairs: `RollingSplit` with a Kaplan-Meier law is KMSplit, and `Aci` with one is KMACI.
 Package { name: "calibre", caps: [], test_caps: [.Scheduler] }

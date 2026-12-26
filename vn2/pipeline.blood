@@ -71,7 +71,7 @@ priv fn run(folder: str, setup: Setup) -> Backtest needs { std.sys.Fs, std.tasks
     // An upper bound on the demand of the week that each order covers.
     let policy = calibre.Policy.new(.ProjectedOrderUpTo, LEAD_TIME, REVIEW, .None, true, 1)?
     let level = calibre.critical_ratio(HOLDING, SHORTAGE)?
-    let bounds = calibre.replay(nodes, truth, policy.target(), Vec.filled<f64>(nodes.count, level), .Signed, .Pid { pid: calibre.Pid {} })?
+    let bounds = calibre.replay(nodes, calibre.ConformalPid {}, truth, target: policy.target(), level: [level])?
 
     // The policy needs the series at the decisions only: no aggregate, and no calibration origin.
     let columns = bounds.columns
