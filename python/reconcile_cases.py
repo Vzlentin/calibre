@@ -106,6 +106,8 @@ REFUSALS = ("no OOB model", "PassThrough requires M == 1", "validation_end must 
 
 
 def forecast(c: dict) -> dict[str, np.ndarray]:
+    if c["max_history"] and c["max_history"] < (c["size"], c["min_samples"], 3)[c["model"]]:
+        return {}
     match MODELS[c["model"]]:
         case "SeasonalNaive":
             model = SeasonalNaive(c["size"])

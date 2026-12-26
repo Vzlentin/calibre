@@ -33,6 +33,8 @@ class Probe(BaseEstimator):
     """
 
     def fit(self, x, y):
+        if len(y) == 0:
+            raise ValueError("Input data must be 2 dimensional and non empty.")
         self.target_, self.level_ = float(np.mean(np.asarray(y, float))), float(self.row(x).mean())
         return self
 
@@ -62,6 +64,8 @@ def model(c: dict, m: int, threads: int):
 
 def panel(c: dict, threads: int) -> np.ndarray:
     freq, horizon = FREQS[c["freq"]], c["horizon"]
+    if c["max_history"] and c["lookback"] > c["max_history"]:
+        raise ValueError("lookback is above max_history")
     dates = pd.DatetimeIndex(np.asarray(c["days"], "datetime64[D]").astype("datetime64[ns]"))
     n, periods = len(c["starts"]), len(dates) - horizon
     names = np.array([f"s{100000 + i}" for i in range(n)])

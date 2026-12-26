@@ -28,7 +28,7 @@ from calibre import (BootstrapConfig, FitResiduals, FrozenBestPerStratum, Hierar
                      ProjectedOrderUpTo, RolloutResult, RolloutStep, Timeline, WindowAverage, bootstrap_ci, critical_ratio, iter_rollout, replay,
                      residual_window, rolling_forecasts, rollout, rollout_closed_loop)
 from case_check import calendar, names, panel, stand_in
-from conformal_cases import SETTINGS, calibrator, claim, forecasts, score
+from conformal_cases import REFUSALS as CONFORMAL_REFUSALS, SETTINGS, calibrator, claim, forecasts, score
 
 POLICIES = ("OrderUpTo", "ProjectedOrderUpTo")
 STATISTICS = ("mean", "sum", "rmse")
@@ -210,7 +210,12 @@ def vn2(c: dict) -> dict[str, np.ndarray]:
 
 
 def answer(kind: str, case: dict) -> dict[str, np.ndarray]:
-    return {"rollout": opened, "closed": closed, "timeline": timeline, "interval": interval, "vn2": vn2}[kind](case)
+    try:
+        return {"rollout": opened, "closed": closed, "timeline": timeline, "interval": interval, "vn2": vn2}[kind](case)
+    except ValueError as error:
+        if any(reason in str(error) for reason in CONFORMAL_REFUSALS):
+            return {}
+        raise
 
 
 if __name__ == "__main__":

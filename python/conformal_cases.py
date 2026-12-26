@@ -123,7 +123,7 @@ KINDS = {
     },
     "pinball": {"tau": "milli", "truth": "reals", "bound": "reals"},
 }
-REFUSALS = ("NexCP level must be strictly below rho", "cannot use seed scores")
+REFUSALS = ("NexCP level must be strictly below rho", "cannot use seed scores", "can never give a finite bound")
 
 
 def score(c: dict) -> Score:
