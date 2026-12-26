@@ -1,58 +1,150 @@
 # Calibre
 
-Forecasting and conformal prediction for panels of time series, written from scratch in
+Forecasts, conformal bounds and stock orders for panels of time series, written from scratch in
 [Blood](https://blood-lang.org). No Nixtla, no NumPy, no Python at run time.
+
+How much coffee and tea will the shop sell in the next two weeks, at most?
+
+```rust
+namespace first
+
+/// How much coffee and tea will the shop sell in the next two weeks, at most?
+pub fn main() needs { std.sys.Stdio } fails { calibre.Invalid, std.sys.IoError } {
+    provide { std.tasks.PoolTasks } {
+        // The units sold each week, oldest first.
+        let sales = calibre.Panel.complete(["coffee", "tea"], [
+            52.0, 47.0, 55.0, 61.0, 49.0, 50.0, 58.0, 46.0, 53.0, 57.0, 48.0, 54.0, 51.0, 56.0, 60.0, 47.0
+            18.0, 22.0, 17.0, 25.0, 20.0, 19.0, 23.0, 16.0, 21.0, 24.0, 18.0, 20.0, 22.0, 19.0, 26.0, 21.0
+        ])?
+
+        // From each of the last 12 weeks, forecast the 2 weeks after it.
+        let forecasts = calibre.forecast(sales, calibre.WindowAverage { window: 4 }, sales.last_periods(12), 2)?
+
+        // The errors so far give the bound: 4 times out of 5, the total of the two weeks stays under it.
+        let bounds = calibre.replay(forecasts, calibre.RollingSplit {}, sales, target: .Span { first: 1, last: 2 }, level: [0.8])?
+
+        for s in 0..sales.count() {
+            std.sys.Stdio.write_out("${sales.series[s]}: at most ${bounds.last(s, .Upper)} in the next two weeks\n")?
+        }
+    }
+}
+```
+
+You need Blood 0.0.22, and Clang 16 or newer on Linux. Run every command from the root of this repository.
+
+```sh
+blood run first.main
+```
+
+```text
+coffee: at most 115.5 in the next two weeks
+tea: at most 50.0 in the next two weeks
+```
+
+The bounds come from the errors of the past forecasts. That is conformal prediction, and it works with any model.
+
+The whole pipeline is five verbs: `forecast`, `combine`, `reconcile`, `replay` and `rollout`.
+[`core/package.blood`](core/package.blood) says what each one does, and defines the words and the letters of the docs.
+[`vn2/pipeline.blood`](vn2/pipeline.blood) runs all five, from the sales to the orders.
+[`examples/live`](examples/live/live.blood) is a shop that orders every Monday from its files.
+
+This starts a program of your own from the first one, then lists what the library has:
+
+```sh
+blood new examples/my_shop
+(cd examples/my_shop && blood pkg add ../../core --name calibre)
+sed 's/^namespace first/namespace my_shop/' examples/first/first.blood > examples/my_shop/main.blood
+blood run my_shop.main
+blood map core --docs
+```
+
+`blood show calibre.RollingSplit` gives the settings of a method and their defaults, and `blood show --docs calibre.replay`
+the doc of a function.
 
 This branch is a rewrite of the Python library on `main`. It's early, and Blood itself is pre-alpha.
 
-## What works
+## Add a method
 
-| | |
+A method is a struct for its settings, a type for what it remembers of one series, and two or three functions. This one is
+in [`examples/new_method`](examples/new_method/new_method.blood), and the library does not change:
+
+```rust
+/// Adaptive conformal inference with steps that shrink: it adapts fast at first, then it settles.
+///
+///     alpha(t + 1) = alpha(t) - gamma / t^decay * (miss(t) - alpha)
+///     q(t + 1)     = the quantile of the past scores at the level 1 - alpha(t + 1)
+@derive(Copy)
+pub struct SettlingAci {
+    pub gamma: f64 = 0.2
+    pub decay: f64 = 0.6
+}
+
+/// What the method remembers of one series.
+@derive(Copy)
+pub struct Memory {
+    pub alpha: f64
+    pub t: f64
+}
+
+impl calibre.Calibrator<Memory> for SettlingAci {
+    fn initial_state(m: Self, alpha: f64) -> Memory { Memory { alpha, t: 0.0 } }
+
+    fn threshold(m: Self, mut now: Memory, known: calibre.Scores) -> f64 { known.quantile(1.0 - now.alpha) }
+
+    // `seen.error` is miss(t) - alpha.
+    fn learn(m: Self, mut now: Memory, seen: calibre.Outcome) {
+        now.t += 1.0
+        now.alpha -= m.gamma / std.f64.pow(now.t, m.decay) * seen.error
+    }
+}
+```
+
+At each origin, the library calls `learn` for each target that is now complete, then `threshold`. `known.quantile` ranks the
+past scores, and a score is the truth minus its forecast by default. `replay` runs the method on every series and origin, in
+parallel:
+
+```sh
+blood run new_method.main
+```
+
+```text
+method         coverage   pinball loss
+SettlingAci    88.3%      8.59
+Aci            89.6%      8.12
+RollingSplit   89.1%      8.51
+ConformalPid   86.9%      7.65
+```
+
+A bound at 90% should cover 90% of the weeks, with a low loss.
+
+The other steps of the pipeline have a contract too:
+
+| You add | You write | You get |
+|---|---|---|
+| a conformal method, `Calibrator` | `initial_state`, `threshold`, maybe `learn` | `replay` and the closed loop, with late targets, pools of series and censored values |
+| a model, `Forecaster` | `predict` | `forecast` on every series and origin |
+| a combiner, `Combiner` | `weigh` | `combine`, with the errors that are known at each origin |
+| a reconciler, `Reconciler` | `spread`: how far off each node is | `reconcile` |
+| a policy, `Policy` | `lead_time`, `review`, `target`, `act` | `order` for one period, and `rollout` through a `PolicyStepper` |
+| another source of orders, `OrderStepper` | `step`, `order_steps`, maybe `record` | `rollout` |
+
+[`cases/contracts_tests.blood`](cases/contracts_tests.blood) has a small one of each.
+
+## The folders
+
+| Folder | What is in it |
 |---|---|
-| Data | `Panel` with series of different lengths, `Hierarchy` from attributes |
-| Forecasts | `SeasonalNaive`, `WindowAverage`, `Ar1`, `SeasonalArima` for ARIMA(1,0,1)(0,1,0) with a constant, `BootstrapEnsemble` |
-| Global models | `GlobalForecaster` trains any regressor on lags, rolling and expanding means, date features, covariates and scaled series, with refits and pools |
-| Boosted trees | `Booster`, a regressor on histograms with missing values, for the squared, Poisson, Tweedie and quantile loss |
-| Model choice | `BestPerStratum`, `FrozenBestPerStratum`, `ExpWeights` |
-| Reconciliation | bottom-up, `Ols`, `WlsStruct`, `WlsVar`, `MinTShrink`, for forecasts and their errors |
-| Conformal | rolling split, also on pools of nodes, NexCP, EnbPI, SPCI, delayed ACI, DtACI, conformal PID, quantile tracking and risk control, per step or on spans of steps, with a level per node, a seed from the errors of a fit, and the guarantee of each method |
-| Scores | one-sided, symmetric or asymmetric on point forecasts, CQR and quantile curves on quantile forecasts, and the pinball loss |
-| Censored sales | Kaplan-Meier split and ACI, online risk control and Bellman conformal inference, with score scales and pools of nodes |
-| Inventory | order-up-to and projected order-up-to policies, rollouts with lost sales, also in a closed loop where the bounds learn from the sales that the orders allow, backtest timelines, bootstrap intervals |
-
-```rust
-let panel = calibre.Panel.new(move series, periods, move data, move indptr, move starts)?
-let hierarchy = calibre.Hierarchy.from_attributes(panel.series, attributes, levels: [[0], [1], [0, 1]])?
-let truth = hierarchy.aggregate(panel)?
-
-let forecasts = calibre.forecast(panel, calibre.SeasonalNaive { season: 7 }, origins, 28)?
-let nodes = calibre.reconcile(forecasts, calibre.BottomUp {}, hierarchy)?
-
-// 90% upper bound on the total of the next 7 days, at every origin
-let week = calibre.Target.Span { first: 1, last: 7 }
-let bounds = calibre.replay(nodes, calibre.RollingSplit { window: 28 }, truth, target: week, level: [0.9])?
-bounds.of(0, .Upper)
-```
-
-A stockout hides demand, so its sales are only a lower limit. Give the flags of those days to
-`Panel.with_censored`, and a `Law` to `replay`. It works next to the method, so `RollingSplit` becomes KMSplit, and `Aci`
-becomes KMACI:
-
-```rust
-let demand = calibre.replay(nodes, calibre.RollingSplit {}, truth, target: week, level: [0.9], law: .Some(calibre.Law {}))?
-```
-
-A bound only reads the targets that were complete at its origin.
-
-In production, a `CalibratorStepper` gives the same thresholds one origin at a time. A score can come late, come
-early, change, or never come. NexCP, EnbPI, SPCI and risk control only run in `replay`:
-
-```rust
-let targets = calibre.TargetForecasts { points: move points, delays: move delays, origins: move origins }
-let stepper = calibre.CalibratorStepper.new(move targets, calibre.RollingSplit { window: 28 }, [0.9], .Signed)?
-stepper.record(j, 0, scores, censored)?   // the scores of the target of origin j, column 0
-let thresholds = stepper.step()?
-```
+| [`core/data`](core/data) | `Panel` with series of different lengths, `Hierarchy` from attributes, `Forecasts` and how to save them |
+| [`core/forecast`](core/forecast) | `forecast` with `SeasonalNaive`, `WindowAverage`, `Ar1` and `SeasonalArima`, which is ARIMA(1,0,1)(0,1,0) with a constant. `BootstrapEnsemble`. `GlobalForecaster` trains any regressor on lags, means, dates, covariates and scaled series, with refits and pools. `Booster` has boosted trees for the squared, Poisson, Tweedie and quantile loss |
+| [`core/combine`](core/combine) | `combine` with `BestPerStratum`, `FrozenBestPerStratum` and `ExpWeights` |
+| [`core/reconcile`](core/reconcile) | `reconcile` with `BottomUp`, `Ols`, `WlsStruct`, `WlsVar` and `MinTShrink`, for forecasts and their errors |
+| [`core/conformal`](core/conformal) | `replay` with `RollingSplit`, `NexCp`, `EnbPi`, `Spci`, `Aci`, `DtAci`, `ConformalPid`, `QuantileTracker`, `RiskControl`, `OnlineRiskControl` and `Bci`, on steps or spans of steps. Scores for points and quantiles. A `Law` for pools of nodes and for sales that a stockout cut short. `CalibratorStepper` gives the thresholds one origin at a time |
+| [`core/inventory`](core/inventory) | `rollout` and `rollout_closed_loop` with `OrderUpTo` and `ProjectedOrderUpTo`, and the `Timeline` of a backtest |
+| [`core/stats`](core/stats) | `bootstrap_ci`, the interval of a mean, a sum or a root mean square |
+| [`examples`](examples) | `first`, `new_method` and `live` |
+| [`vn2`](vn2) | the VN2 inventory competition, from the CSV files to the cost |
+| [`m5`](m5) | the M5 benchmark |
+| [`cases`](cases), [`python`](python) | the random cases that compare every step with the Python library |
 
 ## Accuracy
 
@@ -119,9 +211,7 @@ The outputs are bit-identical. The Python version runs mostly on one core, and p
 the algorithm: Blood slides a sorted window where NumPy sorts at every origin. Per-stage times are in
 [`results/`](results).
 
-## Run it
-
-You need Blood 0.0.22, and Clang 16 or newer on Linux.
+## Run the checks
 
 ```sh
 ./repro.py build            # check, test, lint, compile

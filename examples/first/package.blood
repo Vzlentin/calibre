@@ -1,0 +1,7 @@
+/// The first program: how much coffee and tea will the shop sell in the next two weeks, at most?
+Package {
+    name: "first"
+    entry: "first.main"
+    caps: [.Stdio, .Scheduler]
+    deps: [Dep { name: "calibre", caps: [] }]
+}

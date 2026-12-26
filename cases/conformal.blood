@@ -142,7 +142,7 @@ priv fn grid_of(s: Settings) -> calibre.Grid {
 priv enum Job {
     Replay { forecasts: calibre.Forecasts, truth: calibre.Panel, target: calibre.Target, seed: Option<calibre.FitErrors> },
     Steps { targets: calibre.TargetForecasts, seed: Option<calibre.SeedScores>, events: Events },
-    ClosedLoop { state: calibre.InventoryState, policy: calibre.Policy, forecasts: calibre.Forecasts, demand: Vec<f32>, stock: Stock, seed: Option<calibre.FitErrors> },
+    ClosedLoop { state: calibre.InventoryState, rule: Rule, forecasts: calibre.Forecasts, demand: Vec<f32>, stock: Stock, seed: Option<calibre.FitErrors> },
 }
 
 priv enum Done {
@@ -157,8 +157,8 @@ priv fn run_method<S, M: calibre.Calibrator<S>>(job: Job, move method: M, levels
     match job {
         .Replay { forecasts, truth, target, seed } => .Replay { bounds: calibre.replay(forecasts, method, truth, target: target, level: levels, score: score, law: move law, seed: seed.clone())? }
         .Steps { targets, seed, events } => .Steps { answer: run_steps(calibre.CalibratorStepper.new(targets.clone(), move method, levels, score, seed, law)?, targets.origins.len(), levels.len(), events)? }
-        .ClosedLoop { state, policy, forecasts, demand, stock, seed } => .ClosedLoop { result: calibre.rollout_closed_loop(
-            state, policy.clone(), forecasts, move method, demand, stock.holding, stock.shortage,
+        .ClosedLoop { state, rule, forecasts, demand, stock, seed } => .ClosedLoop { result: calibre.rollout_closed_loop(
+            state, rule.clone(), forecasts, move method, demand, stock.costs,
             level: levels, score: score, law: move law, seed: seed.clone(), order_steps: .Some(stock.order_steps),
         )? }
     }
@@ -238,7 +238,7 @@ priv fn replayed(mut w: Words) -> Vec<f32> needs { std.tasks.Tasks } fails { cal
     out
 }
 
-/// The errors `[N, H, K]` of a seed, `.None` when there are none.
+/// The errors `[N, H, O]` of a seed, `.None` when there are none.
 priv fn seed_of(move errors: Vec<f32>, count: u64, horizon: u64, move origins: Vec<u64>) -> Option<calibre.FitErrors> fails { calibre.Invalid } {
     if errors.is_empty() { .None } else { .Some(calibre.FitErrors.new(move errors, count, horizon, move origins)?) }
 }

@@ -1,0 +1,17 @@
+namespace cases
+
+priv const PROGRAMS: [str; 3] = ["examples/first/first.blood", "examples/new_method/new_method.blood", "examples/live/live.blood"]
+
+test "all the Blood code of the README is in an example" {
+    provide { std.sys.Host } {
+        let programs: Vec<str> = []
+        for path in PROGRAMS { programs.push("\n${std.sys.Fs.read_text(path)?}\n") }
+        // GitHub has no colors for Blood, so its fences say `rust`.
+        let parts = std.sys.Fs.read_text("README.md")?.split("\n```rust\n")
+        assert parts.len() > 1
+        for i in 1..parts.len() {
+            let code = parts[i][0..parts[i].find("\n```")?]
+            if !programs.any({ program => program.contains("\n$code\n") }) { std.test.fail_msg("block $i of the README is in no example") }
+        }
+    }
+}

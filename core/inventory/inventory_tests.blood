@@ -1,57 +1,96 @@
 namespace calibre
 
-/// The arguments of a rollout with a `Policy.Stepper`. Each test changes some of them.
+@derive(Copy)
+priv enum Kind { UpTo, Projected }
+
+priv const KINDS: [Kind; 2] = [Kind.UpTo, Kind.Projected]
+
+priv const COSTS: UnitCosts = UnitCosts { holding: 0.2, shortage: 1.0 }
+
+/// The arguments of a rollout with a `PolicyStepper`. Each test changes some of them.
 priv struct Arguments {
     on_hand: Vec<f32>
     in_transit: Vec<f32>
-    /// Slots of `in_transit` per series.
-    slots: u64
-    kind: Policy.Kind
+    kind: Kind
     lead_time: u64
     review: u64
     max_order: Option<Vec<f32>>
     round_orders: bool
-    lookahead_steps: u64
-    /// Series and columns of `points` and `bounds`, which are `[count, columns, O]`.
-    count: u64
-    columns: u64
-    points: Vec<f32>
-    bounds: Vec<f32>
-    step_points: Option<Vec<f32>>
+    lookahead: u64
+    forecasts: Forecasts
+    bounds: Bounds
+    decisions: std.Range
     demand: Vec<f32>
-    order_steps: Option<u64>
 }
 
-/// Two series, a lead time of 1, and an order in each of 3 periods. Both policies take it: column 1
-/// is the arrival step of a projection.
-priv fn sound(kind: Policy.Kind) -> Arguments {
+/// Forecasts `[count, H, O]` from the origins 0, 1 and so on.
+priv fn steps_of(points: [f32], count: u64, horizon: u64) -> Forecasts {
+    Forecasts { points: points.to_vec(), count, horizon, origins: [o for o in 0..points.len() / (count * horizon)] }
+}
+
+/// Points and upper bounds `[count, O]` of a target with one column, from the same origins.
+priv fn bounds_on(points: [f32], uppers: [f32], count: u64) -> Bounds {
+    let n = uppers.len() / count
+    let row = fields_of(.Signed) * n
+    let cells = Vec.filled<f32>(count * row, std.f32.NAN)
+    for s in 0..count {
+        for o in 0..n { cells[s * row + place_of(.Upper, n) + o] = uppers[s * n + o] }
+    }
+    Bounds { cells: move cells, points: points.to_vec(), censored: [], count, columns: 1, origins: [o for o in 0..n], claim: Claim {} }
+}
+
+/// The same point and the same bound for each of `count` series and `origins`.
+priv fn even_plan(count: u64, origins: u64) -> (Forecasts, Bounds) {
+    let size = count * origins
+    (steps_of(Vec.filled<f32>(2 * size, 4.0), count, 2), bounds_on(Vec.filled<f32>(size, 4.0), Vec.filled<f32>(size, 9.0), count))
+}
+
+/// Two series, a lead time of 1, and an order in each of 3 periods.
+priv fn sound(kind: Kind) -> Arguments {
+    let (forecasts, bounds) = even_plan(2, 3)
     Arguments {
         on_hand: [3.0, 0.0]
         in_transit: [1.0, 2.0]
-        slots: 1
         kind
         lead_time: 1
         review: 1
         max_order: .None
         round_orders: false
-        lookahead_steps: 1
-        count: 2
-        columns: 2
-        points: Vec.filled<f32>(12, 4.0)
-        bounds: Vec.filled<f32>(12, 9.0)
-        step_points: .None
+        lookahead: 1
+        forecasts: move forecasts
+        bounds: move bounds
+        decisions: 0..3
         demand: Vec.filled<f32>(6, 2.0)
-        order_steps: .None
     }
 }
 
-priv const KINDS: [Policy.Kind; 2] = [Policy.Kind.OrderUpTo, Policy.Kind.ProjectedOrderUpTo]
+/// `sound` on the forecasts of `count` series and `origins`.
+priv fn sound_on(kind: Kind, count: u64, origins: u64) -> Arguments {
+    let (forecasts, bounds) = even_plan(count, origins)
+    Arguments { forecasts: move forecasts, bounds: move bounds, ..sound(kind) }
+}
+
+/// The policy of a test.
+priv enum Rule { UpTo(OrderUpTo), Projected(ProjectedOrderUpTo) }
+
+priv fn rule_of(kind: Kind, lead_time: u64, review: u64, max_order: Option<Vec<f32>>, round_orders: bool, lookahead: u64) -> Rule {
+    match kind {
+        .UpTo => .UpTo(OrderUpTo { lead_time, review, max_order: max_order.clone(), round_orders, lookahead })
+        .Projected => .Projected(ProjectedOrderUpTo { lead_time, review, max_order: max_order.clone(), round_orders, lookahead })
+    }
+}
 
 priv fn Arguments.run(s: Arguments) -> RolloutResult fails { Invalid } {
-    let state = InventoryState.new(s.on_hand.clone(), s.in_transit.clone(), s.slots)?
-    let policy = Policy.new(s.kind, s.lead_time, s.review, s.max_order.clone(), s.round_orders, s.lookahead_steps)?
-    let stepper = Policy.Stepper.new(move policy, s.count, s.columns, s.points.clone(), s.bounds.clone(), s.step_points.clone())?
-    rollout(state, s.demand, 0.2, 1.0, s.order_steps, mut stepper, { mut p, t, move state => p.step(t, state)? }, { mut _, _, move _, move _ => {} })?
+    match move rule_of(s.kind, s.lead_time, s.review, s.max_order, s.round_orders, s.lookahead) {
+        .UpTo(p) => roll(s, move p)?
+        .Projected(p) => roll(s, move p)?
+    }
+}
+
+priv fn roll<P: Policy>(s: Arguments, move policy: P) -> RolloutResult fails { Invalid } {
+    let state = InventoryState.new(s.on_hand.clone(), s.in_transit.clone())?
+    let stepper = PolicyStepper.new(move policy, s.forecasts, s.bounds, s.decisions)?
+    rollout(state, mut stepper, s.demand, COSTS)?
 }
 
 priv fn Arguments.runs(s: Arguments) -> bool { (try s.run()).is_ok() }
@@ -63,50 +102,52 @@ test "a rollout refuses the settings that no policy can follow" {
             // One limit for all the series, then one for each.
             Arguments { max_order: .Some([0.0]), ..sound(kind) },
             Arguments { max_order: .Some([1.0, 2.0]), ..sound(kind) },
-            // More order steps than periods, then as many as origins.
-            Arguments { order_steps: .Some(4), ..sound(kind) },
-            Arguments { points: Vec.filled<f32>(8, 4.0), bounds: Vec.filled<f32>(8, 9.0), order_steps: .Some(2), ..sound(kind) },
+            // More orders than periods, then fewer, then none.
+            Arguments { decisions: 0..4, ..sound_on(kind, 2, 4) },
+            Arguments { decisions: 1..3, ..sound(kind) },
+            Arguments { decisions: 0..0, ..sound(kind) },
+            // The nodes after the series of the stock are groups.
+            sound_on(kind, 3, 3),
             // Without a lead time, nothing is in transit.
-            Arguments { in_transit: [], slots: 0, lead_time: 0, ..sound(kind) },
+            Arguments { in_transit: [], lead_time: 0, ..sound(kind) },
             Arguments { demand: [2.0, 2.0, 2.0, 2.0, 2.0, std.f32.MAX], ..sound(kind) },
-            // Without an origin, no period orders.
-            Arguments { points: [], bounds: [], step_points: .Some([]), order_steps: .Some(0), ..sound(kind) },
         ]
         for i in 0..good.len() {
             if !good[i].runs() { std.test.fail_msg("the good setup $i is refused") }
         }
+        let base = sound(kind)
         let bad: Vec<Arguments> = [
-            Arguments { review: 0, ..sound(kind) },
-            Arguments { lookahead_steps: 0, ..sound(kind) },
-            Arguments { max_order: .Some([]), ..sound(kind) },
-            Arguments { max_order: .Some([1.0, 2.0, 3.0]), ..sound(kind) },
-            // A state that is not `[B]` and `[B, L]`.
-            Arguments { in_transit: [1.0], ..sound(kind) },
-            Arguments { in_transit: [1.0, 2.0, 3.0], ..sound(kind) },
-            Arguments { slots: 0, lead_time: 0, ..sound(kind) },
-            // Forecasts for other series than those of the state.
-            Arguments { on_hand: [3.0], in_transit: [1.0], demand: [2.0, 2.0], ..sound(kind) },
-            Arguments { on_hand: [3.0, 0.0, 1.0], in_transit: [1.0, 2.0, 0.0], ..sound(kind) },
-            // Not a whole number of origins. The 2 orders have theirs.
-            Arguments { points: Vec.filled<f32>(11, 4.0), bounds: Vec.filled<f32>(11, 9.0), order_steps: .Some(2), ..sound(kind) },
-            Arguments { bounds: Vec.filled<f32>(8, 9.0), ..sound(kind) },
-            Arguments { columns: 0, points: [], bounds: [], ..sound(kind) },
-            // A step point without an origin.
-            Arguments { points: [], bounds: [], step_points: .Some([1.0]), order_steps: .Some(0), ..sound(kind) },
-            // An order in a period without an origin.
-            Arguments { points: Vec.filled<f32>(8, 4.0), bounds: Vec.filled<f32>(8, 9.0), ..sound(kind) },
-            Arguments { points: Vec.filled<f32>(8, 4.0), bounds: Vec.filled<f32>(8, 9.0), order_steps: .Some(3), ..sound(kind) },
-            Arguments { demand: Vec.filled<f32>(5, 2.0), ..sound(kind) },
-            Arguments { demand: Vec.filled<f32>(7, 2.0), ..sound(kind) },
+            Arguments { review: 0, ..base.clone() },
+            Arguments { lookahead: 0, ..base.clone() },
+            Arguments { max_order: .Some([]), ..base.clone() },
+            Arguments { max_order: .Some([1.0, 2.0, 3.0]), ..base.clone() },
+            // A state that is not `[S]` and `[S, L]`.
+            Arguments { in_transit: [1.0], ..base.clone() },
+            Arguments { in_transit: [1.0, 2.0, 3.0], ..base.clone() },
+            // No slot, then 2, for a policy with a lead time of 1.
+            Arguments { in_transit: [], ..base.clone() },
+            Arguments { in_transit: [1.0, 2.0, 1.0, 2.0], ..base.clone() },
+            // A series without a forecast.
+            Arguments { on_hand: [3.0, 0.0, 1.0], in_transit: [1.0, 2.0, 0.0], demand: Vec.filled<f32>(9, 2.0), ..base.clone() },
+            // A point is missing.
+            Arguments { forecasts: Forecasts { points: Vec.filled<f32>(11, 4.0), ..base.forecasts.clone() }, ..base.clone() },
+            Arguments { bounds: Bounds { points: Vec.filled<f32>(5, 4.0), ..base.bounds.clone() }, ..base.clone() },
+            // Bounds for other origins, then for other nodes.
+            Arguments { bounds: Bounds { origins: [0, 1, 3], ..base.bounds.clone() }, ..base.clone() },
+            Arguments { bounds: even_plan(3, 3).1, ..base.clone() },
+            // Two quantiles at 3 origins.
+            Arguments { forecasts: Forecasts { points: Vec.filled<f32>(24, 4.0), quantiles: [0.25, 0.75], ..base.forecasts.clone() }, ..base.clone() },
+            // An order at an origin without a forecast.
+            Arguments { decisions: 0..4, ..base.clone() },
+            Arguments { demand: Vec.filled<f32>(5, 2.0), ..base.clone() },
+            Arguments { demand: Vec.filled<f32>(7, 2.0), ..base.clone() },
         ]
         for x in [std.f32.NAN, std.f32.INFINITY, std.f32.NEG_INFINITY] {
-            bad.push(Arguments { demand: [2.0, 2.0, 2.0, 2.0, 2.0, x], ..sound(kind) })
+            bad.push(Arguments { demand: [2.0, 2.0, 2.0, 2.0, 2.0, x], ..base.clone() })
         }
         for i in 0..bad.len() {
             if bad[i].runs() { std.test.fail_msg("the bad setup $i is accepted") }
         }
-        // `Policy.Stepper.new` also refuses an empty maximum, so only the constructor shows this check.
-        assert (try Policy.new(kind, 1, 1, .Some([]), false, 1)).is_err()
     }
 }
 
@@ -118,10 +159,8 @@ test "a rollout refuses units and costs that are negative or not finite" {
             assert !Arguments { max_order: .Some([x]), ..sound(kind) }.runs()
             assert !Arguments { max_order: .Some([1.0, x]), ..sound(kind) }.runs()
         }
-        // One series has no forecast.
+        // A state without a series.
         assert !Arguments { on_hand: [], in_transit: [], ..sound(kind) }.runs()
-        // Two slots in the state, and a policy with a lead time of 1.
-        assert !Arguments { in_transit: [1.0, 2.0, 1.0, 2.0], slots: 2, ..sound(kind) }.runs()
         // A return adds stock.
         assert Arguments { demand: [2.0, 2.0, 2.0, 2.0, 2.0, -1.0], ..sound(kind) }.runs()
     }
@@ -132,78 +171,80 @@ test "a rollout refuses units and costs that are negative or not finite" {
     }
 }
 
-/// True when both `settle` and `rollout` take these unit costs.
-priv fn costed(holding: f64, shortage: f64) -> bool fails { Invalid } {
-    let state = InventoryState.new([5.0], [], 0)?
-    let none: Vec<f32> = [0.0]
-    let rolled = try rollout(state, [1.0], holding, shortage, .None, mut none, { mut xs, _, move _ => OrderResult { orders: xs.clone(), capped: [false] } }, { mut _, _, move _, move _ => {} })
-    let settled = try settle(mut state, none, [1.0], holding, shortage)
-    assert rolled.is_ok() == settled.is_ok()
-    settled.is_ok()
+/// The same orders and flags in each of the first `periods`.
+priv struct Same { orders: Vec<f32>, capped: Vec<bool>, periods: u64 }
+
+impl OrderStepper for Same {
+    fn step(mut s: Self, t: u64, state: InventoryState) -> OrderResult fails { Invalid } { OrderResult { orders: s.orders.clone(), capped: s.capped.clone() } }
+
+    fn order_steps(s: Self) -> u64 { s.periods }
 }
 
-test "a settlement refuses orders and demand that do not fit, and keeps the state" {
-    let state = InventoryState.new([5.0, 1.0], [2.0, 3.0, 4.0, 0.0], 2)?
-    for bad in [-1.0f32, std.f32.NAN, std.f32.INFINITY] { assert (try settle(mut state, [1.0, bad], [1.0, 1.0], 0.2, 1.0)).is_err() }
-    for bad in [std.f32.NAN, std.f32.INFINITY] { assert (try settle(mut state, [1.0, 1.0], [1.0, bad], 0.2, 1.0)).is_err() }
-    assert (try settle(mut state, [1.0], [1.0, 1.0], 0.2, 1.0)).is_err()
-    assert (try settle(mut state, [1.0, 1.0], [1.0], 0.2, 1.0)).is_err()
-    assert state.on_hand == [5.0, 1.0] && state.in_transit == [2.0, 3.0, 4.0, 0.0]
-    let settled = settle(mut state, [6.0, 7.0], [3.0, 9.0], 0.5, 2.0)?
-    assert settled.arrivals == [2.0, 4.0] && settled.sales == [3.0, 5.0] && settled.missed == [0.0, 4.0]
-    assert settled.holding_cost == [2.0, 0.0] && settled.shortage_cost == [0.0, 8.0]
-    assert state.on_hand == [4.0, 0.0] && state.in_transit == [3.0, 6.0, 0.0, 7.0]
+/// True when a rollout takes these unit costs.
+priv fn costed(holding: f64, shortage: f64) -> bool fails { Invalid } {
+    let same = Same { orders: [0.0], capped: [false], periods: 1 }
+    (try rollout(InventoryState.new([5.0], [])?, mut same, [1.0], UnitCosts { holding, shortage })).is_ok()
+}
+
+test "a period receives the first slot, sells, and puts its order in the last slot" {
+    let same = Same { orders: [6.0, 7.0], capped: [false, true], periods: 1 }
+    let r = rollout(InventoryState.new([5.0, 1.0], [2.0, 3.0, 4.0, 0.0])?, mut same, [3.0, 9.0], UnitCosts { holding: 0.5, shortage: 2.0 })?
+    assert r.orders == [6.0, 7.0] && r.capped == [false, true] && r.capped_fraction() == 0.5
+    assert r.arrivals == [2.0, 4.0] && r.sales == [3.0, 5.0] && r.missed == [0.0, 4.0] && r.end_inventory == [4.0, 0.0]
+    assert r.holding_cost == [2.0, 0.0] && r.shortage_cost == [0.0, 8.0]
+    assert r.final_state.on_hand == [4.0, 0.0] && r.final_state.in_transit == [3.0, 6.0, 0.0, 7.0]
 }
 
 test "a rounded order can be above the maximum, and an empty interval orders nothing" {
+    let points: [f32] = [0.0, 0.0, 0.0, 0.0]
+    let (forecasts, bounds) = (steps_of(points, 4, 1), bounds_on(points, [9.0, 2.5, std.f32.NEG_INFINITY, std.f32.NAN], 4))
+    let state = InventoryState.new([0.0, 0.0, 0.0, 0.0], [])?
     for kind in KINDS {
-        let policy = Policy.new(kind, 0, 1, .Some([3.5]), true, 1)?
-        let stepper = Policy.Stepper.new(move policy, 4, 1, [0.0, 0.0, 0.0, 0.0], [9.0, 2.5, std.f32.NEG_INFINITY, std.f32.NAN], .None)?
-        let placed = stepper.step(0, InventoryState.new([0.0, 0.0, 0.0, 0.0], [], 0)?)?
+        let placed = match move rule_of(kind, 0, 1, .Some([3.5]), true, 1) {
+            .UpTo(p) => p.order(forecasts, bounds, 0, state)?
+            .Projected(p) => p.order(forecasts, bounds, 0, state)?
+        }
         assert placed.orders == [4.0, 2.0, 0.0, 4.0]
         assert placed.capped == [true, false, false, true]
     }
 }
 
-/// A projection with a lead time of 2. Without step points, it reads the steps from its columns.
-priv fn projected(review: u64, columns: u64, step_points: Option<Vec<f32>>) -> Arguments {
-    Arguments {
-        in_transit: [1.0, 2.0, 0.0, 1.0]
-        slots: 2
-        lead_time: 2
-        review
-        columns
-        points: Vec.filled<f32>(columns * 6, 4.0)
-        bounds: Vec.filled<f32>(columns * 6, 9.0)
-        step_points: step_points.clone()
-        ..sound(.ProjectedOrderUpTo)
+test "bounds on each step order up to the first one" {
+    // The bounds of a `Target.Step` have a column per step, and no points.
+    let forecasts = steps_of([3.0, 8.0, 5.0, 9.0], 1, 2)
+    let sales = Panel.complete(["a"], [0.0, 0.0])?
+    provide { std.tasks.PoolTasks } {
+        let bounds = replay(forecasts, QuantileTracker { lr: 1.0, start: 2.0 }, sales, target: .Step, level: [0.5])?
+        assert bounds.columns == 2 && bounds.points.is_empty()
+        let open = replay(forecasts, RollingSplit {}, sales, target: .Step, level: [0.5])?
+        let state = InventoryState.new([1.0], [])?
+        assert OrderUpTo { lead_time: 0 }.order(forecasts, bounds, 0, state)?.orders == [4.0]
+        // Without a score, the bound is infinite and the order goes up to the point.
+        assert OrderUpTo { lead_time: 0 }.order(forecasts, open, 0, state)?.orders == [2.0]
     }
 }
 
 test "a projection needs a forecast of each step before the arrival" {
-    // The step points are `[2, H, 3]`.
-    assert projected(1, 1, .Some(Vec.filled<f32>(12, 1.0))).runs()
-    assert projected(2, 1, .Some(Vec.filled<f32>(12, 1.0))).runs()
-    assert !projected(1, 1, .Some(Vec.filled<f32>(6, 1.0))).runs()
-    assert !projected(1, 1, .Some(Vec.filled<f32>(13, 1.0))).runs()
-    // Without step points, the columns are the steps, up to the arrival step 3.
-    assert projected(1, 3, .None).runs()
-    assert !projected(1, 2, .None).runs()
-    assert !projected(2, 3, .None).runs()
+    // A lead time of 2, and forecasts of 1 to 3 steps.
+    for (horizon, enough) in [(1u64, false), (2u64, true), (3u64, true)] {
+        for review in [1u64, 2] {
+            let setup = Arguments { in_transit: [1.0, 2.0, 0.0, 1.0], lead_time: 2, review, forecasts: steps_of(Vec.filled<f32>(6 * horizon, 1.0), 2, horizon), ..sound(.Projected) }
+            assert setup.runs() == enough
+            // The other policy does not project.
+            assert Arguments { kind: .UpTo, ..setup.clone() }.runs()
+        }
+    }
     // No step comes before the arrival when there is no lead time.
-    assert Arguments { in_transit: [], slots: 0, lead_time: 0, ..projected(2, 1, .None) }.runs()
-    // The projection reads a slot in transit per step.
-    assert !Arguments { in_transit: [1.0, 2.0], slots: 1, ..projected(1, 3, .None) }.runs()
+    assert Arguments { in_transit: [], lead_time: 0, forecasts: steps_of(Vec.filled<f32>(6, 1.0), 2, 1), ..sound(.Projected) }.runs()
 }
 
-/// `sound` with one origin, where the first series has these forecasts in its column 0.
-priv fn lone(kind: Policy.Kind, point: f32, bound: f32, max_order: Option<Vec<f32>>) -> Arguments {
+/// `sound` with one origin, where the target of the first series has this point and this bound.
+priv fn lone(kind: Kind, point: f32, bound: f32, max_order: Option<Vec<f32>>) -> Arguments {
     Arguments {
-        columns: 1
-        points: [point, 4.0]
-        bounds: [bound, 9.0]
+        forecasts: steps_of([1.0, 1.0, 1.0, 1.0], 2, 2)
+        bounds: bounds_on([point, 4.0], [bound, 9.0], 2)
         max_order: max_order.clone()
-        step_points: .Some([1.0, 1.0])
+        decisions: 0..1
         demand: [2.0, 2.0]
         ..sound(kind)
     }
@@ -225,22 +266,23 @@ test "a point that is not finite is refused when it reaches an order" {
         }
         assert lone(kind, nan, 9.0, .None).runs()
         // The periods after the last order do not read their origin.
-        let late = Arguments { points: [4.0, nan, 4.0, nan], bounds: [inf, inf, inf, inf], step_points: .Some([1.0, 1.0, 1.0, 1.0]), demand: Vec.filled<f32>(4, 2.0), ..lone(kind, 4.0, 9.0, .None) }
+        let late = Arguments {
+            forecasts: steps_of(Vec.filled<f32>(8, 1.0), 2, 2), bounds: bounds_on([4.0, nan, 4.0, nan], [inf, inf, inf, inf], 2)
+            decisions: 0..2, demand: Vec.filled<f32>(4, 2.0), ..sound(kind)
+        }
         assert !late.runs()
-        assert Arguments { order_steps: .Some(1), ..late.clone() }.runs()
+        assert Arguments { decisions: 0..1, ..late.clone() }.runs()
     }
 }
 
-test "a step point that is NaN is refused when the projection reads it" {
+test "a step that is NaN is refused when the projection reads it" {
     let nan = std.f32.NAN
     for limit in [Option<Vec<f32>>.None, .Some([5.0])] {
-        // The step points are `[2, 2, 1]`, and the projection reads the first of the 2 steps.
-        let base = lone(.ProjectedOrderUpTo, 4.0, 9.0, limit)
-        assert Arguments { step_points: .Some([1.0, nan, 1.0, nan]), ..base.clone() }.runs()
-        assert !Arguments { step_points: .Some([nan, 1.0, 1.0, 1.0]), ..base.clone() }.runs()
-        assert !Arguments { step_points: .Some([1.0, 1.0, nan, 1.0]), ..base.clone() }.runs()
-        // The columns are the steps when there are no step points.
-        assert !Arguments { step_points: .None, columns: 2, points: [nan, 4.0, 4.0, 4.0], bounds: Vec.filled<f32>(4, 9.0), ..base.clone() }.runs()
+        // The projection reads the first of the 2 steps of each series.
+        let base = lone(.Projected, 4.0, 9.0, limit)
+        assert Arguments { forecasts: steps_of([1.0, nan, 1.0, nan], 2, 2), ..base.clone() }.runs()
+        assert !Arguments { forecasts: steps_of([nan, 1.0, 1.0, 1.0], 2, 2), ..base.clone() }.runs()
+        assert !Arguments { forecasts: steps_of([1.0, 1.0, nan, 1.0], 2, 2), ..base.clone() }.runs()
     }
 }
 
@@ -262,24 +304,20 @@ test "a rollout neither loses nor creates units" (seed: u64) {
     let waiting: f32 = 0.0
     for kind in KINDS {
         for lead in 0..4u64 {
-            for order_steps in [Option<u64>.None, .Some(7)] {
-                let bounds = whole(mut random, n * periods, 20)
+            for orders in [periods, 7] {
+                let uppers = whole(mut random, n * periods, 20)
                 // The bounds that are not finite take the path of the limits and the points.
-                for b in mut bounds { if random.pick(5) == 0 { b = std.f32.INFINITY } }
+                for b in mut uppers { if random.pick(5) == 0 { b = std.f32.INFINITY } }
                 let setup = Arguments {
                     on_hand: whole(mut random, n, 9)
                     in_transit: whole(mut random, n * lead, 9)
-                    slots: lead
                     lead_time: lead
                     max_order: if random.pick(2) == 0 { .None } else { .Some([12.0]) }
-                    count: n
-                    columns: 1
-                    points: whole(mut random, n * periods, 12)
-                    bounds: move bounds
                     // One step more than the lead time, so that there is one without a lead time.
-                    step_points: .Some(whole(mut random, n * (lead + 1) * periods, 6))
+                    forecasts: steps_of(whole(mut random, n * (lead + 1) * periods, 6), n, lead + 1)
+                    bounds: bounds_on(whole(mut random, n * periods, 12), uppers, n)
+                    decisions: 0..orders
                     demand: whole(mut random, n * periods, 12)
-                    order_steps
                     ..sound(kind)
                 }
                 let result = setup.run()?
@@ -311,55 +349,51 @@ priv struct Refill {
     broken_record: Option<u64>
 }
 
-priv fn Refill.step(r: Refill, t: u64, state: InventoryState) -> OrderResult needs { std.tasks.Tasks } fails { Invalid } {
-    if r.broken_step == .Some(t) { fail Invalid { reason: "no order in $t" } }
-    if r.settled != t || state.on_hand != r.stock { fail Invalid { reason: "the step $t does not follow the period before it" } }
-    let orders = Vec.filled<f32>(r.sold.len(), 0.0)
-    std.tasks.par_for_chunks_mut(mut orders, 1) { s, mut out => out[0] = r.sold[s] }
-    OrderResult { orders: move orders, capped: Vec.filled<bool>(r.sold.len(), false) }
-}
+impl OrderStepper for Refill {
+    fn step(mut r: Self, t: u64, state: InventoryState) -> OrderResult fails { Invalid } {
+        if r.broken_step == .Some(t) { fail Invalid { reason: "no order in $t" } }
+        if r.settled != t || state.on_hand != r.stock { fail Invalid { reason: "the step $t does not follow the period before it" } }
+        OrderResult { orders: r.sold.clone(), capped: Vec.filled<bool>(r.sold.len(), false) }
+    }
 
-priv fn Refill.record(mut r: Refill, t: u64, sales: [f32], state: InventoryState) needs { std.tasks.Tasks } fails { Invalid } {
-    if r.broken_record == .Some(t) { fail Invalid { reason: "no sales in $t" } }
-    if r.settled != t { fail Invalid { reason: "the period $t settles out of order" } }
-    std.tasks.par_for_chunks_mut(mut r.sold, 1) { s, mut out => out[0] += sales[s] }
-    r.settled = t + 1
-    r.stock = state.on_hand.clone()
+    fn record(mut r: Self, t: u64, sales: [f32], state: InventoryState) -> () fails { Invalid } {
+        if r.broken_record == .Some(t) { fail Invalid { reason: "no sales in $t" } }
+        if r.settled != t { fail Invalid { reason: "the period $t settles out of order" } }
+        for s in 0..sales.len() { r.sold[s] += sales[s] }
+        r.settled = t + 1
+        r.stock = state.on_hand.clone()
+    }
+
+    fn order_steps(r: Self) -> u64 { 4 }
 }
 
 /// Two series and a lead time of 1. Four of the 5 periods order.
-priv fn refilled(broken_step: Option<u64>, broken_record: Option<u64>) -> RolloutResult needs { std.tasks.Tasks } fails { Invalid } {
-    let state = InventoryState.new([5.0, 1.0], [2.0, 3.0], 1)?
+priv fn refilled(broken_step: Option<u64>, broken_record: Option<u64>) -> RolloutResult fails { Invalid } {
+    let state = InventoryState.new([5.0, 1.0], [2.0, 3.0])?
     let demand: Vec<f32> = [3.0, 10.0, 4.0, 1.0, 2.0, 9.0, 0.0, 5.0, 5.0, 1.0]
     let refill = Refill { sold: [0.0, 0.0], settled: 0, stock: state.on_hand.clone(), broken_step, broken_record }
-    rollout(state, demand, 0.2, 1.0, .Some(4), mut refill, { mut r, t, move state => r.step(t, state)? }, { mut r, t, move sales, move state => r.record(t, sales, state)? })?
+    rollout(state, mut refill, demand, COSTS)?
 }
 
 test "a stepper with a state orders from the sales of the settled periods" {
-    provide { std.tasks.PoolTasks } {
-        let result = refilled(.None, .None)?
-        assert result.sales == [3.0, 4.0, 3.0, 1.0, 2.0, 4.0, 0.0, 4.0, 4.0, 1.0]
-        // The sum of the sales before each period, which is less than the demand after a stockout.
-        assert result.orders == [0.0, 3.0, 7.0, 10.0, 0.0, 0.0, 4.0, 4.0, 8.0, 0.0]
-    }
+    let result = refilled(.None, .None)?
+    assert result.sales == [3.0, 4.0, 3.0, 1.0, 2.0, 4.0, 0.0, 4.0, 4.0, 1.0]
+    // The sum of the sales before each period, which is less than the demand after a stockout.
+    assert result.orders == [0.0, 3.0, 7.0, 10.0, 0.0, 0.0, 4.0, 4.0, 8.0, 0.0]
 }
 
 test "a failure of a stepper comes out of the rollout" {
-    provide { std.tasks.PoolTasks } {
-        assert (try refilled(.Some(2), .None)).err() == .Some(Invalid { reason: "no order in 2" })
-        assert (try refilled(.None, .Some(2))).err() == .Some(Invalid { reason: "no sales in 2" })
-        // The last period settles, but it does not order.
-        assert (try refilled(.Some(4), .None)).is_ok()
-        assert (try refilled(.None, .Some(4))).err() == .Some(Invalid { reason: "no sales in 4" })
-    }
+    assert (try refilled(.Some(2), .None)).err() == .Some(Invalid { reason: "no order in 2" })
+    assert (try refilled(.None, .Some(2))).err() == .Some(Invalid { reason: "no sales in 2" })
+    // The last period settles, but it does not order.
+    assert (try refilled(.Some(4), .None)).is_ok()
+    assert (try refilled(.None, .Some(4))).err() == .Some(Invalid { reason: "no sales in 4" })
 }
 
 /// True when `rollout` takes these orders and this number of capped flags in each period.
 priv fn takes(orders: [f32], flags: u64) -> bool fails { Invalid } {
-    let state = InventoryState.new([5.0, 1.0], [2.0, 3.0], 1)?
-    let same = OrderResult { orders: orders.to_vec(), capped: Vec.filled<bool>(flags, false) }
-    let result = try rollout(state, [1.0, 1.0], 0.2, 1.0, .None, mut same, { mut r, _, move _ => OrderResult { orders: r.orders.clone(), capped: r.capped.clone() } }, { mut _, _, move _, move _ => {} })
-    result.is_ok()
+    let same = Same { orders: orders.to_vec(), capped: Vec.filled<bool>(flags, false), periods: 1 }
+    (try rollout(InventoryState.new([5.0, 1.0], [2.0, 3.0])?, mut same, [1.0, 1.0], COSTS)).is_ok()
 }
 
 test "a rollout refuses the orders of a stepper that are not finite units of each series" {
@@ -372,15 +406,15 @@ test "a rollout refuses the orders of a stepper that are not finite units of eac
 }
 
 test "the critical ratio refuses a cost that is not finite and above 0" {
-    assert critical_ratio(1.0, 3.0)? == 0.75
-    assert (try critical_ratio(0.001, 0.001)).is_ok()
+    assert UnitCosts { holding: 1.0, shortage: 3.0 }.critical_ratio()? == 0.75
+    assert (try UnitCosts { holding: 0.001, shortage: 0.001 }.critical_ratio()).is_ok()
     for x in [0.0f64, -1.0, std.f64.NAN, std.f64.INFINITY] {
-        assert (try critical_ratio(x, 1.0)).is_err()
-        assert (try critical_ratio(1.0, x)).is_err()
+        assert (try UnitCosts { holding: x, shortage: 1.0 }.critical_ratio()).is_err()
+        assert (try UnitCosts { holding: 1.0, shortage: x }.critical_ratio()).is_err()
     }
 }
 
-/// The arguments of a timeline of 20 periods, with `at` as the first order or as the cutoff.
+/// The arguments of a timeline of 20 periods, with `at` as the first order or as the last period.
 @derive(Copy)
 priv struct Dates {
     at: u64
@@ -391,15 +425,19 @@ priv struct Dates {
     review: u64 = 1
 }
 
-priv fn Dates.starts(d: Dates) -> bool { (try Timeline.new(20, d.at, d.orders, d.lead_time, d.calibration_origins, d.horizon, d.review)).is_ok() }
+priv fn Dates.policy(d: Dates) -> OrderUpTo { OrderUpTo { lead_time: d.lead_time, review: d.review } }
 
-priv fn Dates.ends(d: Dates) -> bool { (try Timeline.ending_at(20, d.at, d.orders, d.lead_time, d.calibration_origins, d.horizon, d.review)).is_ok() }
+priv fn Dates.options(d: Dates) -> TimelineOptions { TimelineOptions { orders: d.orders, calibration_origins: d.calibration_origins, horizon: .Some(d.horizon) } }
+
+priv fn Dates.starts(d: Dates) -> bool { (try Timeline.new(20, d.at, d.policy(), d.options())).is_ok() }
+
+priv fn Dates.ends(d: Dates) -> bool { (try Timeline.ending_at(20, d.at, d.policy(), d.options())).is_ok() }
 
 test "a timeline refuses decisions and settings outside the calendar" {
     // From the second period on, and the last order is in the last period.
     for at in [1u64, 17] { assert Dates { at }.starts() }
     for at in [0u64, 18, 20, 25] { assert !Dates { at }.starts() }
-    // The first order is 5 periods before the cutoff.
+    // The first order is 5 periods before the last one.
     for at in [6u64, 19] { assert Dates { at }.ends() }
     for at in [0u64, 4, 5, 20] { assert !Dates { at }.ends() }
 
@@ -420,18 +458,21 @@ test "a timeline refuses decisions and settings outside the calendar" {
     }
 }
 
-test "the positions of a timeline that starts and ends near the limits of the calendar" {
+test "the ranges of a timeline that starts and ends near the limits of the calendar" {
+    let policy = OrderUpTo { lead_time: 2 }
     // 9 origins do not fit before the period 5, and 2 of the 5 settlements are after the period 9.
-    let line = Timeline.new(10, 6, 3, 2, 6, 3, 1)?
-    assert line.calibration() == Positions { first: 1, count: 5 }
-    assert line.origins() == Positions { first: 1, count: 8 }
-    assert line.settlements() == Positions { first: 7, count: 5 }
-    assert line.settled() == Positions { first: 7, count: 3 }
-    assert line.scored() == Positions { first: 9, count: 1 }
-    // The last scored period is the cutoff.
-    let tuned = Timeline.ending_at(20, 15, 3, 2, 1, 3, 1)?.scored()
-    assert tuned == Positions { first: 13, count: 3 }
+    let line = Timeline.new(10, 6, policy, orders: 3, calibration_origins: 6)?
+    assert ends_of(line.calibration()) == (1, 6)
+    assert line.origins() == [1, 2, 3, 4, 5, 6, 7, 8]
+    assert ends_of(line.settlements()) == (7, 12)
+    assert ends_of(line.settled()) == (7, 10)
+    assert ends_of(line.scored()) == (9, 10)
+    // The orders cover the last 3 periods up to 15.
+    assert ends_of(Timeline.ending_at(20, 15, policy, orders: 3, calibration_origins: 1)?.scored()) == (13, 16)
 }
+
+/// The first position of a range, and the one after its last.
+priv fn ends_of(r: std.Range) -> (u64, u64) { (r.cur, r.end) }
 
 /// True when `bootstrap_ci` takes these settings for 2 series of 3 periods.
 priv fn drawn(values: [f32], baseline: Option<Baseline>, resample: Resample, n_boot: u64, level: f64) -> bool {
@@ -468,13 +509,11 @@ test "an interval refuses settings that do not fit its values" {
 priv struct Loop {
     on_hand: Vec<f32>
     in_transit: Vec<f32>
-    /// Slots of `in_transit` per series.
-    slots: u64
-    kind: Policy.Kind
+    kind: Kind
     lead_time: u64
     review: u64
     max_order: Option<Vec<f32>>
-    lookahead_steps: u64
+    lookahead: u64
     forecasts: Forecasts
     demand: Vec<f32>
     levels: Vec<f64>
@@ -486,16 +525,15 @@ priv struct Loop {
 
 /// Two series, a lead time of 1, 12 periods and 10 origins. The target of both policies has 2 columns,
 /// and the last one ends 3 periods after its origin.
-priv fn closed(kind: Policy.Kind) -> Loop {
+priv fn closed(kind: Kind) -> Loop {
     Loop {
         on_hand: [3.0, 0.0]
         in_transit: [1.0, 2.0]
-        slots: 1
         kind
         lead_time: 1
         review: 1
         max_order: .None
-        lookahead_steps: 2
+        lookahead: 2
         forecasts: level(3, [o for o in 4..14u64])
         demand: [2.0, 6.0, 3.0, 9.0, 1.0, 4.0, 7.0, 2.0, 5.0, 3.0, 8.0, 4.0, 5.0, 1.0, 4.0, 8.0, 3.0, 6.0, 2.0, 9.0, 1.0, 5.0, 4.0, 7.0]
         levels: [0.5, 0.6]
@@ -522,10 +560,10 @@ priv fn banded() -> Forecasts {
 priv fn errors_at(origins: [u64]) -> FitErrors fails { Invalid } { FitErrors.new(Vec.filled<f32>(2 * 3 * origins.len(), 1.0), 2, 3, origins.to_vec())? }
 
 priv fn Loop.run(l: Loop) -> ClosedLoopResult needs { std.tasks.Tasks } fails { Invalid } {
-    let state = InventoryState.new(l.on_hand.clone(), l.in_transit.clone(), l.slots)?
-    let policy = Policy.new(l.kind, l.lead_time, l.review, l.max_order.clone(), false, l.lookahead_steps)?
+    let state = InventoryState.new(l.on_hand.clone(), l.in_transit.clone())?
+    let rule = rule_of(l.kind, l.lead_time, l.review, l.max_order, false, l.lookahead)
     let .ClosedLoop(done) = use_listed(l.method, .ClosedLoop {
-        state: move state, policy: move policy, forecasts: l.forecasts.clone(), demand: l.demand.clone(), level: l.levels.clone(), score: l.score, seed: l.seed.clone(), order_steps: l.order_steps
+        state: move state, rule: move rule, forecasts: l.forecasts.clone(), demand: l.demand.clone(), level: l.levels.clone(), score: l.score, seed: l.seed.clone(), order_steps: l.order_steps
     })? else { fail Invalid { reason: "no closed loop" } }
     done
 }
@@ -557,7 +595,7 @@ priv fn part(xs: [f32], width: u64, from: u64, to: u64) -> Vec<u32> {
 /// Bits of a field of the bounds of both series, from the origin `from` to the one before `to`.
 priv fn issued(r: ClosedLoopResult, field: Field, from: u64, to: u64) -> Vec<u32> {
     let out: Vec<u32> = []
-    for s in 0..2u64 { out.append_move(part(r.replay.of(s, field), r.replay.origins.len(), from, to)) }
+    for s in 0..2u64 { out.append_move(part(r.bounds.of(s, field), r.bounds.origins.len(), from, to)) }
     out
 }
 
@@ -621,7 +659,7 @@ test "a closed loop refuses forecasts, demand and stock of other shapes" {
                 Loop { max_order: .Some([2.0]), ..base.clone() },
                 Loop { max_order: .Some([2.0, 5.0]), ..base.clone() },
                 // Two slots, for a policy with a lead time of 2.
-                Loop { in_transit: [1.0, 2.0, 0.0, 1.0], slots: 2, lead_time: 2, lookahead_steps: 1, ..base.clone() },
+                Loop { in_transit: [1.0, 2.0, 0.0, 1.0], lead_time: 2, lookahead: 1, ..base.clone() },
             ], [
                 // Forecasts for 1 and 3 series, and a state for 1 and 3.
                 Loop { forecasts: Forecasts { count: 1, points: Vec.filled<f32>(30, 4.0), ..level(3, origins) }, levels: [0.5], ..base.clone() },
@@ -638,8 +676,8 @@ test "a closed loop refuses forecasts, demand and stock of other shapes" {
                 Loop { demand: [], ..base.clone() },
                 Loop { max_order: .Some([2.0, 5.0, 1.0]), ..base.clone() },
                 // The state has no slot, then 2, for a policy with a lead time of 1.
-                Loop { in_transit: [], slots: 0, ..base.clone() },
-                Loop { in_transit: [1.0, 2.0, 0.0, 1.0], slots: 2, ..base.clone() },
+                Loop { in_transit: [], ..base.clone() },
+                Loop { in_transit: [1.0, 2.0, 0.0, 1.0], ..base.clone() },
             ])
         }
     }
@@ -671,12 +709,12 @@ test "a closed loop needs a horizon up to the last column of its target" {
             let base = closed(kind)
             let origins: Vec<u64> = [o for o in 4..14u64]
             check_loops([
-                Loop { forecasts: level(2, origins), lookahead_steps: 1, ..base.clone() },
-                Loop { review: 2, lookahead_steps: 1, ..base.clone() },
+                Loop { forecasts: level(2, origins), lookahead: 1, ..base.clone() },
+                Loop { review: 2, lookahead: 1, ..base.clone() },
             ], [
                 Loop { forecasts: level(2, origins), ..base.clone() },
-                Loop { forecasts: level(1, origins), lookahead_steps: 1, ..base.clone() },
-                Loop { lookahead_steps: 3, ..base.clone() },
+                Loop { forecasts: level(1, origins), lookahead: 1, ..base.clone() },
+                Loop { lookahead: 3, ..base.clone() },
                 Loop { review: 2, ..base.clone() },
             ])
         }
@@ -686,7 +724,7 @@ test "a closed loop needs a horizon up to the last column of its target" {
 test "a closed loop refuses forecasts of the other kind than its score" {
     provide { std.tasks.PoolTasks } {
         // Only the target of this policy has one step after a lead time.
-        let base = closed(.ProjectedOrderUpTo)
+        let base = closed(.Projected)
         for score in [Score.Signed, Score.Absolute, Score.Asymmetric] {
             check_loops([Loop { score, ..base.clone() }], [Loop { score, forecasts: banded(), ..base.clone() }])
         }
@@ -694,12 +732,12 @@ test "a closed loop refuses forecasts of the other kind than its score" {
             let split = Loop { score, forecasts: banded(), method: split(4), ..base.clone() }
             check_loops([
                 split.clone(),
-                Loop { kind: .OrderUpTo, in_transit: [], slots: 0, lead_time: 0, ..split.clone() },
+                Loop { kind: .UpTo, in_transit: [], lead_time: 0, ..split.clone() },
             ], [
                 Loop { forecasts: base.forecasts.clone(), ..split.clone() },
                 // A total of 2 steps.
-                Loop { kind: .OrderUpTo, ..split.clone() },
-                Loop { review: 2, lookahead_steps: 1, ..split.clone() },
+                Loop { kind: .UpTo, ..split.clone() },
+                Loop { review: 2, lookahead: 1, ..split.clone() },
             ])
         }
     }
@@ -726,7 +764,7 @@ test "a closed loop refuses a method without steps" {
             // `replay` takes the method with this score.
             assert taken(trial.score, trial.method)?
             let forecasts = if reads_quantiles(trial.score) { banded() } else { level(3, [o for o in 4..14u64]) }
-            let base = Loop { score: trial.score, forecasts: move forecasts, ..closed(.ProjectedOrderUpTo) }
+            let base = Loop { score: trial.score, forecasts: move forecasts, ..closed(.Projected) }
             check_loops([Loop { method: split(6), ..base.clone() }], [Loop { method: trial.method.clone(), ..base.clone() }])
         }
     }
@@ -779,7 +817,7 @@ test "a closed loop refuses a seed that does not fit its score or its origins" {
             assert (try FitErrors.new(move errors, 2, 3, [1, 2])).is_err()
         }
         for score in [Score.Cqr, Score.UpperQuantiles, Score.NestedQuantiles] {
-            let split = Loop { score, forecasts: banded(), method: split(4), ..closed(.ProjectedOrderUpTo) }
+            let split = Loop { score, forecasts: banded(), method: split(4), ..closed(.Projected) }
             check_loops([split.clone()], [Loop { seed: .Some(errors_at([1, 2])?), ..split.clone() }])
         }
     }
@@ -787,7 +825,7 @@ test "a closed loop refuses a seed that does not fit its score or its origins" {
 
 /// One series without stock or lead time, and 3 orders from the origins 4 to 6. The errors of the seed are
 /// 1, 2 and 3 at the origins 1 to 3, and 50 at the origins `later`.
-priv fn seeded(kind: Policy.Kind, later: [u64]) -> Loop fails { Invalid } {
+priv fn seeded(kind: Kind, later: [u64]) -> Loop fails { Invalid } {
     let errors: Vec<f32> = [1.0, 2.0, 3.0]
     let origins: Vec<u64> = [1, 2, 3]
     for origin in later {
@@ -795,7 +833,7 @@ priv fn seeded(kind: Policy.Kind, later: [u64]) -> Loop fails { Invalid } {
         origins.push(origin)
     }
     Loop {
-        on_hand: [0.0], in_transit: [], slots: 0, lead_time: 0, lookahead_steps: 1
+        on_hand: [0.0], in_transit: [], lead_time: 0, lookahead: 1
         forecasts: Forecasts { points: [4.0, 4.0, 4.0], count: 1, horizon: 1, origins: [4, 5, 6] }
         demand: [9.0, 2.0, 9.0], levels: [0.5], seed: .Some(FitErrors.new(move errors, 1, 1, move origins)?)
         ..closed(kind)
@@ -810,7 +848,7 @@ test "the errors of a seed at the first forecast origin, or after the last one, 
                 let r = seeded(kind, origins)?.run()?
                 // The tracker starts at 2, the median of 1, 2 and 3. No sale is above its bound, so each one lowers
                 // the threshold by 0.5. The Python calibre gives the same values.
-                assert r.replay.of(0, .Threshold).to_vec() == [2.0f32, 1.5, 1.0]
+                assert r.bounds.of(0, .Threshold).to_vec() == [2.0f32, 1.5, 1.0]
                 // Up to 4 plus the threshold. The second period leaves 3.5 units.
                 assert r.rollout.orders == [6.0f32, 5.5, 1.5]
             }
@@ -831,5 +869,81 @@ test "a closed loop refuses a pending seed that reaches the first forecast origi
                 Loop { method: move pending, ..seeded(kind, [7])? },
             ])
         }
+    }
+}
+
+/// A policy that orders the sum of the steps, for a target with its own steps for each series.
+priv struct EachStep { first: Vec<u64>, last: Vec<u64> }
+
+impl Policy for EachStep {
+    fn lead_time(p: Self) -> u64 { 0 }
+
+    fn review(p: Self) -> u64 { 1 }
+
+    fn target(p: Self) -> Target { .Spans { first: p.first, last: p.last } }
+
+    fn act(p: Self, now: Outlook, state: InventoryState) -> OrderResult fails { Invalid } {
+        let orders = Vec.filled<f32>(state.count(), 0.0)
+        for s in 0..state.count() {
+            for h in 1..=now.horizon { orders[s] += now.step(s, h).to_f32() }
+        }
+        OrderResult { orders: move orders, capped: Vec.filled<bool>(state.count(), false) }
+    }
+}
+
+test "a policy reads each step of its origin, on a target with other steps for each series" {
+    provide { std.tasks.PoolTasks } {
+        // Two series and a group, for 2 steps and 3 origins.
+        let forecasts = steps_of([
+            1.0, 2.0, 3.0, 10.0, 20.0, 30.0
+            4.0, 5.0, 6.0, 40.0, 50.0, 60.0
+            7.0, 8.0, 9.0, 70.0, 80.0, 90.0
+        ], 3, 2)
+        let policy = EachStep { first: [1, 2, 1], last: [1, 2, 2] }
+        let sales = Panel.complete(["a", "b", "both"], Vec.filled<f32>(9, 0.0))?
+        let bounds = replay(forecasts, RollingSplit {}, sales, target: policy.target(), level: [0.5])?
+        let state = InventoryState.new([0.0, 0.0], [])?
+        assert policy.order(forecasts, bounds, 1, state)?.orders == [22.0, 55.0]
+        let stepper = PolicyStepper.new(move policy, forecasts, bounds, 1..3)?
+        assert rollout(state, mut stepper, [0.0, 0.0, 0.0, 0.0], COSTS)?.orders == [22.0, 33.0, 55.0, 66.0]
+        assert (try stepper.step(2, state)).is_err()
+    }
+}
+
+/// True when a closed loop of 2 series takes the policy.
+priv fn loops<P: Policy>(move policy: P) -> bool needs { std.tasks.Tasks } fails { Invalid } {
+    let state = InventoryState.new([3.0, 0.0], Vec.filled<f32>(2 * policy.lead_time(), 1.0))?
+    (try rollout_closed_loop(state, move policy, level(3, [0, 1, 2, 3]), QuantileTracker { lr: 1.0 }, Vec.filled<f32>(8, 2.0), COSTS, level: [0.5])).is_ok()
+}
+
+test "a closed loop refuses a target with its own steps for each series" {
+    provide { std.tasks.PoolTasks } {
+        assert !loops(EachStep { first: [1, 2], last: [1, 2] })?
+        assert loops(OrderUpTo { lead_time: 1 })?
+    }
+}
+
+/// A policy with a lead time of 1 that expects this stock, and reads the bound of one step.
+priv struct Expecting { step: u64, stock: Vec<f64> }
+
+impl Policy for Expecting {
+    fn lead_time(p: Self) -> u64 { 1 }
+
+    fn review(p: Self) -> u64 { 1 }
+
+    fn target(p: Self) -> Target { .Span { first: p.step, last: p.step } }
+
+    fn act(p: Self, now: Outlook, state: InventoryState) -> OrderResult fails { Invalid } {
+        OrderResult { orders: Vec.filled<f32>(state.count(), 1.0), capped: Vec.filled<bool>(state.count(), false) }
+    }
+
+    fn projected_stock(p: Self, now: Outlook, state: InventoryState) -> Option<Vec<f64>> { .Some(p.stock.clone()) }
+}
+
+test "a closed loop needs a projected stock for each series, and a target that starts when the order arrives" {
+    provide { std.tasks.PoolTasks } {
+        assert loops(Expecting { step: 2, stock: [1.0, 1.0] })?
+        for step in [1u64, 3] { assert !loops(Expecting { step, stock: [1.0, 1.0] })? }
+        for size in [0u64, 1, 3] { assert !loops(Expecting { step: 2, stock: Vec.filled<f64>(size, 1.0) })? }
     }
 }

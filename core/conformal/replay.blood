@@ -1,5 +1,6 @@
 namespace calibre
 
+/// Which bounds `replay` gives.
 pub struct ReplayOptions {
     /// The steps that a bound covers.
     pub target: Target
@@ -46,7 +47,7 @@ pub fn replay<S, M: Calibrator<S>>(forecasts: Forecasts, method: M, truth: Panel
     Bounds { cells: move cells, points: move points, censored: move censored, count: forecasts.count, columns, origins: forecasts.origins.clone(), claim }
 }
 
-/// What a replay reads, after the checks. Each node has a block of the fields `[F, C, O]`, as in `Bounds.cells`.
+/// What a replay reads, after the checks. Each node has a block of the fields `[fields, C, O]`, as in `Bounds.cells`.
 priv struct Work {
     forecasts: view Forecasts
     truth: view Panel
@@ -56,7 +57,7 @@ priv struct Work {
     columns: u64
     /// Forecasts of the targets `[N, C, O]`, or `[N, C, O, Q]`.
     points: [f32]
-    /// Scores of the seed `[N, C, K]`.
+    /// Scores of the seed `[N, C, O]`, for its own origins.
     seeds: [f32]
     seed_width: u64
     calendar: [Schedule]
@@ -215,7 +216,7 @@ priv fn check_method<S, M: Calibrator<S>>(m: M, levels: [f64], score: Score, law
     setup
 }
 
-/// Origins `[K]` of a seed, and its scores `[N, C, K]`. Both are empty without one.
+/// Origins of a seed, and its scores `[N, C, O]`. Both are empty without one.
 priv struct PastScores { origins: Vec<u64>, scores: Vec<f32> }
 
 /// Refuse a seed that does not fit the forecasts, the score or the panel, and score it.
@@ -240,7 +241,7 @@ priv fn check_pending(setup: Setup, seed_origins: [u64], origins: [u64]) fails {
     }
 }
 
-/// Scores `[N, C, K]` of the errors of a seed.
+/// Scores `[N, C, O]` of the errors of a seed, for its own origins.
 priv fn seed_scores(seed: FitErrors, f: Forecasts, target: Target, columns: u64, score: Score) -> Vec<f32> {
     let k = seed.origins.len()
     let out = Vec.filled<f32>(f.count * columns * k, 0.0)

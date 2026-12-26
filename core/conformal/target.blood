@@ -1,6 +1,6 @@
 namespace calibre
 
-/// Forecast steps that a bound covers.
+/// Forecast steps that a bound covers. Each node has `C` columns, with a bound for each.
 @derive(Copy, Eq)
 pub enum Target {
     /// One bound per step.
@@ -48,7 +48,7 @@ priv fn observe(p: Panel, node: u64, origins: [u64], step: u64, mut out: [f32]) 
     if origins[n - 1] - origins[0] == n - 1 && from >= start && from - start + n <= row.len() {
         let _ = std.slice.copy_from(mut out, row[from - start..from - start + n])
     } else {
-        for o in 0..n { out[o] = p.at(node, origins[o] + step) }
+        for o in 0..n { out[o] = value_at(p, node, origins[o] + step) }
     }
 }
 

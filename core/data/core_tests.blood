@@ -54,47 +54,47 @@ priv fn accepted(target: Target, levels: [f64], score: Score, method: Listed) ->
 test "the sliding window holds the scores of a fresh sort" (seed: u64) {
     let random = std.tape.fresh(seed)
     let all: Vec<f32> = []
-    let ranks = Ranks.new(9)
+    let ranks = new_ranks(9)
     for i in 0..120u64 {
         let x = random.pick(12).to_f32() - 5.0
         all.push(x)
-        if i < 9 { ranks.insert(x) } else { ranks.replace(all[i - 9], x) }
+        if i < 9 { add_score(mut ranks, x) } else { swap_score(mut ranks, all[i - 9], x) }
         let fresh: Vec<f32> = all.view_of()[(if i < 9 { 0 } else { i - 8 })..i + 1].to_vec()
         fresh.sort()
-        assert ranks.len() == fresh.len()
-        for rank in 1..=fresh.len() { assert ranks.pick(rank) == fresh[rank - 1] }
-        assert ranks.pick(fresh.len() + 1) == std.f32.INFINITY
+        assert ranks.count == fresh.len()
+        for rank in 1..=fresh.len() { assert ranked(ranks, rank) == fresh[rank - 1] }
+        assert ranked(ranks, fresh.len() + 1) == std.f32.INFINITY
     }
 }
 
 test "the Kaplan-Meier window answers from the scores that it holds now" {
-    let law = Survival.new()
-    assert law.quantile(0.5) == std.f64.INFINITY
-    for score in [1.0f64, 2.0, 3.0] { law.insert(score, false, 1.0, 0) }
-    law.turn(0)
-    assert law.quantile(0.5) == 2.0
-    law.insert(50.0, false, 1.0, 1)
-    law.turn(1)
+    let law = new_survival()
+    assert law_quantile(law, 0.5) == std.f64.INFINITY
+    for score in [1.0f64, 2.0, 3.0] { law_insert(mut law, score, false, 1.0, 0) }
+    law_turn(mut law, 0)
+    assert law_quantile(law, 0.5) == 2.0
+    law_insert(mut law, 50.0, false, 1.0, 1)
+    law_turn(mut law, 1)
     // Only 50 is left, with all the mass.
-    assert law.len() == 1
-    assert law.quantile(0.9) == 50.0
-    assert law.conformal_quantile(0.4) == 50.0
-    assert law.expected_loss(.Miss, 10.0, 5.0, 1.0) == 1.0
+    assert law_size(law) == 1
+    assert law_quantile(law, 0.9) == 50.0
+    assert law_conformal_quantile(law, 0.4) == 50.0
+    assert expected_loss(mut law, .Miss, 10.0, 5.0, 1.0) == 1.0
     let theta: Vec<f64> = [0.0]
     let tail: Vec<f64> = [1.0]
-    law.candidates([0.5], mut theta, mut tail)
+    law_candidates(law, [0.5], mut theta, mut tail)
     assert theta[0] == 50.0 && tail[0] == 0.0
-    law.clear()
-    assert law.len() == 0
-    assert law.quantile(0.5) == std.f64.INFINITY
+    clear_survival(mut law)
+    assert law_size(law) == 0
+    assert law_quantile(law, 0.5) == std.f64.INFINITY
 }
 
 test "the expected loss of a censored score has the bits of calibre" {
     // KMSurvival.expected_loss gives 0.5. A sum from the largest score down gives 0.5000000000000001.
-    let law = Survival.new()
-    for i in 1..=10u64 { law.insert(i.to_f64(), i == 2 || (i >= 5 && i <= 7), 1.0, 0) }
-    law.turn(0)
-    assert law.expected_loss(.Miss, 8.0, 2.0, 1.0) == 0.5
+    let law = new_survival()
+    for i in 1..=10u64 { law_insert(mut law, i.to_f64(), i == 2 || (i >= 5 && i <= 7), 1.0, 0) }
+    law_turn(mut law, 0)
+    assert expected_loss(mut law, .Miss, 8.0, 2.0, 1.0) == 0.5
 }
 
 test "a sum has the bits of numpy" {

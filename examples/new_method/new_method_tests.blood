@@ -1,0 +1,20 @@
+namespace new_method
+
+const METHODS: [str; 4] = ["SettlingAci", "Aci", "RollingSplit", "ConformalPid"]
+
+test "the program prints a line for the new method and for each method of the library" {
+    provide { std.sys.Stdio.Capture } {
+        main()?
+        let lines = std.sys.Stdio.Capture.stdout_text()?.lines()
+        let results: Vec<str> = []
+        for method in METHODS {
+            // The name, then what the method reached.
+            let found = lines.filter({ line => line.starts_with("$method ") })
+            std.test.assert_eq("lines of $method", found.len(), 1)
+            let result = found[0][method.len()..].trim()
+            // Two methods with the same numbers are one method that runs twice.
+            if result.is_empty() || results.contains(result) { std.test.fail_msg("$method has no result of its own") }
+            results.push(move result)
+        }
+    }
+}

@@ -40,7 +40,7 @@ impl Calibrator<Fading> for NexCp {
 
     @inline(always)
     fn threshold(m: Self, mut now: Fading, known: Scores) -> f64 {
-        if m.rho == 1.0 { return known.ranks.pick(rank_of(mut now.rank, known.ranks, known.level)).to_f64() }
+        if m.rho == 1.0 { return ranked(known.ranks, rank_of(mut now.rank, known.ranks, known.level)).to_f64() }
         fade(m, mut now, known, false)
         now.upper.to_f64()
     }
@@ -49,7 +49,7 @@ impl Calibrator<Fading> for NexCp {
     fn interval(m: Self, mut now: Fading, known: Scores) -> (f64, f64) {
         if m.rho == 1.0 {
             let rank = rank_of(mut now.rank, known.ranks, known.level)
-            return (known.ranks.pick_down(rank).to_f64(), known.ranks.pick(rank).to_f64())
+            return (ranked_down(known.ranks, rank).to_f64(), ranked(known.ranks, rank).to_f64())
         }
         fade(m, mut now, known, true)
         (now.lower.to_f64(), now.upper.to_f64())

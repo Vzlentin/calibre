@@ -13,7 +13,7 @@ pub trait Forecaster {
 
     /// Forecasts `[H, O]` of one series at every origin, for the models of the library whose origins share
     /// work.
-    fn predict_origins(m: Self, history: History, mut block: [f32]) -> () {
+    priv fn predict_origins(m: Self, history: History, mut block: [f32]) -> () {
         let n = history.origins.len()
         let ahead = Vec.filled<f32>(block.len() / n, std.f32.NAN)
         for o in 0..n {
@@ -52,6 +52,7 @@ priv fn seen_at(h: History, o: u64) -> [f32] {
     h.row[to - std.num.min(to, h.most)..to]
 }
 
+/// What a model sees of a series.
 @derive(Copy)
 pub struct ForecastOptions {
     /// Most values of a series that an origin sees. `.None` shows all of them.
@@ -66,6 +67,8 @@ priv fn history_limit(options: ForecastOptions) -> u64 fails { Invalid } {
 }
 
 /// Forecast the `horizon` periods after each origin, from the values up to that origin.
+///
+///     forecast(sales, calibre.SeasonalNaive { season: 7 }, sales.last_periods(100), 28)?
 pub fn forecast<M: Forecaster>(panel: Panel, model: M, origins: [u64], horizon: u64, options: ForecastOptions = ForecastOptions {}) -> Forecasts needs { std.tasks.Tasks } fails { Invalid } {
     check_origins(panel, origins)?
     if horizon == 0 { fail Invalid { reason: "horizon must be at least 1" } }

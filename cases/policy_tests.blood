@@ -1,0 +1,40 @@
+namespace cases
+
+/// Orders the forecast of the period that the order arrives in, minus the stock that it expects to be left then.
+@derive(Copy)
+priv struct Lookout {}
+
+/// The stock of a series when the order arrives, if each period sells its forecast.
+priv fn left_at_arrival(now: calibre.Outlook, state: calibre.InventoryState, s: u64) -> f64 {
+    let expected = state.on_hand()[s].to_f64() + state.in_transit()[s].to_f64() - now.step(s, 1)
+    std.f64.max(expected, 0.0)
+}
+
+impl calibre.Policy for Lookout {
+    fn lead_time(p: Self) -> u64 { 1 }
+
+    fn review(p: Self) -> u64 { 1 }
+
+    fn target(p: Self) -> calibre.Target { .Span { first: 2, last: 2 } }
+
+    fn act(p: Self, now: calibre.Outlook, state: calibre.InventoryState) -> calibre.OrderResult fails { calibre.Invalid } {
+        calibre.OrderResult {
+            orders: [std.f64.max(now.step(s, 2) - left_at_arrival(now, state, s), 0.0).to_f32() for s in 0..state.count()]
+            capped: Vec.filled<bool>(state.count(), false)
+        }
+    }
+}
+
+test "a user's policy reads the forecast of each step" {
+    provide { std.tasks.PoolTasks } {
+        // Two series, 2 steps, at the origins 0 and 1.
+        let forecasts = calibre.Forecasts { points: [4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 1.0, 2.0], count: 2, horizon: 2, origins: [0, 1] }
+        let sales = calibre.Panel.complete(["a", "b"], [0.0, 0.0, 0.0, 0.0])?
+        let bounds = calibre.replay(forecasts, calibre.RollingSplit {}, sales, target: Lookout {}.target(), level: [0.5])?
+        let state = calibre.InventoryState.new([3.0, 2.0], [2.0, 1.0])?
+        // At the origin 0, `a` has 3 + 2 - 4 = 1 left for a forecast of 6. `b` has nothing left for a forecast of 1.
+        assert Lookout {}.order(forecasts, bounds, 0, state)?.orders == [5.0, 1.0]
+        // At the origin 1, nothing is left of either, for the forecasts 7 and 2.
+        assert Lookout {}.order(forecasts, bounds, 1, state)?.orders == [7.0, 2.0]
+    }
+}

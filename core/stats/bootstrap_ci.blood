@@ -1,6 +1,6 @@
 namespace calibre
 
-/// Reduction over the valid cells.
+/// What `bootstrap_ci` measures over the finite values.
 @derive(Copy, Eq)
 pub enum Statistic {
     Mean,
@@ -9,7 +9,7 @@ pub enum Statistic {
     Rmse,
 }
 
-/// What a bootstrap draws again.
+/// The units that a bootstrap draws with replacement.
 pub enum Resample {
     /// Whole series.
     Series,
@@ -22,6 +22,7 @@ pub enum Resample {
 
 /// Values to compare with: the interval is then for the statistic minus that of the baseline.
 pub struct Baseline {
+    /// In the shape of the values.
     pub values: Vec<f32>
     /// Give the difference as a percentage of the baseline.
     pub relative: bool = false
@@ -34,6 +35,7 @@ pub struct BootstrapOptions {
     pub baseline: Option<Baseline> = .None
     /// Number of draws.
     pub n_boot: u64 = 2000
+    /// Share of the draws inside the interval.
     pub level: f64 = 0.95
 }
 
@@ -97,13 +99,13 @@ priv fn unit_places(resample: Resample, rows: u64, periods: u64) -> (Vec<u64>, u
     }
 }
 
-/// Percentile interval of a statistic of `values [S, periods]`. For a vector, give 1 period per series, or 1
-/// series to draw blocks of time.
+/// How sure is the mean of a loss over the series? The percentile interval of a statistic of `values [S, T]`, where `T` is
+/// `periods`. For a vector, give 1 period per series, or 1 series to draw blocks of time.
 ///
 /// `draw` gives a position below its argument, as `{ size => rng.below(size) }`. Each draw asks
 /// for one position per unit, or for the first period of each block. The units are the series, or
-/// the groups in the order of their labels, with at least one valid cell. Periods without a valid
-/// cell stay, so that neighbours stay neighbours.
+/// the groups in the order of their labels, with at least one valid cell: one that is finite, in the
+/// baseline too. Periods without a valid cell stay, so that neighbours stay neighbours.
 pub fn bootstrap_ci(values: [f32], periods: u64, options: BootstrapOptions, draw: u64 -> u64) -> Interval fails { Invalid } {
     let BootstrapOptions { statistic, resample, baseline, n_boot, level } = options
     if periods == 0 || values.len() % periods != 0 { fail Invalid { reason: "the values need one value per series and period" } }

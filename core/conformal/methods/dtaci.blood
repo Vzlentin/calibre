@@ -55,11 +55,14 @@ impl Calibrator<Experts> for DtAci {
         let rates = now.rates.slice_mut(0, count)
         let weights = now.weights.slice_mut(0, count)
         let least = std.f64.INFINITY
-        for i in 0..count { least = std.f64.min(least, tilted(beta - rates[i], now.alpha)) }
+        for i in 0..count {
+            let loss = tilted(beta - rates[i], now.alpha)
+            least = if loss < least { loss } else { least }
+        }
         let sum: f64 = 0.0
         for i in 0..count {
-            let loss = tilted(beta - rates[i], now.alpha) - least
-            weights[i] *= std.f64.exp(std.f64.max(-now.eta * loss, -500.0))
+            let logit = -now.eta * (tilted(beta - rates[i], now.alpha) - least)
+            weights[i] *= std.f64.exp(if logit < -500.0 { -500.0 } else { logit })
             sum += weights[i]
         }
         // Each expert keeps a small share, so that it can come back.
@@ -86,4 +89,4 @@ impl Calibrator<Experts> for DtAci {
 
 /// Pinball loss of a miss rate that is `gap` below the best one.
 @inline(always)
-priv fn tilted(gap: f64, alpha: f64) -> f64 { alpha * gap - std.f64.min(gap, 0.0) }
+priv fn tilted(gap: f64, alpha: f64) -> f64 { alpha * gap - (if gap < 0.0 { gap } else { 0.0 }) }

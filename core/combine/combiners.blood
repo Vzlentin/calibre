@@ -109,8 +109,8 @@ impl Combiner for BestPerStratum {
 
 /// The model with the lowest error on one validation, for each stratum. It never changes after that.
 ///
-/// The error of a series is that of the first step, over the mean step of its values, so that every
-/// series of a stratum weighs the same. It counts the origins where every eligible model has a forecast.
+/// The error of a series is that of the first step, divided by its mean change from one period to the next, so that
+/// every series of a stratum weighs the same. It counts the origins where every eligible model has a forecast.
 /// A stratum without an error has no forecast.
 pub struct FrozenBestPerStratum {
     /// Last period of the validation. The choice reads no later value.

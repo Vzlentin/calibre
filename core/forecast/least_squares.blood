@@ -6,15 +6,15 @@ priv const RANK_SHARE: f64 = 1e-6
 /// Sweeps of the Jacobi method. It needs about ten.
 priv const SWEEPS: u64 = 60
 
-/// The `b [L]` with the smallest norm that minimizes `|x b - y|`, for `y [R]` and the columns
-/// `x [L, R]`, which it overwrites.
+/// The `b [columns]` with the smallest norm that minimizes `|x b - y|`, for `y [rows]` and the columns
+/// `x [columns, rows]`, which it overwrites.
 ///
 /// It turns pairs of columns until they are all orthogonal (one-sided Jacobi, Hestenes 1958). Then
 /// their norms are the singular values, so a matrix without full rank needs no special case.
 priv fn least_squares(mut x: Vec<f64>, y: [f64]) -> Vec<f64> {
     let rows = y.len()
     let columns = x.len() / rows
-    // The turns `[L, L]`, one row per column of `x`.
+    // The turns `[columns, columns]`, one row per column of `x`.
     let turns = Vec.filled<f64>(columns * columns, 0.0)
     for l in 0..columns { turns[l * columns + l] = 1.0 }
     for _ in 0..SWEEPS {

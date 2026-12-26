@@ -14,8 +14,8 @@ pub enum TreeRows {
     Every,
     /// As many rows as there are, drawn with replacement.
     Drawn { seed: u64 },
-    /// Given rows `[trees, P]`, for each number of rows `P` from `min_train` to `window - lags`, one
-    /// after the other.
+    /// Given rows, for each size of a training set from `min_train` to `window - lags`: that many rows for the first tree,
+    /// then for the next one.
     Given { rows: Vec<u32> },
 }
 

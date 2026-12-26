@@ -27,7 +27,7 @@ priv enum Use {
     Steps { targets: TargetForecasts, level: Vec<f64>, score: Score, seed: Option<SeedScores>, events: Vec<Event> },
     /// Calls that a stepper refuses, next to a twin that does not get them.
     Refusals { targets: TargetForecasts, level: Vec<f64>, score: Score },
-    ClosedLoop { state: InventoryState, policy: Policy, forecasts: Forecasts, demand: Vec<f32>, level: Vec<f64>, score: Score, seed: Option<FitErrors>, order_steps: Option<u64> },
+    ClosedLoop { state: InventoryState, rule: Rule, forecasts: Forecasts, demand: Vec<f32>, level: Vec<f64>, score: Score, seed: Option<FitErrors>, order_steps: Option<u64> },
 }
 
 priv enum Found { Bounds(Bounds), Stepped(Stepped), ClosedLoop(ClosedLoopResult), Nothing }
@@ -69,9 +69,13 @@ priv fn use_method<S, M: Calibrator<S> + std.Clone>(move m: M, law: Option<Law>,
             check_refusals(mut stepper, mut twin, targets)?
             .Nothing
         }
-        .ClosedLoop { state, policy, forecasts, demand, level, score, seed, order_steps } => {
+        .ClosedLoop { state, rule, forecasts, demand, level, score, seed, order_steps } => {
             let how = ClosedLoopOptions { level, score, law: law.clone(), seed: seed.clone(), order_steps }
-            .ClosedLoop(rollout_closed_loop(state, policy.clone(), forecasts, move m, demand, 0.2, 1.0, how)?)
+            let costs = UnitCosts { holding: 0.2, shortage: 1.0 }
+            .ClosedLoop(match rule {
+                .UpTo(p) => rollout_closed_loop(state, p.clone(), forecasts, move m, demand, costs, how)?
+                .Projected(p) => rollout_closed_loop(state, p.clone(), forecasts, move m, demand, costs, how)?
+            })
         }
     }
 }

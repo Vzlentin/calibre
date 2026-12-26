@@ -1,0 +1,55 @@
+namespace live
+
+/// The weeks that the orders wait for, and what a unit costs.
+const LEAD_TIME: u64 = 2
+const COSTS: calibre.UnitCosts = calibre.UnitCosts { holding: 0.2, shortage: 1.0 }
+
+/// Every Monday: read the sales up to Sunday, order, and keep the forecasts for next Monday.
+///
+/// A bound comes from the past errors, and an error is a sale minus its forecast. The sales are in the
+/// books of the shop, so the forecasts are all that this program must remember.
+pub fn order_week(folder: str) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, BadFile, calibre.Invalid } {
+    let sales = read_sales("$folder/sales.csv")?
+    let stock = read_stock("$folder/stock.csv", sales.series)?
+    let this_week = sales.periods - 1
+
+    // Load what it knows from last week, and add the forecasts of this week. On the first Monday, start
+    // with those that it would have made over the last year.
+    let memory = "$folder/forecasts.bin"
+    let made = if std.sys.Fs.exists(memory)? {
+        let past = calibre.Forecasts.from_bytes(std.sys.Fs.read(memory)?)?
+        past.append(forecast_from(sales, [this_week])?)?
+        past
+    } else {
+        forecast_from(sales, sales.last_periods(52))?
+    }
+
+    // The new sales say how wrong the forecasts were, and that gives the bounds of this week.
+    let policy = calibre.ProjectedOrderUpTo { lead_time: LEAD_TIME, round_orders: true }
+    let bounds = calibre.replay(made, calibre.ConformalPid {}, sales, target: policy.target(), level: [COSTS.critical_ratio()?])?
+    let placed = policy.order(made, bounds, this_week, stock)?
+
+    write_orders("$folder/orders.csv", sales.series, placed.orders)?
+    std.sys.Fs.write_atomic(memory, made.to_bytes())?
+}
+
+priv fn forecast_from(sales: calibre.Panel, origins: [u64]) -> calibre.Forecasts needs { std.tasks.Tasks } fails { calibre.Invalid } {
+    calibre.forecast(sales, calibre.WindowAverage { window: 13 }, origins, LEAD_TIME + 1)?
+}
+
+/// `live.main FOLDER`, once a week. A second run in the same week is refused, so it never orders twice.
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let args = std.os.args()
+    if args.len() != 1 {
+        std.sys.Stdio.eprintln("usage: live.main FOLDER")
+        return 2
+    }
+    try {
+        provide { std.tasks.PoolTasks } { order_week(args[0])? }
+        0
+    } catch {
+        BadFile { path, reason } => { std.sys.Stdio.eprintln("live: $path: $reason"); 1 }
+        calibre.Invalid { reason } => { std.sys.Stdio.eprintln("live: $reason"); 1 }
+        std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("live: $path: $kind"); 1 }
+    }
+}

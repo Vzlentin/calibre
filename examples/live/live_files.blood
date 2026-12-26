@@ -1,0 +1,53 @@
+// The files of `live`: one line per product, its name first, then a number per column. No quotes.
+namespace live
+
+/// A file with another layout.
+pub struct BadFile { pub path: str, pub reason: str }
+
+priv struct Rows { names: Vec<str>, values: Vec<f32> }
+
+/// The numbers of each product, after a header.
+priv fn read_rows(path: str) -> Rows needs { std.sys.Fs } fails { std.sys.IoError, BadFile } {
+    let text = std.sys.Fs.read_text(path) catch {
+        std.Malformed { .. } => fail BadFile { path: path.clone(), reason: "the file is not UTF-8" }
+        _ => ?
+    }
+    let lines = text.lines()
+    if lines.len() < 2 { fail BadFile { path: path.clone(), reason: "it needs a header and a product" } }
+    let width = lines[0].split(",").len()
+    let out = Rows { names: [], values: [] }
+    for i in 1..lines.len() {
+        let cells = lines[i].split(",")
+        if cells.len() != width { fail BadFile { path: path.clone(), reason: "line ${i + 1} has ${cells.len()} cells for $width columns" } }
+        out.names.push(cells[0].clone())
+        for c in 1..width {
+            let x = std.num.parse_f32(cells[c]) ?? std.f32.NAN
+            if !x.is_finite() { fail BadFile { path: path.clone(), reason: "line ${i + 1}: ${cells[c]} is not a number" } }
+            out.values.push(x)
+        }
+    }
+    out
+}
+
+/// A column per week, from the first week of the shop to yesterday. The weeks never leave the file:
+/// the saved forecasts count them from the first one.
+priv fn read_sales(path: str) -> calibre.Panel needs { std.sys.Fs } fails { std.sys.IoError, BadFile, calibre.Invalid } {
+    let Rows { names, values } = read_rows(path)?
+    calibre.Panel.complete(move names, move values)?
+}
+
+/// The stock, then the units that arrive one week later, two weeks later, and so on.
+priv fn read_stock(path: str, products: [str]) -> calibre.InventoryState needs { std.sys.Fs } fails { std.sys.IoError, BadFile, calibre.Invalid } {
+    let Rows { names, values } = read_rows(path)?
+    if !names.view_of().eq(products) { fail BadFile { path: path.clone(), reason: "it needs the products of the sales, in the same order" } }
+    let width = values.len() / names.len()
+    let on_hand = [values[s * width] for s in 0..names.len()]
+    let in_transit = [values[i] for i in 0..values.len() if i % width > 0]
+    calibre.InventoryState.new(move on_hand, move in_transit)?
+}
+
+priv fn write_orders(path: str, products: [str], orders: [f32]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let text = "product,order\n"
+    for s in 0..products.len() { text.push("${products[s]},${orders[s].to_u64()}\n") }
+    std.sys.write_text(path, text)?
+}

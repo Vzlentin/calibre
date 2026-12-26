@@ -34,8 +34,8 @@ pub struct Claim {
     pub delay_aware: bool = true
     /// The regime holds with these settings.
     pub holds: bool = false
-    /// Share of the thresholds that a cap made finite, as the mean over the slices. For `Bci`, the share
-    /// issued at the largest lambda.
+    /// Share of the thresholds that a cap made finite. It is a mean over the target columns, where nodes whose target
+    /// ends later count as another column. For `Bci`, the share issued at the largest lambda.
     pub capped: f64 = 0.0
     pub covers: Quantity = .Latent
     pub metric: Metric = .Coverage
@@ -44,7 +44,8 @@ pub struct Claim {
     pub censoring_aware: bool = false
 }
 
-/// Thresholds that the scores of a slice gave, and those that a cap replaced.
+/// Thresholds that the scores of a slice gave, and those that a cap replaced. A slice is the nodes of one target column
+/// that share a delay.
 @derive(Copy)
 priv struct Tally {
     issued: u64 = 0

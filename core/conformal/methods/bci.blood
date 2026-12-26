@@ -36,7 +36,7 @@ impl Calibrator<Price> for Bci {
     fn plan(m: Self, mut now: Price, columns: [Scores]) -> f64 {
         // A column counts while it and every column before it has a score.
         let stages: u64 = 0
-        while stages < std.num.min(m.lookahead, columns.len()) && columns[stages].law.len() > 0 { stages += 1 }
+        while stages < std.num.min(m.lookahead, columns.len()) && law_size(columns[stages].law) > 0 { stages += 1 }
         if stages == 0 { return std.f64.NAN }
         let weight = if m.cost_weights.is_empty() { 1.0 } else { m.cost_weights[columns[0].node] }
         let best = if m.is_saturated(now) { m.grid - 1 } else { cheapest(columns[0..stages], weight, now.lambda, 1.0 - columns[0].level, mut now.costs) }
@@ -78,13 +78,13 @@ priv fn candidate_probs(count: u64) -> Vec<f64> {
 /// The candidates of a law, its quantiles at `probs`, and the mass above each one. A threshold on a curve is a
 /// probability itself.
 priv fn load_candidates(mut s: Scores, probs: [f64], curved: bool) {
-    if s.law.len() == 0 { return }
+    if law_size(s.law) == 0 { return }
     if s.candidates.len() != probs.len() {
         s.candidates = probs.to_vec()
         s.above = Vec.filled<f64>(probs.len(), 0.0)
         s.widths = Vec.filled<f64>(probs.len(), 0.0)
     }
-    if curved { s.law.tails(probs, mut s.above) } else { s.law.candidates(probs, mut s.candidates, mut s.above) }
+    if curved { law_tails(s.law, probs, mut s.above) } else { law_candidates(s.law, probs, mut s.candidates, mut s.above) }
 }
 
 /// Width of the bounds of `point` at `threshold`. A one-sided bound costs its excess.

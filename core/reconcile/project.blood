@@ -58,7 +58,7 @@ priv fn factored(h: Hierarchy, move w: Covariance) -> Factored needs { std.tasks
     Factored { w: move w, gaps: move gaps, factor: move factor, rows: move rows, columns: move columns }
 }
 
-/// Reconciled values `[B, size]` of the bottom series from the values `[N, size]` of the nodes.
+/// Reconciled values `[S, size]` of the bottom series from the values `[N, size]` of the nodes.
 priv fn project(h: Hierarchy, p: Factored, values: [f32], size: u64) -> Vec<f32> needs { std.tasks.Tasks } {
     let starts = [i * SIDES for i in 0..(size + SIDES - 1) / SIDES]
     let parts = std.tasks.par_map_dynamic(starts, 1) { from => project_columns(h, p, values, size, from, std.num.min(SIDES, size - from)) }
@@ -83,7 +83,7 @@ priv fn project_columns(h: Hierarchy, p: Factored, values: [f32], size: u64, fro
     }
     // Rounding leaves small gaps when the matrix is close to singular, and a next pass closes them.
     for _ in 0..(if p.factor.least < SAFE_PIVOT { PASSES } else { 1 }) {
-        // The multipliers `(C W C')^-1 C x`, `[A, SIDES]`.
+        // The multipliers `(C W C')^-1 C x`, `[rows, SIDES]`.
         let z = Vec.filled<f64>(tiles * TILE * SIDES, 0.0)
         for i in 0..p.rows.len() {
             let gap = z.slice_mut(i * SIDES, (i + 1) * SIDES)

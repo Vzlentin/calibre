@@ -1,0 +1,79 @@
+namespace live
+
+const PRODUCTS: u64 = 3
+const FIRST_MONDAY: u64 = 70
+const MONDAYS: u64 = 6
+
+/// Units on the first Monday, then those that arrive one and two weeks later.
+const ON_HAND: [f32; 3] = [20.0, 35.0, 5.0]
+const IN_TRANSIT: [f32; 6] = [12.0, 8.0, 0.0, 9.0, 14.0, 14.0]
+
+/// A line per product: its name, then a number per column.
+priv fn csv(header: str, columns: u64, cell: (u64, u64) -> f32) -> str {
+    let text = "product"
+    for c in 0..columns { text.push(",$header$c") }
+    for s in 0..PRODUCTS {
+        text.push("\np$s")
+        for c in 0..columns { text.push(",${cell(s, c)}") }
+    }
+    text
+}
+
+/// True when the library refuses the week.
+priv fn is_refused() -> bool needs { std.sys.Fs, std.tasks.Tasks } {
+    try {
+        order_week("/shop")?
+        false
+    } catch {
+        calibre.Invalid { .. } => true
+        std.sys.IoError { .. } | BadFile { .. } => false
+    }
+}
+
+test "six Mondays give the orders of one backtest, and no Monday orders twice" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let weeks = FIRST_MONDAY + 1 + MONDAYS + LEAD_TIME
+        let random = std.rand.seeded(4)
+        let sold: Vec<f32> = [random.below(30).to_f32() for _ in 0..PRODUCTS * weeks]
+        let sales = calibre.Panel.complete(["p$s" for s in 0..PRODUCTS], sold.clone())?
+
+        // The backtest has all the weeks, and forecasts from every origin at once.
+        let policy = calibre.ProjectedOrderUpTo { lead_time: LEAD_TIME, round_orders: true }
+        let origins: Vec<u64> = [t for t in FIRST_MONDAY - 51..FIRST_MONDAY + MONDAYS]
+        let forecasts = forecast_from(sales, origins)?
+        let bounds = calibre.replay(forecasts, calibre.ConformalPid {}, sales, target: policy.target(), level: [COSTS.critical_ratio()?])?
+        let stepper = calibre.PolicyStepper.new(move policy, forecasts, bounds, FIRST_MONDAY..FIRST_MONDAY + MONDAYS)?
+        let start = calibre.InventoryState.new(ON_HAND.to_vec(), IN_TRANSIT.to_vec())?
+        let backtest = calibre.rollout(start, mut stepper, sales.values(FIRST_MONDAY + 1..weeks), COSTS)?
+        // Without a stockout and orders that move, the weeks below prove little.
+        assert backtest.total_shortage_cost() > 0.0
+        for s in 0..PRODUCTS { assert backtest.orders[s * backtest.periods] != backtest.orders[s * backtest.periods + 1] }
+
+        // The shop has the weeks so far, its stock, and what it saved.
+        std.sys.Fs.make_dir_all("/shop")?
+        let stock = ON_HAND.to_vec()
+        let transit = IN_TRANSIT.to_vec()
+        for monday in 0..MONDAYS {
+            let known = FIRST_MONDAY + monday + 1
+            std.sys.write_text("/shop/sales.csv", csv("w", known) { s, c => sold[s * weeks + c] })?
+            std.sys.write_text("/shop/stock.csv", csv("s", 1 + LEAD_TIME) { s, c => if c == 0 { stock[s] } else { transit[s * LEAD_TIME + c - 1] } })?
+            order_week("/shop")?
+            let written = std.sys.Fs.read_text("/shop/orders.csv")?
+            let lines = written.lines()
+            std.test.assert_eq("lines", lines.len(), 1 + PRODUCTS)
+            for s in 0..PRODUCTS {
+                let cells = lines[1 + s].split(",")
+                assert cells[0] == "p$s"
+                let order = std.num.parse_f32(cells[1])?
+                assert order == backtest.orders[s * backtest.periods + monday]
+                let left = stock[s] + transit[s * LEAD_TIME] - sold[s * weeks + known]
+                stock[s] = if left > 0.0 { left } else { 0.0 }
+                transit[s * LEAD_TIME] = transit[s * LEAD_TIME + 1]
+                transit[s * LEAD_TIME + 1] = order
+            }
+            // The same Monday again: the week already has its orders.
+            assert is_refused()
+            assert std.sys.Fs.read_text("/shop/orders.csv")? == written
+        }
+    }
+}

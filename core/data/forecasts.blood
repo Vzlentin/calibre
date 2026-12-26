@@ -6,7 +6,9 @@ namespace calibre
 @derive(bind.Pack)
 pub struct Forecasts {
     pub points: Vec<f32>
+    /// Number of series `S`, or of nodes `N` after `reconcile`.
     pub count: u64
+    /// Number of steps `H`.
     pub horizon: u64
     pub origins: Vec<u64>
     /// Levels `[Q]` in increasing order, empty for point forecasts.
@@ -58,6 +60,18 @@ pub fn Forecasts.append(mut f: Forecasts, later: Forecasts) fails { Invalid } {
     f.origins.append_copy(later.origins)
 }
 
+/// The forecasts of the origins number `from..to`.
+priv fn origins_of(f: Forecasts, from: u64, to: u64) -> Forecasts {
+    let depth = depth_of(f.quantiles)
+    let row = f.origins.len() * depth
+    let kept = (to - from) * depth
+    let points = Vec.filled<f32>(f.count * f.horizon * kept, 0.0)
+    for i in 0..f.count * f.horizon {
+        let _ = std.slice.copy_from(mut points.slice_mut(i * kept, (i + 1) * kept), f.points.view_of()[i * row + from * depth..i * row + to * depth])
+    }
+    Forecasts { points: move points, count: f.count, horizon: f.horizon, origins: f.origins.view_of()[from..to].to_vec(), quantiles: f.quantiles.clone() }
+}
+
 /// First bytes of saved forecasts, and the version of their layout.
 priv const MAGIC: [u8; 7] = b"calibre"
 priv const VERSION: u8 = 1
@@ -95,6 +109,7 @@ pub struct FitErrors {
     pub origins: Vec<u64>
 }
 
+/// Errors `[S, H, O]` of `count` series and `horizon` steps.
 pub fn FitErrors.new(move errors: Vec<f32>, count: u64, horizon: u64, move origins: Vec<u64>) -> FitErrors fails { Invalid } {
     if errors.is_empty() || errors.len() != count * horizon * origins.len() { fail Invalid { reason: "the errors need a value for each series, step and origin" } }
     if !is_increasing(origins) { fail Invalid { reason: "the origins of the errors must be strictly increasing" } }
@@ -126,7 +141,7 @@ pub fn one_step_errors(f: Forecasts, truth: Panel, origins: [u64]) -> FitErrors 
     std.tasks.par_for_chunks_mut(mut out, t) { s, mut row =>
         let points = block_of(f, s)
         for i in 0..t {
-            let value = truth.at(s, origins[i] + 1)
+            let value = value_at(truth, s, origins[i] + 1)
             row[i] = (if value.is_nan() { 0.0 } else { value }) - points[columns[i]]
         }
     }
@@ -145,7 +160,8 @@ priv fn find_origins(f: Forecasts, origins: [u64]) -> Vec<u64> fails { Invalid }
     out
 }
 
-/// Errors `[S, H, O]` of the model that each series has in `selected`, on the origins of all these models.
+/// Errors `[S, H, O]` of the model that each series takes, on the origins of all these models. `selected` comes from
+/// `FrozenBestPerStratum.select`.
 ///
 /// `errors` has one entry per model. A series without a model has no known error. The result is `.None` when
 /// a selected model has no errors.

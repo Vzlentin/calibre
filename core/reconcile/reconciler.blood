@@ -5,6 +5,7 @@ namespace calibre
 /// To add one, write `spread`: how far off the forecast of each node is. `reconcile` then moves the
 /// forecasts of the nodes as little as it can, and the nodes with a large error move the most.
 pub trait Reconciler {
+    /// How far off the forecasts of the nodes of `tree` are.
     fn spread(r: Self, tree: Hierarchy) -> Spread fails { Invalid }
 }
 
@@ -19,6 +20,8 @@ pub enum Spread {
 }
 
 /// Forecasts of every node that add up, from those of every node. `BottomUp` also takes the series alone.
+///
+///     reconcile(mixed, calibre.MinTShrink { errors }, tree)?
 pub fn reconcile<R: Reconciler>(f: Forecasts, reconciler: R, tree: Hierarchy) -> Forecasts needs { std.tasks.Tasks } fails { Invalid } { fit_reconciler(reconciler, tree)?.reconcile(f)? }
 
 /// A reconciler that is fitted on a tree, for repeated use.
@@ -48,7 +51,7 @@ pub fn fit_reconciler<R: Reconciler>(reconciler: R, tree: Hierarchy) -> Projecti
     Projection { tree, factored: move found }
 }
 
-/// As the verb `reconcile`.
+/// The forecasts that the verb `reconcile` gives.
 pub fn Projection.reconcile(p: Projection, f: Forecasts) -> Forecasts needs { std.tasks.Tasks } fails { Invalid } {
     check_points(f)?
     let size = f.horizon * f.origins.len()

@@ -18,17 +18,14 @@ priv fn empirical_rank(count: u64, level: f64) -> u64 {
 }
 
 /// The last scores of one row in increasing order. It slides without a new sort.
-pub struct Ranks {
-    priv x: Vec<f32>
-    priv count: u64
+priv struct Ranks {
+    x: Vec<f32>
+    count: u64
 }
 
-pub fn Ranks.new(capacity: u64) -> Ranks { Ranks { x: Vec.filled<f32>(capacity + 1, 0.0), count: 0 } }
+priv fn new_ranks(capacity: u64) -> Ranks { Ranks { x: Vec.filled<f32>(capacity + 1, 0.0), count: 0 } }
 
-pub fn Ranks.clear(mut r: Ranks) { r.count = 0 }
-
-@inline(always)
-pub fn Ranks.len(r: Ranks) -> u64 { r.count }
+priv fn clear_ranks(mut r: Ranks) { r.count = 0 }
 
 /// How many held scores are below `score`. A plain count has no branch to predict.
 @inline
@@ -39,7 +36,7 @@ priv fn below(x: [f32], score: f32) -> u64 {
 }
 
 /// Add a finite score.
-pub fn Ranks.insert(mut r: Ranks, score: f32) {
+priv fn add_score(mut r: Ranks, score: f32) {
     let n = r.count
     let at = below(r.x.view_of()[0..n], score)
     std.slice.copy_within(mut r.x.slice_mut(0, n + 1), at + 1, at, n - at)
@@ -48,7 +45,7 @@ pub fn Ranks.insert(mut r: Ranks, score: f32) {
 }
 
 /// Remove a score that is held.
-pub fn Ranks.remove(mut r: Ranks, score: f32) {
+priv fn drop_score(mut r: Ranks, score: f32) {
     let n = r.count
     let at = below(r.x.view_of()[0..n], score)
     std.slice.copy_within(mut r.x.slice_mut(0, n), at, at + 1, n - at - 1)
@@ -56,7 +53,7 @@ pub fn Ranks.remove(mut r: Ranks, score: f32) {
 }
 
 /// Exchange a held score for a new one: only the scores between the two move.
-pub fn Ranks.replace(mut r: Ranks, old: f32, new: f32) {
+priv fn swap_score(mut r: Ranks, old: f32, new: f32) {
     let n = r.count
     let x = r.x.slice_mut(0, n)
     let from = below(x, old)
@@ -77,22 +74,22 @@ pub fn Ranks.replace(mut r: Ranks, old: f32, new: f32) {
 
 /// The score of a 1-based rank: `-inf` for rank 0, `+inf` past the last score.
 @inline(always)
-pub fn Ranks.pick(r: Ranks, rank: u64) -> f32 {
+priv fn ranked(r: Ranks, rank: u64) -> f32 {
     if r.count == 0 || rank > r.count { return std.f32.INFINITY }
     if rank == 0 { std.f32.NEG_INFINITY } else { r.x[rank - 1] }
 }
 
 /// The score of a 1-based rank from the largest one down: `-inf` past the last score.
 @inline(always)
-pub fn Ranks.pick_down(r: Ranks, rank: u64) -> f32 { if rank > r.count { std.f32.NEG_INFINITY } else { r.x[r.count - rank] } }
+priv fn ranked_down(r: Ranks, rank: u64) -> f32 { if rank > r.count { std.f32.NEG_INFINITY } else { r.x[r.count - rank] } }
 
 /// The score of the empirical rank of a level, `+inf` without a score.
 @inline(always)
-pub fn Ranks.empirical(r: Ranks, level: f64) -> f32 { if r.count == 0 { std.f32.INFINITY } else { r.x[empirical_rank(r.count, level) - 1] } }
+priv fn empirical_score(r: Ranks, level: f64) -> f32 { if r.count == 0 { std.f32.INFINITY } else { r.x[empirical_rank(r.count, level) - 1] } }
 
 /// The largest score held.
 @inline(always)
-pub fn Ranks.largest(r: Ranks) -> f32 { r.x[r.count - 1] }
+priv fn largest_score(r: Ranks) -> f32 { r.x[r.count - 1] }
 
 /// The held scores in increasing order.
 @inline(always)

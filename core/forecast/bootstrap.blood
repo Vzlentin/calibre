@@ -9,18 +9,20 @@ pub enum Learner {
     Linear,
 }
 
-/// Bootstrap ensemble of one-step learners, one per series, as in EnbPI (Xu and Xie, 2021).
+/// One-step forecasts from small models that each learn from a bag of rows, as in EnbPI (Xu and Xie, 2021). The errors on
+/// the rows outside of a bag are a seed for `replay`.
 ///
-/// It is fitted once, on the history at the first origin. A row has `lags` values and the next one.
-/// Each bag draws rows, and all the series share the bags, so only the series with the longest
-/// history are fitted. The bags stop when there are `estimators` of them and each row is out of a
-/// bag. A row that is in all the `max_estimators` bags is refused. `draw` gives the rows of the bags,
-/// and `forecast` takes them.
+///     let bagged = set.forecast(sales, origins, set.draw(sales, origins, 1)?)?
+///
+/// A row is `lags` values and the next one. The fit reads the history at the first origin only. All the series share the
+/// bags, so only the series with the longest history have a forecast.
 @derive(Copy)
 pub struct BootstrapEnsemble {
     pub learner: Learner
     pub lags: u64
+    /// Fewest bags. More follow until each row is out of a bag.
     pub estimators: u64
+    /// Most bags. A row that is in all of them is refused.
     pub max_estimators: u64
 }
 
@@ -34,11 +36,11 @@ pub struct Bagged {
     pub weights: Vec<f64>
 }
 
-/// Bags of `R` rows each, and the rows that each one leaves out.
+/// Bags of `rows` rows each, and the rows that each one leaves out.
 priv struct Bags {
     rows: u64
     draws: [u64]
-    /// `[M, R]`
+    /// `[bags, rows]`
     out: Vec<bool>
     /// Bags without each row.
     counts: Vec<u64>
@@ -57,7 +59,7 @@ priv fn BootstrapEnsemble.check(set: BootstrapEnsemble) fails { Invalid } {
     }
 }
 
-/// Rows `[max_estimators, R]` of the bags, drawn from a seed, for `BootstrapEnsemble.forecast`.
+/// Rows `[max_estimators, rows]` of the bags, drawn from a seed, for `BootstrapEnsemble.forecast`.
 pub fn BootstrapEnsemble.draw(set: BootstrapEnsemble, panel: Panel, origins: [u64], seed: u64, options: ForecastOptions = ForecastOptions {}) -> Vec<u64> fails { Invalid } {
     set.check()?
     check_origins(panel, origins)?
@@ -87,7 +89,7 @@ pub fn BootstrapEnsemble.forecast(set: BootstrapEnsemble, panel: Panel, origins:
         for r in 0..rows { sum += if bags.out[m * rows + r] { 1.0 / bags.counts[r].to_f64() } else { 0.0 } }
         weights.push(sum / rows.to_f64())
     }
-    // The forecasts `[O]` of a series, then its errors `[R]`.
+    // The forecasts `[O]` of a series, then its errors `[rows]`.
     let cells = Vec.filled<f32>(count * (n + rows), std.f32.NAN)
     std.tasks.par_for_chunks_mut(mut cells, n + rows) { s, mut out =>
         let seen = visible_in(panel, s, origins[0])
@@ -123,7 +125,7 @@ priv fn open_bags(set: BootstrapEnsemble, rows: u64, draws: [u64]) -> Bags fails
     fail Invalid { reason: "a row is in every bag: raise max_estimators" }
 }
 
-/// Fit the bags of a series on its `history`, and fill its forecasts `[O]` and errors `[R]`.
+/// Fit the bags of a series on its `history`, and fill its forecasts `[O]` and errors `[rows]`.
 priv fn bag_series(set: BootstrapEnsemble, p: Panel, s: u64, origins: [u64], bags: Bags, weights: [f64], history: [f32], mut out: [f32]) {
     let n = origins.len()
     let rows = bags.rows

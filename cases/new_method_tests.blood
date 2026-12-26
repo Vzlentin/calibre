@@ -1,5 +1,6 @@
-// A conformal method from outside of the library, on everything that the loop of the library offers. The
-// thresholds are worked out by hand, from two rules.
+// A conformal method from outside of the library, on everything that the loop of the library offers: delays, seeds,
+// pools, censored values, a stepper and a closed loop. It is the method of `examples/new_method`, with a window of a
+// few origins. So its thresholds can be worked out by hand, from two rules.
 //
 // Without a law, the threshold at a level is the score of rank `ceil(level * (n + 1))` among the `n` scores of the
 // window, and infinite when there is no such rank. An infinite threshold still holds its target: that is a hit.
@@ -231,12 +232,14 @@ test "a stepper gives the thresholds of a replay, and a score that comes early w
     }
 }
 
+priv const SHOP_COSTS: calibre.UnitCosts = calibre.UnitCosts { holding: 0.2, shortage: 1.0 }
+
 /// Orders of a shop that starts with 4 units, and gets each order before the sales of its period.
 priv fn orders_with(move law: Option<calibre.Law>) -> Vec<f32> needs { std.tasks.Tasks } fails { calibre.Invalid } {
     let demand: [f32] = [8.0, 7.0, 6.0, 13.0, 5.0, 16.0]
     let forecasts = calibre.Forecasts { points: Vec.filled<f32>(demand.len(), POINT), count: 1, horizon: 1, origins: [o for o in 0..demand.len()] }
     let done = calibre.rollout_closed_loop(
-        calibre.InventoryState.new([4.0], [], 0)?, calibre.Policy.new(.OrderUpTo, 0, 1, .None, false, 1)?, forecasts, STEADY, demand, 0.2, 1.0,
+        calibre.InventoryState.new([4.0], [])?, calibre.OrderUpTo { lead_time: 0 }, forecasts, STEADY, demand, SHOP_COSTS,
         level: [0.7], law: move law,
     )?
     done.rollout.orders.clone()
@@ -299,9 +302,8 @@ impl calibre.Calibrator<()> for Fixed {
 priv fn takes_orders(method: Fixed) -> bool needs { std.tasks.Tasks } fails { calibre.Invalid } {
     let demand: [f32] = [8.0, 7.0, 6.0]
     let forecasts = calibre.Forecasts { points: Vec.filled<f32>(3, POINT), count: 1, horizon: 1, origins: [0, 1, 2] }
-    let stock = calibre.InventoryState.new([4.0], [], 0)?
-    let policy = calibre.Policy.new(.OrderUpTo, 0, 1, .None, false, 1)?
-    (try calibre.rollout_closed_loop(stock, policy, forecasts, method, demand, 0.2, 1.0, level: [0.7])).is_ok()
+    let stock = calibre.InventoryState.new([4.0], [])?
+    (try calibre.rollout_closed_loop(stock, calibre.OrderUpTo { lead_time: 0 }, forecasts, method, demand, SHOP_COSTS, level: [0.7])).is_ok()
 }
 
 test "a method that reads the truths runs in a replay, and never one origin at a time" {

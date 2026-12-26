@@ -74,7 +74,7 @@ impl Calibrator<Controller> for ConformalPid {
         if known.known > 0 {
             let forecast = scorecast(m, known, mut now.recent)
             if now.proportional.is_nan() {
-                let start = if m.empirical_start { known.ranks.empirical(known.level).to_f64() } else { known.quantile(known.level) }
+                let start = if m.empirical_start { empirical_score(known.ranks, known.level).to_f64() } else { known.quantile(known.level) }
                 if start.is_finite() { now.proportional = start - forecast }
             }
             if !now.proportional.is_nan() {
@@ -139,7 +139,7 @@ priv fn ar1(row: [f64], ahead: u64, slope_limit: f64) -> f64 {
     rest + std.f64.pow(slope, ahead.to_f64()) * (row[n] - rest)
 }
 
-/// Forecast of the score that ends `known.ahead` periods from now, 0 without a scorecaster or a score.
+/// Forecast of the score that ends `known.delay` periods from now, 0 without a scorecaster or a score.
 priv fn scorecast(m: ConformalPid, known: Scores, mut row: Vec<f64>) -> f64 {
     let .Some(cast) = m.scorecast else { return 0.0 }
     row.clear()
@@ -150,9 +150,9 @@ priv fn scorecast(m: ConformalPid, known: Scores, mut row: Vec<f64>) -> f64 {
     if n == 0 { return 0.0 }
     if n < cast.min_history { return mean_of(row) }
     let value = match cast.model {
-        .SeasonalNaive { season } => row[n - season + (known.ahead - 1) % season]
+        .SeasonalNaive { season } => row[n - season + (known.delay - 1) % season]
         .WindowAverage { window } => mean_of(row.view_of()[n - window..])
-        .Ar1 { slope_limit } => ar1(row, known.ahead, slope_limit)
+        .Ar1 { slope_limit } => ar1(row, known.delay, slope_limit)
     }
     value.to_f32().to_f64()
 }
@@ -179,8 +179,8 @@ priv fn start_controller(m: ConformalPid, mut now: Controller, known: Scores) {
 /// Largest size of a score, NaN without one.
 @inline
 priv fn largest_size(ranks: Ranks) -> f64 {
-    if ranks.len() == 0 { return std.f64.NAN }
-    std.f64.max(std.f32.max(std.f32.abs(ranks.pick(1)), std.f32.abs(ranks.largest())).to_f64(), LEAST_SCALE)
+    if ranks.count == 0 { return std.f64.NAN }
+    std.f64.max(std.f32.max(std.f32.abs(ranked(ranks, 1)), std.f32.abs(largest_score(ranks))).to_f64(), LEAST_SCALE)
 }
 
 /// The integral of the errors, infinite where the tangent has no value.

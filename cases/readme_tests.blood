@@ -1,0 +1,40 @@
+// The code of the README is the code of the examples. The paths start at the root of the repository, where
+// `./repro.py build` runs the tests.
+namespace cases
+
+/// The lines inside each fence of the README, one text per fence.
+priv fn readme_blocks() -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let blocks: Vec<str> = []
+    let block: Vec<str> = []
+    let open = false
+    for line in std.sys.Fs.read_text("README.md")?.lines() {
+        if line.starts_with("```") {
+            if open {
+                blocks.push(std.text.join(block, "\n"))
+                block.clear()
+            }
+            open = !open
+        } else if open {
+            block.push(line.clone())
+        }
+    }
+    blocks
+}
+
+test "the README opens with the first program, as it is in its file" {
+    provide { std.sys.Host } {
+        let program = std.sys.Fs.read_text("examples/first/first.blood")?
+        assert readme_blocks()?[0].trim() == program.trim()
+    }
+}
+
+test "the README shows the new method with lines of its file" {
+    provide { std.sys.Host } {
+        let program = std.sys.Fs.read_text("examples/new_method/new_method.blood")?
+        let shown = readme_blocks()?.filter({ block => block.contains("impl calibre.Calibrator<") })
+        std.test.assert_eq("blocks with a method", shown.len(), 1)
+        // All that a method needs, and whole lines.
+        for name in ["initial_state", "threshold", "learn"] { assert shown[0].contains("fn $name(") }
+        assert "\n$program\n".contains("\n${shown[0]}\n")
+    }
+}

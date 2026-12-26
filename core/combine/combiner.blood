@@ -36,15 +36,18 @@ pub enum Evidence {
     /// At each origin, those of the last `window` origins whose target is known, step by step. An origin without
     /// an error counts in the window and adds nothing to the loss.
     Known { window: u64 = std.u64.MAX, loss: ModelLoss = .Mae },
-    /// The first-step errors of the `window` origins before the period `end`, over the mean step of each
-    /// series. They judge every step and origin. `eligible` has flags `[K, M]`, and `.None` allows every model.
+    /// The first-step errors of the `window` origins before the period `end`, divided by the mean change of the series
+    /// from one period to the next. They judge every step and origin. `eligible` has a flag `[K, M]` for
+    /// each model that a stratum can take, and `.None` allows all of them.
     Validation { end: u64, window: u64, eligible: Option<Vec<bool>> },
 }
 
 /// One forecast per series, step and origin, from those of `models`.
 ///
-/// `strata` has the label `0..K` of each series: the series of a stratum get the same weights. Combine
-/// before `reconcile`, so that each level can take its best model.
+///     combine(models, calibre.BestPerStratum {}, truth, tree.level)?
+///
+/// `strata` has the stratum of each series, from 0. The series of a stratum get the same weights. Combine before
+/// `reconcile`, so that each level can take its best model.
 pub fn combine<C: Combiner>(models: [Forecasts], combiner: C, truth: Panel, strata: [u32]) -> Forecasts needs { std.tasks.Tasks } fails { Invalid } {
     combiner.check()?
     check_models(models, truth, strata)?
@@ -154,7 +157,7 @@ priv fn pooled_errors(f: Forecasts, p: Panel, strata: [u32], h: u64, loss: Model
         let points = block_of(f, s)[h * n..(h + 1) * n]
         let row = strata[s].to_u64() * n
         for o in 0..n {
-            let e = points[o].to_f64() - p.at(s, f.origins[o] + h + 1).to_f64()
+            let e = points[o].to_f64() - value_at(p, s, f.origins[o] + h + 1).to_f64()
             if e.is_finite() {
                 mean[row + o] += if loss is .Rmse { e * e } else { std.f64.abs(e) }
                 counts[row + o] += 1
@@ -268,13 +271,13 @@ priv fn scaled_errors(models: [Forecasts], truth: Panel, s: u64, allowed: [bool]
     let sums = Vec.filled<f64>(models.len(), 0.0)
     let count: u64 = 0
     for i in 0..origins.len() {
-        let sales = truth.at(s, origins[i] + 1).to_f64()
-        let known = !sales.is_nan()
+        let value = value_at(truth, s, origins[i] + 1).to_f64()
+        let known = !value.is_nan()
         for m in 0..models.len() { known = known && (!allowed[m] || block_of(models[m], s)[columns[i]].is_finite()) }
         if !known { continue }
         count += 1
         for m in 0..models.len() {
-            if allowed[m] { sums[m] += std.f64.abs(block_of(models[m], s)[columns[i]].to_f64() - sales) }
+            if allowed[m] { sums[m] += std.f64.abs(block_of(models[m], s)[columns[i]].to_f64() - value) }
         }
     }
     if count == 0 { return }
@@ -285,18 +288,18 @@ priv fn scaled_errors(models: [Forecasts], truth: Panel, s: u64, allowed: [bool]
     }
 }
 
-/// Mean absolute step between the sales of consecutive periods. Without a step, it is the mean
-/// absolute sale, then 1.
-priv fn naive_scale(sales: [f32]) -> f64 {
+/// Mean absolute change between the values of consecutive periods. Without a change, it is the mean
+/// absolute value, then 1.
+priv fn naive_scale(values: [f32]) -> f64 {
     let steps: f64 = 0.0
     let level: f64 = 0.0
-    for t in 0..sales.len() {
-        level += std.f64.abs(sales[t].to_f64())
-        if t > 0 { steps += std.f64.abs(sales[t].to_f64() - sales[t - 1].to_f64()) }
+    for t in 0..values.len() {
+        level += std.f64.abs(values[t].to_f64())
+        if t > 0 { steps += std.f64.abs(values[t].to_f64() - values[t - 1].to_f64()) }
     }
     if steps > 0.0 {
-        steps / (sales.len() - 1).to_f64()
+        steps / (values.len() - 1).to_f64()
     } else if level > 0.0 {
-        level / sales.len().to_f64()
+        level / values.len().to_f64()
     } else { 1.0 }
 }

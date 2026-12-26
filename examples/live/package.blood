@@ -1,0 +1,7 @@
+/// A shop that orders every Monday, from its files.
+Package {
+    name: "live"
+    entry: "live.main"
+    caps: [.Fs, .Env, .Stdio, .Scheduler]
+    deps: [Dep { name: "calibre", caps: [] }]
+}

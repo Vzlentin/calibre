@@ -53,7 +53,7 @@ priv fn Column.reach(c: Column) -> u64 {
     }
 }
 
-/// The columns of a table, with the values of the date features `[D, T]`.
+/// The columns of a table, with the values of the date features, one after another.
 priv struct Layout {
     columns: Vec<Column>
     dates: Vec<f32>
@@ -198,10 +198,10 @@ priv fn training(f: Features, l: Layout, p: Panel, calendar: Calendar, spans: [S
 priv struct Recent {
     spans: Vec<Span>
     scales: Vec<Standard>
-    /// `[A, reach + H]`: the last targets, then room for the forecasts. NaN is before the first target.
+    /// `[spans, reach + H]`: the last targets, then room for the forecasts. NaN is before the first target.
     tail: Vec<f32>
     width: u64
-    /// Sums `[E, A]` of the expanding means at the first step.
+    /// Sums of the expanding means at the first step, one mean after another, with a value per span.
     sums: Vec<f64>
 }
 

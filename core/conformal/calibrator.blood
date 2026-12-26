@@ -30,12 +30,12 @@ pub trait Calibrator<S> {
     /// which refuses that score by default.
     fn interval(m: Self, mut now: S, known: Scores) -> (f64, f64) { (std.f64.NEG_INFINITY, m.threshold(mut now, known)) }
 
-    /// The threshold of the first of some columns, for a method that also looks at the next ones. See
+    /// The threshold of the first of some columns, for a method of the library that also looks at the next ones. See
     /// `Setup.candidates`.
-    fn plan(m: Self, mut now: S, columns: [Scores]) -> f64 { m.threshold(mut now, columns[0]) }
+    priv fn plan(m: Self, mut now: S, columns: [Scores]) -> f64 { m.threshold(mut now, columns[0]) }
 
     /// True when the method gives its widest bound whatever the scores are. On a law, `Claim.capped` counts it.
-    fn is_saturated(m: Self, now: S) -> bool { false }
+    priv fn is_saturated(m: Self, now: S) -> bool { false }
 
     /// Refuse settings, levels, a score or a law that the method cannot take. There is one level per node.
     fn check(m: Self, levels: [f64], score: Score, law: Option<Law>) -> () fails { Invalid } { check_single(score)? }
@@ -56,22 +56,22 @@ pub struct Setup {
     pub target_risk: Option<f64> = .None
     /// What the method proves. `replay` fills the fields that depend on the scores and the law.
     pub claim: Claim = Claim {}
-    /// Call `learn`.
+    /// False when `learn` does nothing, so that the library can skip it.
     pub learns: bool = true
     /// Keep the scores of a seed whose target completes after the first origin, until it does.
     pub pending: bool = false
     /// The method runs one origin at a time, in a `CalibratorStepper` and in `rollout_closed_loop`. One that reads
     /// the truths never does.
     pub steps: bool = true
-    /// The method compares its own thresholds with each truth. A seed and a stepper have no truths.
+    /// The method of the library compares its own thresholds with each truth. A seed and a stepper have no truths.
     pub reads_truths: bool = false
     /// In an `.AsObserved` pool, rank the scores of the last origins where a node has one, without weights.
     pub by_rank: bool = false
     /// Read a law also when the call gives none: that of each node alone, with each score as it is. A method
     /// with a loss, a target risk or candidates always does.
     pub on_law: bool = false
-    /// Candidate thresholds per column for `plan`, 0 without a plan. One state then serves all the columns of
-    /// a node, and it learns from the first one.
+    /// Candidate thresholds per column, for a method of the library that plans over the columns as `Bci`, else 0. One
+    /// state then serves all the columns of a node, and it learns from the first one.
     pub candidates: u64 = 0
 }
 
@@ -87,7 +87,7 @@ pub enum Window {
     Origins { last: u64 },
 }
 
-/// How `Scores.quantile` finds its score.
+/// Where `Scores.quantile` looks for its score.
 @derive(Copy, Eq)
 priv enum Ranking {
     /// By rank in the sorted window of one node.
@@ -105,7 +105,7 @@ pub struct Scores {
     /// Level of the bound. With a pair of thresholds, it is the level of each tail.
     pub level: f64
     /// Periods from an origin to the end of its target.
-    pub ahead: u64
+    priv delay: u64
     /// Level of the whole band.
     priv band: f64
     /// Position of the node, and how many there are.
@@ -135,14 +135,14 @@ pub struct Scores {
 @inline(always)
 pub fn Scores.quantile(s: Scores, level: f64) -> f64 {
     match s.ranking {
-        .Window => s.ranks.pick(conformal_rank(s.ranks.len(), level)).to_f64()
+        .Window => ranked(s.ranks, conformal_rank(s.ranks.count, level)).to_f64()
         .All => quantile_of_all(s, level)
         .Pool => {
-            let count = s.law.len()
+            let count = law_size(s.law)
             let rank = conformal_rank(count, level)
-            if count == 0 || rank > count { std.f64.INFINITY } else if rank == 0 { std.f64.NEG_INFINITY } else { s.law.pick(rank) }
+            if count == 0 || rank > count { std.f64.INFINITY } else if rank == 0 { std.f64.NEG_INFINITY } else { law_score(s.law, rank) }
         }
-        .Law => s.law.conformal_quantile(level)
+        .Law => law_conformal_quantile(s.law, level)
     }
 }
 
@@ -162,7 +162,7 @@ priv fn quantile_of_all(s: Scores, level: f64) -> f64 {
 /// The largest ranked score of a node alone, NaN without one.
 @inline(always)
 priv fn largest_ranked(s: Scores) -> f32 {
-    if s.ranking is .Window { return if s.ranks.len() == 0 { std.f32.NAN } else { s.ranks.largest() } }
+    if s.ranking is .Window { return if s.ranks.count == 0 { std.f32.NAN } else { largest_score(s.ranks) } }
     let all = sorted_scores(s)
     if all.is_empty() { std.f32.NAN } else { all[all.len() - 1] }
 }
@@ -232,9 +232,9 @@ priv fn longest(window: Window) -> u64 {
 priv fn new_scores(setup: Setup, nodes: u64, width: u64) -> Scores {
     let sorted = setup.window is .All
     Scores {
-        level: 0.0, ahead: 0, band: 0.0, node: 0, nodes, ranking: if sorted { .All } else { .Window }
+        level: 0.0, delay: 0, band: 0.0, node: 0, nodes, ranking: if sorted { .All } else { .Window }
         history: Vec.filled<f32>(width, std.f32.NAN), known: 0, seed_known: []
-        ranks: Ranks.new(if sorted { 0 } else { std.num.min(longest(setup.window), width) }), oldest: 0, stale: false
+        ranks: new_ranks(if sorted { 0 } else { std.num.min(longest(setup.window), width) }), oldest: 0, stale: false
         law: no_survival(), candidates: [], above: [], widths: []
     }
 }
@@ -254,10 +254,10 @@ priv fn aim(mut s: Scores, node: u64, level: f64, pair: bool) {
 /// Forget the scores, and start with those of `node`.
 priv fn restart(mut s: Scores, when: Schedule, node: u64, level: f64, pair: bool) {
     aim(mut s, node, level, pair)
-    s.ahead = when.delay
+    s.delay = when.delay
     s.known = 0
     if when.seeds > 0 || !s.seed_known.is_empty() { s.seed_known = when.seed_known.clone() }
-    s.ranks.clear()
+    clear_ranks(mut s.ranks)
     s.oldest = 0
     s.stale = false
 }
@@ -270,12 +270,12 @@ priv fn slide_finite(mut s: Scores, window: u64, to: u64) {
         let score = s.history[s.known]
         s.known += 1
         if !score.is_finite() { continue }
-        if s.ranks.len() < window {
-            s.ranks.insert(score)
+        if s.ranks.count < window {
+            add_score(mut s.ranks, score)
             continue
         }
         while !s.history[s.oldest].is_finite() { s.oldest += 1 }
-        s.ranks.replace(s.history[s.oldest], score)
+        swap_score(mut s.ranks, s.history[s.oldest], score)
         s.oldest += 1
     }
 }
@@ -284,11 +284,11 @@ priv fn slide_finite(mut s: Scores, window: u64, to: u64) {
 @cold
 priv fn refill_finite(mut s: Scores, window: u64) {
     s.stale = false
-    s.ranks.clear()
+    clear_ranks(mut s.ranks)
     s.oldest = s.known
-    while s.oldest > 0 && s.ranks.len() < window {
+    while s.oldest > 0 && s.ranks.count < window {
         s.oldest -= 1
-        if s.history[s.oldest].is_finite() { s.ranks.insert(s.history[s.oldest]) }
+        if s.history[s.oldest].is_finite() { add_score(mut s.ranks, s.history[s.oldest]) }
     }
 }
 
@@ -298,8 +298,8 @@ priv fn slide_known(mut s: Scores, window: u64, to: u64) {
     if s.stale { refill_known(mut s, window) }
     while s.known < to {
         let score = s.history[s.known]
-        if s.known >= window && !s.history[s.known - window].is_nan() { s.ranks.remove(s.history[s.known - window]) }
-        if !score.is_nan() { s.ranks.insert(score) }
+        if s.known >= window && !s.history[s.known - window].is_nan() { drop_score(mut s.ranks, s.history[s.known - window]) }
+        if !score.is_nan() { add_score(mut s.ranks, score) }
         s.known += 1
     }
 }
@@ -308,9 +308,9 @@ priv fn slide_known(mut s: Scores, window: u64, to: u64) {
 @cold
 priv fn refill_known(mut s: Scores, window: u64) {
     s.stale = false
-    s.ranks.clear()
+    clear_ranks(mut s.ranks)
     for j in window_start(s.known, window)..s.known {
-        if !s.history[j].is_nan() { s.ranks.insert(s.history[j]) }
+        if !s.history[j].is_nan() { add_score(mut s.ranks, s.history[j]) }
     }
 }
 

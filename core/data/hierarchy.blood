@@ -1,25 +1,28 @@
 namespace calibre
 
-/// A tree of sums. Its nodes are the `bottoms` series first, then the groups, then the total.
+/// A tree of sums. Its nodes are the series first, then the groups, then the total.
 ///
-/// Node `n` sums the series `members[indptr[n]..indptr[n + 1]]`, in increasing order. The groups of a level
-/// come in the text order of their values: "10" is before "2".
+/// The groups of a level come in the text order of their values: "10" is before "2".
 pub struct Hierarchy {
+    /// Name of each node, such as `region=north`.
     pub nodes: Vec<str>
     /// Level `[N]` of each node, 0 for the series. It is the usual `strata` of `combine`.
     pub level: Vec<u32>
+    /// Node `n` sums the series `members[indptr[n]..indptr[n + 1]]`, in increasing order.
     priv indptr: Vec<u64>
     priv members: Vec<u32>
-    pub bottoms: u64
+    /// Number of series.
+    priv bottoms: u64
 }
 
 /// One attribute of the series, such as their region.
 pub struct Attribute {
     pub name: str
-    /// `[S]`
+    /// The value of each series.
     pub values: Vec<str>
 }
 
+/// Which groups a hierarchy has.
 pub struct HierarchyOptions {
     /// Each level crosses the attributes at these positions. Without any, each attribute is a level.
     pub levels: Vec<Vec<u64>> = []
@@ -55,7 +58,7 @@ priv fn factorize(values: [str]) -> Factor {
 /// Number of nodes.
 pub fn Hierarchy.count(h: Hierarchy) -> u64 { h.nodes.len() }
 
-/// The series that a node sums.
+/// Positions of the series that a node sums.
 pub fn Hierarchy.children(h: Hierarchy, node: u64) -> [u32] { h.members.view_of()[h.indptr[node]..h.indptr[node + 1]] }
 
 /// The groups that the attributes make. A group that sums the same series as an earlier node is left out.

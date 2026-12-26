@@ -1,0 +1,8 @@
+namespace first
+
+test "the program prints a bound for the coffee and one for the tea" {
+    provide { std.sys.Stdio.Capture } {
+        main()?
+        assert std.sys.Stdio.Capture.stdout_text()? == "coffee: at most 115.5 in the next two weeks\ntea: at most 50.0 in the next two weeks\n"
+    }
+}

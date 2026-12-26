@@ -1,0 +1,7 @@
+/// A conformal method of your own, in a backtest next to those of the library.
+Package {
+    name: "new_method"
+    entry: "new_method.main"
+    caps: [.Stdio, .Scheduler]
+    deps: [Dep { name: "calibre", caps: [] }]
+}

@@ -1,0 +1,67 @@
+// A conformal method of your own, next to those of the library. This file is all of it.
+namespace new_method
+
+/// Adaptive conformal inference with steps that shrink: it adapts fast at first, then it settles.
+///
+///     alpha(t + 1) = alpha(t) - gamma / t^decay * (miss(t) - alpha)
+///     q(t + 1)     = the quantile of the past scores at the level 1 - alpha(t + 1)
+@derive(Copy)
+pub struct SettlingAci {
+    pub gamma: f64 = 0.2
+    pub decay: f64 = 0.6
+}
+
+/// What the method remembers of one series.
+@derive(Copy)
+pub struct Memory {
+    pub alpha: f64
+    pub t: f64
+}
+
+impl calibre.Calibrator<Memory> for SettlingAci {
+    fn initial_state(m: Self, alpha: f64) -> Memory { Memory { alpha, t: 0.0 } }
+
+    fn threshold(m: Self, mut now: Memory, known: calibre.Scores) -> f64 { known.quantile(1.0 - now.alpha) }
+
+    // `seen.error` is miss(t) - alpha.
+    fn learn(m: Self, mut now: Memory, seen: calibre.Outcome) {
+        now.t += 1.0
+        now.alpha -= m.gamma / std.f64.pow(now.t, m.decay) * seen.error
+    }
+}
+
+/// The backtest: 200 shops, 300 days, and a bound at 90% on the sales of the next 7 days.
+pub fn main() needs { std.sys.Stdio } fails { calibre.Invalid, std.sys.IoError } {
+    provide { std.tasks.PoolTasks } {
+        let sales = simulate(200, 300)?
+        let forecasts = calibre.forecast(sales, calibre.SeasonalNaive { season: 7 }, sales.last_periods(200), 7)?
+
+        // Every method gets the same forecasts, the same days and the same level.
+        let week = calibre.Target.Span { first: 1, last: 7 }
+        std.sys.Stdio.write_out("method         coverage   pinball loss\n")?
+        report("SettlingAci  ", calibre.replay(forecasts, SettlingAci {}, sales, target: week, level: [0.9])?)?
+        report("Aci          ", calibre.replay(forecasts, calibre.Aci {}, sales, target: week, level: [0.9])?)?
+        report("RollingSplit ", calibre.replay(forecasts, calibre.RollingSplit {}, sales, target: week, level: [0.9])?)?
+        report("ConformalPid ", calibre.replay(forecasts, calibre.ConformalPid {}, sales, target: week, level: [0.9])?)?
+    }
+}
+
+/// One line of the table. A good bound covers 90% of the weeks, with a low loss.
+priv fn report(name: str, bounds: calibre.Bounds) needs { std.sys.Stdio } fails { calibre.Invalid, std.sys.IoError } {
+    let loss = calibre.pinball_loss(bounds.all(.Truth), bounds.all(.Upper), 0.9)?
+    std.sys.Stdio.write_out("$name  ${std.text.fmt_f64_fixed(100.0 * bounds.coverage(), 1)}%      ${std.text.fmt_f64_fixed(loss, 2)}\n")?
+}
+
+/// Daily sales with a weekly shape. On day 200, half of the shops start to sell twice as much.
+priv fn simulate(shops: u64, days: u64) -> calibre.Panel fails { calibre.Invalid } {
+    let random = std.rand.seeded(1)
+    let sales: Vec<f32> = []
+    for shop in 0..shops {
+        for day in 0..days {
+            let usual = 10 + shop % 10 + (if day % 7 >= 5 { 15 } else { 0 })
+            let level = if shop % 2 == 0 && day >= 200 { 2 * usual } else { usual }
+            sales.push((level + random.below(level)).to_f32())
+        }
+    }
+    calibre.Panel.complete(["shop $shop" for shop in 0..shops], move sales)?
+}

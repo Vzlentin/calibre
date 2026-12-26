@@ -2,16 +2,21 @@ namespace calibre
 
 /// Bounds of `N` nodes, `C` target columns and `O` origins, and what they claim.
 ///
-/// The fields of a node lie next to each other: `cells` is `[N, F, C, O]`. With `Target.Step` and
-/// point forecasts, `points` is empty: the forecast of a column is the forecast of its step. With a
-/// span, `points` is `[N, C, O]`. With quantile forecasts, it is `[N, C, O, Q]`, each cell in
-/// increasing order.
+///     bounds.last(0, .Upper)      the bound of the first node at the last origin
+///     bounds.of(0, .Upper)        those of all its columns and origins
+///     bounds.coverage()           the share of the truths inside their bounds
 pub struct Bounds {
+    /// `[N, fields, C, O]`, with the fields in the order of `Field`. There is no `LowThreshold` without
+    /// `Score.Asymmetric`.
     pub cells: Vec<f32>
+    /// Forecasts of the targets: totals `[N, C, O]` with a span, or `[N, C, O, Q]` with quantile forecasts, each cell in
+    /// increasing order. Empty with `Target.Step` and point forecasts, which are the forecasts of the steps.
     pub points: Vec<f32>
     /// True `[N, C, O]` where a step of the target is censored, empty without flags in the panel.
     pub censored: Vec<bool>
+    /// Number of nodes `N`.
     pub count: u64
+    /// Number of target columns `C`.
     pub columns: u64
     pub origins: Vec<u64>
     pub claim: Claim
@@ -66,7 +71,7 @@ pub fn Bounds.all(b: Bounds, field: Field) -> Vec<f32> {
 /// Value of a field at the last origin, in the first column.
 pub fn Bounds.last(b: Bounds, node: u64, field: Field) -> f32 { b.of(node, field)[b.origins.len() - 1] }
 
-/// Share of the known truths that are inside their bounds, NaN when none is known.
+/// Share of the known truths that are inside their bounds, NaN when none is known. An infinite bound counts too.
 pub fn Bounds.coverage(b: Bounds) -> f64 {
     let inside: u64 = 0
     let known: u64 = 0

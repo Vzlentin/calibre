@@ -31,8 +31,9 @@ pub struct Pool {
     pub state: Scope = .Pool
 }
 
-/// Who shares scores, in which unit, and what a censored score says: an option of `replay`, of
-/// `CalibratorStepper.new` and of `rollout_closed_loop`, next to any method.
+/// Who shares scores, in which unit, and what a censored score says. A score is censored when its truth is only a lower
+/// limit, as `Panel.with_censored` says. A law is an option of `replay`, of `CalibratorStepper.new` and of
+/// `rollout_closed_loop`, next to any method.
 ///
 /// `known.quantile` then reads the weighted law of the scaled scores. Without a `Law`, each node is alone, and
 /// each score counts as it is.

@@ -5,7 +5,7 @@ namespace calibre
 /// A task takes whole teams until it has this many nodes.
 priv const BATCH: u64 = 32
 
-/// What the nodes of a law read: `N` nodes, `C` target columns, `O` origins and `K` origins of a seed.
+/// What the nodes of a law read.
 priv struct Trajectory {
     score: Score
     quantiles: [f64]
@@ -19,7 +19,7 @@ priv struct Trajectory {
     stride: u64
     /// True `[N, C, O]` for a score that is only a lower limit, empty when none is.
     censored: [bool]
-    /// Scores of the seed `[N, C, K]`, and the same flags.
+    /// Scores of the seed `[N, C, O]` for its own origins, and the same flags.
     seeds: [f32]
     seed_censored: [bool]
     seed_width: u64
@@ -72,10 +72,10 @@ priv fn state_means(who: Members, values: [f64], mut out: Vec<f64>) {
 @derive(Copy)
 priv struct Usable { squares: f64, count: u64 }
 
-/// The scores of one target column of `M` members. The history of a member is `W` long: the seed first, then one
+/// The scores of one target column of some members. The history of a member is `width` long: the seed first, then one
 /// score per origin.
 priv struct Track {
-    /// Scaled scores `[M, W]`, NaN where there is none.
+    /// Scaled scores `[members, width]`, NaN where there is none.
     scores: Vec<f64>
     censored: Vec<bool>
     kappa: Vec<f64>
@@ -159,7 +159,7 @@ priv fn scale_track(mut t: Track, mut survival: Survival, r: Trajectory, law: La
         }
     }
     if moved {
-        survival.clear()
+        clear_survival(mut survival)
         t.seen = 0
     }
 }
@@ -198,10 +198,10 @@ priv fn slide_law(mut t: Track, mut known: Scores, weights: [f64], window: u64, 
     for i in 0..weights.len() {
         for j in std.num.max(t.seen, oldest)..to {
             let at = i * width + j
-            if !t.scores[at].is_nan() { known.law.insert(t.scores[at], t.censored[at], weights[i], j) }
+            if !t.scores[at].is_nan() { law_insert(mut known.law, t.scores[at], t.censored[at], weights[i], j) }
         }
     }
-    known.law.turn(oldest)
+    law_turn(mut known.law, oldest)
     t.seen = to
 }
 
@@ -214,7 +214,7 @@ priv struct Team<S> {
     states: Vec<S>
     /// Target cost of each member.
     targets: Vec<f64>
-    /// Scaled thresholds `[M, T, O]` of the first column, NaN where there was none.
+    /// Scaled thresholds `[members, tails, O]` of the first column, NaN where there was none.
     issued: Vec<f64>
     /// Cost minus target of each member, and the mean in each state, for the upper and the lower tail.
     gaps: Vec<f64>
@@ -231,7 +231,7 @@ priv struct Team<S> {
 
 /// A team for a method on a law. `nodes` counts those of all the teams.
 priv fn new_team<S>(setup: Setup, law: Law, nodes: u64, columns: u64) -> Team<S> {
-    let known = [Scores { ranking: ranking_on(setup, law), law: Survival.new(), ..new_scores(Setup {}, nodes, 0) } for _ in 0..columns]
+    let known = [Scores { ranking: ranking_on(setup, law), law: new_survival(), ..new_scores(Setup {}, nodes, 0) } for _ in 0..columns]
     Team {
         tracks: [new_track() for _ in 0..columns], known: move known, states: [], targets: [], issued: []
         gaps: [], errors: [], lower_errors: [], probs: candidate_probs(setup.candidates), knots: [], stale: true, tally: Tally {}
@@ -254,9 +254,9 @@ priv fn start_team<S, M: Calibrator<S>>(mut t: Team<S>, m: M, r: Trajectory, who
     for c in 0..who.columns {
         let when = when_of(r, who, c)
         start_track(mut t.tracks[c], who.nodes.len() * (when.seeds + r.origins))
-        t.known[c].law.clear()
+        clear_survival(mut t.known[c].law)
         t.known[c].known = 0
-        t.known[c].ahead = when.delay
+        t.known[c].delay = when.delay
     }
     t.targets.clear()
     for node in who.nodes { t.targets.push(setup.target_risk ?? 1.0 - tail_level(r.levels[node], tails == 2)) }
@@ -291,7 +291,7 @@ priv fn teach_team<S, M: Calibrator<S>>(mut t: Team<S>, m: M, loss: Loss, who: M
             let cost = if is_lower {
                 if flags[at] { expected_lower_loss(mut t.known[0].law, loss, theta, score, kappa) } else { cost_of(loss, kappa * theta - kappa * score) }
             } else {
-                if flags[at] { t.known[0].law.expected_loss(loss, theta, score, kappa) } else { cost_of(loss, kappa * score - kappa * theta) }
+                if flags[at] { expected_loss(mut t.known[0].law, loss, theta, score, kappa) } else { cost_of(loss, kappa * score - kappa * theta) }
             }
             t.gaps.push(cost - t.targets[i])
         }
@@ -326,7 +326,7 @@ priv fn take_in<S, M: Calibrator<S>>(mut t: Team<S>, m: M, who: Members, tails: 
     slide_law(mut t.tracks[c], mut t.known[c], who.weights, window, to)
 }
 
-/// Thresholds `[M, C, T]` of origin `o`, the lower tail first. The origins come in order.
+/// Thresholds `[members, C, tails]` of origin `o`, the lower tail first. The origins come in order.
 priv fn step_team<S, M: Calibrator<S>>(mut t: Team<S>, m: M, law: Law, r: Trajectory, who: Members, o: u64, mut out: [f32]) {
     let setup = m.setup()
     let tails = tails_of(r.score)
@@ -344,7 +344,7 @@ priv fn step_team<S, M: Calibrator<S>>(mut t: Team<S>, m: M, law: Law, r: Trajec
         let k = state_of(who, i)
         for c in 0..who.columns {
             aim(mut t.known[c], node, r.levels[node], pair)
-            if setup.candidates > 0 && t.known[c].law.len() > 0 { load_widths(mut t.known[c], r.score, r.quantiles, cell_of(r, node, c, o), scale_at(t.tracks[c], who, n, i, o), mut t.knots) }
+            if setup.candidates > 0 && law_size(t.known[c].law) > 0 { load_widths(mut t.known[c], r.score, r.quantiles, cell_of(r, node, c, o), scale_at(t.tracks[c], who, n, i, o), mut t.knots) }
         }
         for c in 0..who.columns {
             let at = (i * who.columns + c) * tails
@@ -358,13 +358,13 @@ priv fn step_team<S, M: Calibrator<S>>(mut t: Team<S>, m: M, law: Law, r: Trajec
             } else {
                 (std.f64.NAN, m.plan(mut t.states[k], known))
             }
-            if !pair && !upper.is_nan() && known[0].law.len() > 0 {
+            if !pair && !upper.is_nan() && law_size(known[0].law) > 0 {
                 t.tally.issued += 1
                 if m.is_saturated(t.states[k]) {
                     t.tally.capped += 1
                 } else if setup.capped && upper == std.f64.INFINITY {
                     t.tally.capped += 1
-                    upper = known[0].law.largest()
+                    upper = law_largest(known[0].law)
                 }
             }
             if c == 0 {

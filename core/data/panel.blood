@@ -4,15 +4,19 @@ namespace calibre
 @derive(Eq, Show)
 pub struct Invalid { pub reason: str }
 
-/// The histories of `S` series on one calendar of `T` periods, stored end to end.
+/// The histories of `S` series on one calendar of `T` periods. A series can start late and end early.
 ///
-/// Series `s` is `data[indptr[s]..indptr[s + 1]]`, and its first value is at period `starts[s]`.
 /// `Panel.complete` and `Panel.new` are the only ways in, so every other function trusts the arrays.
 pub struct Panel {
+    /// Name of each series.
     pub series: Vec<str>
+    /// Number of periods `T`.
     pub periods: u64
+    /// The values of the first series, then those of the next one. They are finite.
     pub data: Vec<f32>
+    /// The history of series `s` is `data[indptr[s]..indptr[s + 1]]`.
     priv indptr: Vec<u64>
+    /// Period of the first value of each series.
     pub starts: Vec<u64>
     /// True where a value is only a lower limit, for example because a sensor was full. `.None` when none is.
     pub censored: Option<Vec<bool>>
@@ -51,7 +55,8 @@ pub fn Panel.complete(move series: Vec<str>, move data: Vec<f32>) -> Panel fails
     Panel.new(move series, periods, move data, [s * periods for s in 0..count + 1], Vec.filled<u64>(count, 0))?
 }
 
-/// Series that start or end inside the calendar.
+/// Series that start or end inside a calendar of `periods`. The history of series `s` is `data[indptr[s]..indptr[s + 1]]`,
+/// and its first value is at the period `starts[s]`.
 pub fn Panel.new(move series: Vec<str>, periods: u64, move data: Vec<f32>, move indptr: Vec<u64>, move starts: Vec<u64>) -> Panel fails { Invalid } {
     let n = series.len()
     if n == 0 || periods == 0 { fail Invalid { reason: "a panel needs a series and a period" } }
@@ -83,11 +88,11 @@ pub fn Panel.count(p: Panel) -> u64 { p.series.len() }
 /// The last `n` periods, as origins to forecast from. A shorter calendar gives all of its periods.
 pub fn Panel.last_periods(p: Panel, n: u64) -> Vec<u64> { [t for t in std.u64.saturating_sub(p.periods, n)..p.periods] }
 
-/// Values `[S, len]` of a range of periods, NaN outside the history of a series.
+/// Values `[S, T]` of a range of periods, NaN outside the history of a series.
 pub fn Panel.values(p: Panel, periods: std.Range) -> Vec<f32> {
     let out = Vec.with_capacity<f32>(p.count() * std.u64.saturating_sub(periods.end, periods.cur))
     for s in 0..p.count() {
-        for t in periods { out.push(p.at(s, t)) }
+        for t in periods { out.push(value_at(p, s, t)) }
     }
     out
 }
@@ -104,7 +109,7 @@ priv fn visible_in(p: Panel, s: u64, origin: u64) -> u64 { visible(p.starts[s], 
 
 /// Value of a series at a period, NaN outside its history.
 @inline
-pub fn Panel.at(p: Panel, s: u64, period: u64) -> f32 {
+priv fn value_at(p: Panel, s: u64, period: u64) -> f32 {
     let start = p.starts[s]
     let from = p.indptr[s]
     if period < start || period - start >= p.indptr[s + 1] - from { std.f32.NAN } else { p.data[from + period - start] }

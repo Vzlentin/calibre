@@ -1,5 +1,6 @@
 namespace calibre
 
+/// A number that a model reads from the date of a period.
 @derive(Copy, Eq, Hash, Show)
 pub enum DateFeature {
     /// ISO week, so the first days of January can be in week 52 or 53.
@@ -42,14 +43,15 @@ priv fn day_of_year(day: i64) -> i64 {
 /// The date of each period of a panel and of the horizon after it, and what is known ahead of time.
 pub struct Calendar {
     priv days: Vec<i64>
-    /// `[K, S, T]`, empty without covariates.
+    /// The covariates one after another, each with all the days of the first series first. Empty without one.
     priv covariates: Vec<f32>
 }
 
 /// `days` are days since 1970-01-01, strictly increasing.
 pub fn Calendar.new(move days: Vec<i64>) -> Calendar { Calendar { days: move days, covariates: [] } }
 
-/// The same calendar, with covariates `[K, S, T]` such as a price or a holiday.
+/// The same calendar, with covariates such as a price or a holiday, one after another. Each has a value per series and day,
+/// with all the days of the first series first.
 pub fn Calendar.with_covariates(move c: Calendar, move covariates: Vec<f32>) -> Calendar { Calendar { covariates: move covariates, ..c } }
 
 /// Refuse a calendar that does not cover the panel.
@@ -62,7 +64,7 @@ priv fn check_calendar(c: Calendar, p: Panel) fails { Invalid } {
     if !all_finite(c.covariates) { fail Invalid { reason: "covariates must be finite" } }
 }
 
-/// Values `[T]` for series `s` of the covariate that starts at `from`.
+/// Values of each day for series `s` of the covariate that starts at `from`.
 priv fn covariate_row(c: Calendar, from: u64, s: u64) -> [f32] {
     let n = c.days.len()
     c.covariates.view_of()[from + s * n..from + (s + 1) * n]

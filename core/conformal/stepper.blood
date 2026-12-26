@@ -7,15 +7,16 @@ pub struct TargetForecasts {
     /// Periods `[N, C]` from an origin to the end of its target, at least 1.
     pub delays: Vec<u64>
     pub origins: Vec<u64>
-    /// Number of columns `C`.
+    /// Number of target columns `C`.
     pub columns: u64 = 1
     /// Levels `[Q]` in increasing order, empty for point forecasts.
     pub quantiles: Vec<f64> = []
 }
 
-/// Scores `[N, C, K]` from before the first origin, and their censoring flags.
+/// Scores `[N, C, O]` from before the first origin of a stepper, for the `origins` of the seed.
 pub struct SeedScores {
     pub scores: Vec<f32>
+    /// True `[N, C, O]` for a score that is only a lower limit.
     pub censored: Vec<bool>
     pub origins: Vec<u64>
 }
@@ -39,7 +40,7 @@ pub struct CalibratorStepper<S, M> {
     priv law: Option<Law>
     priv teams: Teams
     priv states: Vec<Team<S>>
-    /// Issued thresholds `[N, C, T, O]`: the lower one, then the upper one, when a score has a pair.
+    /// Issued thresholds `[N, C, tails, O]`: the lower one, then the upper one, when a score has a pair.
     priv thresholds: Vec<f32>
     priv next: u64
 }
@@ -144,7 +145,8 @@ priv fn start_row<S, M: Calibrator<S>>(m: M, setup: Setup, b: Book, at: u64) -> 
     Row { known: move known, now: move now, lowers: if b.score is .Asymmetric { Vec.filled<f32>(b.targets.origins.len(), std.f32.NAN) } else { [] }, tally: Tally {} }
 }
 
-/// Give the scores and censoring flags, one per node, of the target of origin number `j` in column `c`.
+/// Give the score of each node for the target of origin number `j` in column `c`. `censored` is true for a score that is
+/// only a lower limit.
 pub fn CalibratorStepper.record<S, M: Calibrator<S>>(mut s: CalibratorStepper<S, M>, j: u64, c: u64, scores: [f32], censored: [bool]) fails { Invalid } {
     let count = s.book.levels.len()
     let n = s.book.targets.origins.len()

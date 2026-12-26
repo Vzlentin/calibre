@@ -1,15 +1,16 @@
 namespace calibre
 
-/// Outcome of a rollout, and the bounds that its orders read.
+/// Outcome of a closed loop, and the bounds that its orders read.
 pub struct ClosedLoopResult {
     pub rollout: RolloutResult
-    /// The bounds of the origins that order, for the target of the policy. A truth is the total of the
-    /// observed sales, NaN when the target did not settle. In column 0 of a projection, it also has the
-    /// projected minus the real stock before the arrival of the order. A flag in `censored` is true when
-    /// the stock ended at 0 in a period of the target.
-    pub replay: Bounds
+    /// The bounds of the origins that order, for the target of the policy. A truth is the total of the observed sales,
+    /// NaN when the target did not settle, and it is censored when the stock ran out in a period of the target. When
+    /// the policy projects its stock, the truth of the first column also has the projected minus the real stock before
+    /// the arrival of the order.
+    pub bounds: Bounds
 }
 
+/// Which bounds the orders of a closed loop read.
 pub struct ClosedLoopOptions {
     /// Level of the bounds: one for all the series, or one per series.
     pub level: [f64]
@@ -22,66 +23,85 @@ pub struct ClosedLoopOptions {
     pub order_steps: Option<u64> = .None
 }
 
-/// A policy on bounds that learn from the sales that its orders allow.
-priv struct ClosedLoop<S, M> {
-    planner: Planner
+/// The orders of a policy on bounds that learn from the sales that these orders allow.
+priv struct ClosedLoop<S, M, P> {
+    policy: P
+    /// First and last step that each column of its target covers.
+    covers: Vec<(u64, u64)>
     calibration: CalibratorStepper<S, M>
-    /// `[B, C, O]`, NaN until the target settles.
+    /// Point forecasts of the target `[S, C, O]` and of each step `[S, H, O]`.
+    points: Vec<f32>
+    steps: Vec<f32>
+    /// `[S, C, O]`, NaN until the target settles.
     truths: Vec<f32>
-    /// Stock `[O, B]` that each order expects at its arrival, empty when the policy does not project.
-    projected: Vec<f64>
-    /// Stock `[T + 1, B]` before each period, then after the last one.
+    /// Stock `[S]` that each order expects at its arrival, `.None` when the policy does not project it.
+    projected: Vec<Option<Vec<f64>>>
+    /// Stock `[T + 1, S]` before each period, then after the last one.
     stock: Vec<f32>
-    /// `[T, B]`
+    /// `[T, S]`
     sales: Vec<f32>
 }
 
-/// Orders of period `t`, on the thresholds of the targets that settled before it.
-priv fn ClosedLoop.step<S, M: Calibrator<S>>(mut l: ClosedLoop<S, M>, t: u64, state: InventoryState) -> OrderResult fails { Invalid } {
-    let thresholds = l.calibration.step()?
+/// What the policy knows in period `t`, with bounds from the thresholds `[S, C]` of its origin.
+priv fn calibrated_outlook<S, M: Calibrator<S>, P: Policy>(l: ClosedLoop<S, M, P>, t: u64, thresholds: [f32]) -> Outlook {
     let read = trajectory_of(l.calibration.book)
     let tails = tails_of(read.score)
-    let placed = order_on(l.planner, t, state, { s =>
-        let at = s * read.columns * tails
-        upper_bound(read.score, read.quantiles, cell_of(read, s, 0, t), thresholds.view_of()[at..at + tails])
-    })?
-    if l.planner.policy.kind is .ProjectedOrderUpTo {
-        for s in 0..state.count() { l.projected.push(projected_stock(l.planner, s, t, state)) }
+    let count = read.levels.len()
+    let n = read.origins
+    Outlook {
+        points: [l.points[s * read.columns * n + t].to_f64() for s in 0..count]
+        bounds: [upper_bound(read.score, read.quantiles, cell_of(read, s, 0, t), thresholds[s * read.columns * tails..s * read.columns * tails + tails]) for s in 0..count]
+        horizon: l.steps.len() / (n * count), steps: l.steps, origins: n, at: t
     }
-    placed
 }
 
-/// Score the targets whose last period is `t`, from its sales and the stock after them.
-priv fn ClosedLoop.record<S, M: Calibrator<S>>(mut l: ClosedLoop<S, M>, t: u64, move sales: Vec<f32>, state: InventoryState) fails { Invalid } {
-    let count = state.count()
-    l.sales.append_move(move sales)
-    l.stock.append_copy(state.on_hand)
-    let columns = l.calibration.book.targets.columns
-    let origins = l.calibration.book.targets.origins.len()
-    for c in 0..columns {
-        let (first, last) = covered(l.planner.policy.target(), 0, c)
-        if t + 1 < last || t + 1 - last >= origins { continue }
-        let j = t + 1 - last
-        let scores = Vec.filled<f32>(count, 0.0)
-        let censored = Vec.filled<bool>(count, false)
-        for s in 0..count {
-            let sold: f64 = 0.0
-            for p in j + first - 1..=t {
-                sold += l.sales[p * count + s].to_f64()
-                if l.stock[(p + 1) * count + s] == 0.0 { censored[s] = true }
-            }
-            if c == 0 && !l.projected.is_empty() { sold += l.projected[j * count + s] - l.stock[(j + state.lead_time) * count + s].to_f64() }
-            let truth = sold.to_f32()
-            l.truths[(s * columns + c) * origins + j] = truth
-            let read = trajectory_of(l.calibration.book)
-            score_row(read.score, read.quantiles, cell_of(read, s, c, j), [truth], mut scores.slice_mut(s, s + 1))
+impl<S, M: Calibrator<S>, P: Policy> OrderStepper for ClosedLoop<S, M, P> {
+    /// On the thresholds of the targets that settled before the period `t`.
+    fn step(mut l: Self, t: u64, state: InventoryState) -> OrderResult fails { Invalid } {
+        let thresholds = l.calibration.step()?
+        let now = calibrated_outlook(l, t, thresholds)
+        check_state(state, l.policy.lead_time(), now)?
+        let placed = l.policy.act(now, state)?
+        let projected = l.policy.projected_stock(now, state)
+        if projected is .Some(stock) {
+            if stock.len() != state.count() { fail Invalid { reason: "each series needs a projected stock" } }
+            if l.covers[0].0 != state.lead_time + 1 { fail Invalid { reason: "a policy that projects its stock needs a target that starts when the order arrives" } }
         }
-        l.calibration.record(j, c, scores, censored)?
+        l.projected.push(move projected)
+        placed
     }
-}
 
-/// The bounds of the origins that ordered.
-priv fn ClosedLoop.replayed<S, M: Calibrator<S>>(l: ClosedLoop<S, M>, origins: [u64]) -> Bounds { stepped_bounds(l.calibration, l.truths, origins) }
+    /// Score the targets whose last period is `t`.
+    fn record(mut l: Self, t: u64, sales: [f32], state: InventoryState) -> () fails { Invalid } {
+        let count = state.count()
+        l.sales.append_copy(sales.to_vec())
+        l.stock.append_copy(state.on_hand)
+        let columns = l.calibration.book.targets.columns
+        let origins = l.calibration.book.targets.origins.len()
+        for c in 0..columns {
+            let (first, last) = l.covers[c]
+            if t + 1 < last || t + 1 - last >= origins { continue }
+            let j = t + 1 - last
+            let scores = Vec.filled<f32>(count, 0.0)
+            let censored = Vec.filled<bool>(count, false)
+            for s in 0..count {
+                let sold: f64 = 0.0
+                for p in j + first - 1..=t {
+                    sold += l.sales[p * count + s].to_f64()
+                    if l.stock[(p + 1) * count + s] == 0.0 { censored[s] = true }
+                }
+                if c == 0 && l.projected[j] is .Some(expected) { sold += expected[s] - l.stock[(j + state.lead_time) * count + s].to_f64() }
+                let truth = sold.to_f32()
+                l.truths[(s * columns + c) * origins + j] = truth
+                let read = trajectory_of(l.calibration.book)
+                score_row(read.score, read.quantiles, cell_of(read, s, c, j), [truth], mut scores.slice_mut(s, s + 1))
+            }
+            l.calibration.record(j, c, scores, censored)?
+        }
+    }
+
+    fn order_steps(l: Self) -> u64 { l.calibration.book.targets.origins.len() }
+}
 
 /// Positions of the origins of a seed, and of the first forecast origin, in one calendar of all their
 /// periods. So a gap between two origins of the seed closes.
@@ -102,43 +122,30 @@ priv fn join_origins(seed: [u64], origins: [u64]) -> (Vec<u64>, u64) fails { Inv
     (move places, before)
 }
 
-/// The forecasts of the first `n` origins.
-priv fn first_origins(f: Forecasts, n: u64) -> Forecasts {
-    let depth = depth_of(f.quantiles)
-    let row = f.origins.len() * depth
-    let kept = n * depth
-    let points = Vec.filled<f32>(f.count * f.horizon * kept, 0.0)
-    for i in 0..f.count * f.horizon {
-        let _ = std.slice.copy_from(mut points.slice_mut(i * kept, (i + 1) * kept), f.points.view_of()[i * row..i * row + kept])
-    }
-    Forecasts { points: move points, count: f.count, horizon: f.horizon, origins: f.origins.view_of()[0..n].to_vec(), quantiles: f.quantiles.clone() }
-}
-
 /// The points of a policy: the middle of the outer quantiles of each cell, or its point forecast.
 priv fn midpoints(points: [f32], depth: u64) -> Vec<f32> {
     if depth == 1 { return points.to_vec() }
     [0.5 * (points[at * depth] + points[(at + 1) * depth - 1]) for at in 0..points.len() / depth]
 }
 
-/// Calibrate, order and settle each period of `demand [B, T]`, on the sales that the orders allow.
+/// A rollout where the bounds learn from the sales that the orders allow.
 ///
-/// Origin `t` of the forecasts orders in period `t`, up to a bound at the level of its series. The
-/// bounds learn from a target once its last period settled. They read its sales and not its demand, with
-/// a flag when the stock ran out.
+/// Origin number `t` of the forecasts orders in period number `t` of `demand [S, T]`. The bounds learn from a target once
+/// its last period settled. They read its sales and not its demand, with a flag when the stock ran out.
 ///
-/// `NexCp`, `EnbPi`, `Spci` and `RiskControl` have no steps, so they cannot run here.
-pub fn rollout_closed_loop<S, M: Calibrator<S>>(
+/// `NexCp`, `EnbPi`, `Spci` and `RiskControl` have no steps, so they cannot run here. A target with other steps for each
+/// series cannot either.
+pub fn rollout_closed_loop<S, M: Calibrator<S>, P: Policy>(
     initial: InventoryState,
-    move policy: Policy,
+    move policy: P,
     forecasts: Forecasts,
     move method: M,
     demand: [f32],
-    holding: f64,
-    shortage: f64,
+    costs: UnitCosts,
     how: ClosedLoopOptions,
 ) -> ClosedLoopResult needs { std.tasks.Tasks } fails { Invalid } {
     let count = initial.count()
-    check_series(initial, forecasts.count)?
+    if count != forecasts.count { fail Invalid { reason: "the state and the forecasts must have the same series" } }
     let levels = each_level(how.level, count)?
     check_forecasts(forecasts, how.score)?
     if !is_increasing(forecasts.origins) { fail Invalid { reason: "the forecast origins must increase strictly" } }
@@ -146,6 +153,7 @@ pub fn rollout_closed_loop<S, M: Calibrator<S>>(
     let decisions = how.order_steps ?? origins
     if decisions == 0 || decisions > std.num.min(origins, demand.len() / count) { fail Invalid { reason: "each order needs an origin and a period, and a closed loop needs an order" } }
     let target = policy.target()
+    if target is .Spans { .. } { fail Invalid { reason: "a closed loop needs a target with the same steps for every series" } }
     let columns = check_target(target, forecasts)?
     let start: u64 = 0
     let past: Option<SeedScores> = .None
@@ -158,24 +166,22 @@ pub fn rollout_closed_loop<S, M: Calibrator<S>>(
         past = .Some(SeedScores { scores: move scores, censored: move censored, origins: move places })
     }
 
-    let f = first_origins(forecasts, decisions)
+    let f = origins_of(forecasts, 0, decisions)
     let depth = depth_of(f.quantiles)
     let points = target_points(f, target, columns)
     let middles = midpoints(points, depth)
     // As a target, each step has its quantiles in order.
     let steps = midpoints(target_points(f, .Step, f.horizon), depth)
-    let delays: Vec<u64> = []
-    for _ in 0..count {
-        for c in 0..columns { delays.push(covered(target, 0, c).1) }
-    }
+    let covers = [covered(target, 0, c) for c in 0..columns]
+    let delays = [covers[i % columns].1 for i in 0..count * columns]
     let times = [start + o for o in 0..decisions]
     let targets = TargetForecasts { points: move points, delays: move delays, origins: move times, columns, quantiles: f.quantiles.clone() }
     let calibration = CalibratorStepper.new(move targets, move method, levels, how.score, past, how.law)?
     let stepper = ClosedLoop {
-        planner: planner_of(move policy, count, columns, move middles, .Some(move steps))?, calibration: move calibration
+        policy: move policy, covers: move covers, calibration: move calibration, points: move middles, steps: move steps
         truths: Vec.filled<f32>(count * columns * decisions, std.f32.NAN)
         projected: [], stock: initial.on_hand.clone(), sales: []
     }
-    let settled = rollout(initial, demand, holding, shortage, .Some(decisions), mut stepper, { mut l, t, move state => l.step(t, state)? }, { mut l, t, move sales, move state => l.record(t, move sales, state)? })?
-    ClosedLoopResult { rollout: move settled, replay: stepper.replayed(forecasts.origins.view_of()[0..decisions]) }
+    let settled = rollout(initial, mut stepper, demand, costs)?
+    ClosedLoopResult { rollout: move settled, bounds: stepped_bounds(stepper.calibration, stepper.truths, forecasts.origins.view_of()[0..decisions]) }
 }

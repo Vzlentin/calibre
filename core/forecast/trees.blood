@@ -177,7 +177,7 @@ priv fn Block.divide(mut b: Block, x: Binned, cut: Cut) {
     b.marks.push((from + left, to))
 }
 
-/// Add the slopes of the rows of `leaf` to the histograms `[K, CODES]` of the `drawn` columns.
+/// Add the slopes of the rows of `leaf` to the histograms `[drawn, CODES]` of the `drawn` columns.
 @overflow(wrap)
 priv fn Block.tally(b: Block, x: Binned, drawn: [u64], units: Units, leaf: u64, mut cells: [Sums]) {
     let codes = b.codes(x)
@@ -203,7 +203,7 @@ priv struct Leaf {
     depth: u64
     rows: u64
     sums: Sums
-    /// Histograms `[K, CODES]`, empty in a leaf that cannot split.
+    /// Histograms `[drawn, CODES]`, empty in a leaf that cannot split.
     cells: Vec<Sums>
 }
 

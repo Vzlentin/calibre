@@ -14,11 +14,11 @@ priv const SAMPLE: u64 = 200000
 priv struct Binned {
     rows: u64
     columns: u64
-    /// `[C, CODES]`: the largest value of each bin. The last bin of a column, and all after it, end at infinity.
+    /// `[columns, CODES]`: the largest value of each bin. The last bin of a column, and all after it, end at infinity.
     edges: Vec<f32>
     /// Bins of each column.
     bins: Vec<u64>
-    /// `[R, C]`, row by row.
+    /// `[rows, columns]`, row by row.
     codes: Vec<u8>
     /// Columns that can split rows.
     useful: Vec<u64>
