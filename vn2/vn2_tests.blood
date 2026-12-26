@@ -179,11 +179,11 @@ test "the CSV has a row per series and a column per decision" {
 /// What the program returns and prints.
 priv struct Printed { status: u8, out: str, err: str }
 
-/// Run the program with `FEW` trees on these arguments, one word each.
+/// Run the program as it ships on these arguments, one word each.
 priv fn call(args: str) -> Printed needs { std.sys.Fs, std.tasks.Tasks } fails { std.Malformed } {
     provide { std.sys.Stdio.Capture } {
         let words: Vec<str> = if args.is_empty() { [] } else { args.split(" ") }
-        let status = run_command(words, FEW)
+        let status = run_command(words, TREES)
         Printed { status, out: std.sys.Stdio.Capture.stdout_text()?, err: std.sys.Stdio.Capture.stderr_text()? }
     }
 }
@@ -208,7 +208,7 @@ test "the program runs the setup that it is asked for" {
         tables(WEEKS).save()?
         let done = call("${FOLDER} orders.csv --setup trees")?
         assert done.status == 0
-        let whole = run(FOLDER, FEW_TREES)?
+        let whole = run(FOLDER, .Trees { trees: TREES })?
         std.test.assert_eq("cost", done.out, report(whole.rollout))
         assert done.out != CALIBRE_COST
         std.test.assert_eq("orders", std.sys.Fs.read_text("orders.csv")?, whole.to_csv())
