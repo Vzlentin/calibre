@@ -40,7 +40,7 @@ pub struct InventoryState {
     priv on_hand: Vec<f32>
     /// `[S, L]`
     priv in_transit: Vec<f32>
-    /// Number of periods `L` until an order arrives, 0 when an order arrives in its own period.
+    /// Number of periods `L` until an order arrives, 0 when an order arrives in its own period, or without units in transit.
     priv lead_time: u64
 }
 
@@ -53,11 +53,12 @@ priv fn all_units(xs: [f32]) -> bool {
 }
 
 /// The stock of each series, and the units in transit `[S, L]`, with a slot for each period of the lead time. Slot 0
-/// arrives in the next period, slot 1 one period later. There is no slot when an order arrives in its own period.
+/// arrives in the next period, slot 1 one period later. Leave them out when nothing is on its way.
 ///
-///     // Two series and a lead time of 2: 6 units of the second one arrive in the next period, and nothing after it.
+///     InventoryState.new([20.0, 35.0])?
+///     // With a lead time of 2: 6 units of the second series arrive in the next period, and nothing after it.
 ///     InventoryState.new([20.0, 35.0], [0.0, 0.0, 6.0, 0.0])?
-pub fn InventoryState.new(move on_hand: Vec<f32>, move in_transit: Vec<f32>) -> InventoryState fails { Invalid } {
+pub fn InventoryState.new(move on_hand: Vec<f32>, move in_transit: Vec<f32> = []) -> InventoryState fails { Invalid } {
     if on_hand.is_empty() { fail Invalid { reason: "a state needs a series" } }
     if in_transit.len() % on_hand.len() != 0 { fail Invalid { reason: "there are ${in_transit.len()} values in transit for ${on_hand.len()} series: give each series one for each period of the lead time, 0 where nothing arrives" } }
     if !all_units(on_hand) || !all_units(in_transit) { fail Invalid { reason: "stock and transit must be finite and at least 0" } }
@@ -71,8 +72,22 @@ pub fn InventoryState.count(state: InventoryState) -> u64 { state.on_hand.len() 
 /// Stock of each series.
 pub fn InventoryState.on_hand(state: InventoryState) -> [f32] { state.on_hand }
 
-/// Units in transit `[S, L]`.
+/// Units in transit `[S, L]`, empty when `InventoryState.new` got none.
 pub fn InventoryState.in_transit(state: InventoryState) -> [f32] { state.in_transit }
+
+/// The state with a slot for each period of the lead time of the orders. Without units in transit, all the slots are 0.
+priv fn with_slots(state: InventoryState, lead_time: u64) -> InventoryState fails { Invalid } {
+    if state.in_transit.is_empty() {
+        return InventoryState { on_hand: state.on_hand.clone(), in_transit: Vec.filled<f32>(state.count() * lead_time, 0.0), lead_time }
+    }
+    check_lead_time(state, lead_time)?
+    state.clone()
+}
+
+/// Refuse units in transit that do not fit the lead time of the orders.
+priv fn check_lead_time(state: InventoryState, lead_time: u64) fails { Invalid } {
+    if state.lead_time != lead_time { fail Invalid { reason: "the state has ${state.lead_time} periods of units in transit and the orders have a lead time of $lead_time: give InventoryState.new $lead_time values per series, 0 where nothing arrives, or leave them out when nothing is on its way" } }
+}
 
 /// Stock plus all the units in transit of series `s`.
 priv fn position(state: InventoryState, s: u64) -> f32 {

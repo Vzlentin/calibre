@@ -20,7 +20,7 @@ priv fn sales_up_to(cut: u64) -> calibre.Panel fails { calibre.Invalid } {
 
 /// A week of units, and nothing on its way.
 priv fn opening() -> calibre.InventoryState fails { calibre.Invalid } {
-    calibre.InventoryState.new(Vec.filled<f32>(PRODUCTS, 70.0), Vec.filled<f32>(PRODUCTS * LEAD_TIME, 0.0))?
+    calibre.InventoryState.new(Vec.filled<f32>(PRODUCTS, 70.0))?
 }
 
 test "the shop sells each day and orders each Monday" {

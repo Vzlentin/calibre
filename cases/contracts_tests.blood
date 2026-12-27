@@ -348,7 +348,7 @@ impl calibre.Policy for Refill {
     fn target(p: Self) -> calibre.Target { .Span { first: p.lead_time + 1, last: p.lead_time + p.review } }
 
     fn act(p: Self, now: calibre.Outlook, state: calibre.InventoryState) -> calibre.OrderResult fails { calibre.Invalid } {
-        let out = calibre.OrderResult { orders: [], capped: [] }
+        let out = calibre.OrderResult { orders: [] }
         for s in 0..state.count() {
             let open = !now.bounds[s].is_finite()
             let goal = if open { now.points[s] } else { now.bounds[s] }
@@ -391,19 +391,25 @@ test "a user's policy orders at one origin, for the series of the stock" {
         let (forecasts, bounds) = (outlook_forecasts()?, outlook_bounds()?)
         let state = calibre.InventoryState.new([4.0, 1.0], [3.0, 5.0])?
         // The bounds are 10 and 3 at the origin 4. The total has no stock.
-        let placed = Refill {}.order(forecasts, bounds, 4, state)?
+        let placed = Refill {}.order(calibre.Outlook.new(forecasts, bounds, 4)?, state)?
         assert placed.orders == [6.0, 2.0] && placed.capped == [false, false]
         // At the origin 5, they are 6 and 7.
-        assert Refill {}.order(forecasts, bounds, 5, state)?.orders == [2.0, 6.0]
-        assert (try Refill {}.order(forecasts, bounds, 6, state)).is_err()
+        assert Refill {}.order(calibre.Outlook.new(forecasts, bounds, 5)?, state)?.orders == [2.0, 6.0]
+        assert (try calibre.Outlook.new(forecasts, bounds, 6)).is_err()
     }
+}
+
+/// Sales whose last periods are `demand [S, T]`, from the one after the origin `first_order` on. Those before it are huge, so
+/// that an order or a cost that reads one shows.
+priv fn sales_after(first_order: u64, demand: [f32], count: u64) -> calibre.Panel fails { calibre.Invalid } {
+    calibre.Panel.complete(["s$s" for s in 0..count], joined(Vec.filled<f32>(count * (first_order + 1), 100000.0), demand, count))?
 }
 
 test "a rollout follows a user's policy, and loses the sales of a stockout" {
     provide { std.tasks.PoolTasks } {
         let stepper = calibre.PolicyStepper.new(Refill {}, outlook_forecasts()?, outlook_bounds()?, 3..6)?
         let stock = calibre.InventoryState.new([5.0, 0.0], [3.0, 2.0])?
-        let r = calibre.rollout(stock, mut stepper, [4.0, 9.0, 2.0, 3.0, 1.0, 4.0, 0.0, 6.0], COSTS)?
+        let r = calibre.rollout(stock, mut stepper, sales_after(3, [4.0, 9.0, 2.0, 3.0, 1.0, 4.0, 0.0, 6.0], 2)?, COSTS)?
         // The last period has no order.
         //
         //     a: bound     8  10   6        b: bound     5   3   7
@@ -464,7 +470,7 @@ test "a closed loop follows a user's policy, on bounds that learn from the sales
 
 /// Orders what it sold in the period before, and keeps all that it hears.
 priv struct Echo {
-    order_steps: u64
+    decisions: std.Range
     /// Orders of the next period.
     next: Vec<f32>
     asked: Vec<u64> = []
@@ -475,9 +481,13 @@ priv struct Echo {
 }
 
 impl calibre.OrderStepper for Echo {
+    fn lead_time(s: Self) -> u64 { 1 }
+
+    fn decisions(s: Self) -> std.Range { s.decisions }
+
     fn step(mut s: Self, t: u64, state: calibre.InventoryState) -> calibre.OrderResult fails { calibre.Invalid } {
         s.asked.push(t)
-        calibre.OrderResult { orders: s.next.clone(), capped: Vec.filled<bool>(state.count(), false) }
+        calibre.OrderResult { orders: s.next.clone() }
     }
 
     fn record(mut s: Self, t: u64, sales: [f32], state: calibre.InventoryState) -> () fails { calibre.Invalid } {
@@ -486,14 +496,12 @@ impl calibre.OrderStepper for Echo {
         s.sales.append_copy(sales.to_vec())
         s.stock.append_copy(state.on_hand().to_vec())
     }
-
-    fn order_steps(s: Self) -> u64 { s.order_steps }
 }
 
 test "a user's source of orders learns from the sales of each period, also without an order, and never from the demand" {
-    let echo = Echo { order_steps: 3, next: [1.0, 1.0] }
+    let echo = Echo { decisions: 7..10, next: [1.0, 1.0] }
     let stock = calibre.InventoryState.new([5.0, 2.0], [1.0, 0.0])?
-    let r = calibre.rollout(stock, mut echo, [4.0, 6.0, 3.0, 2.0, 3.0, 1.0, 1.0, 5.0], COSTS)?
+    let r = calibre.rollout(stock, mut echo, sales_after(7, [4.0, 6.0, 3.0, 2.0, 3.0, 1.0, 1.0, 5.0], 2)?, COSTS)?
     //     a: before    5   2   0   1        b: before    2   0   0   1
     //        order     1   4   3               order     1   2   1
     //        arrival   1   1   4   3           arrival   0   1   2   1
@@ -509,21 +517,23 @@ test "a user's source of orders learns from the sales of each period, also witho
 }
 
 /// The same orders in each period, and nothing to learn.
-priv struct Standing { orders: Vec<f32> }
+priv struct Standing { orders: Vec<f32>, lead_time: u64 = 1 }
 
 impl calibre.OrderStepper for Standing {
-    fn step(mut s: Self, t: u64, state: calibre.InventoryState) -> calibre.OrderResult fails { calibre.Invalid } {
-        calibre.OrderResult { orders: s.orders.clone(), capped: Vec.filled<bool>(state.count(), false) }
-    }
+    fn lead_time(s: Self) -> u64 { s.lead_time }
 
-    fn order_steps(s: Self) -> u64 { 2 }
+    fn decisions(s: Self) -> std.Range { 0..2 }
+
+    fn step(mut s: Self, t: u64, state: calibre.InventoryState) -> calibre.OrderResult fails { calibre.Invalid } {
+        calibre.OrderResult { orders: s.orders.clone() }
+    }
 }
 
 test "a rollout refuses an order that is negative, not finite or of another length" {
     let stock = calibre.InventoryState.new([5.0, 2.0], [1.0, 0.0])?
-    let demand: [f32] = [1.0, 1.0, 1.0, 1.0]
+    let sales = calibre.Panel.complete(["a", "b"], Vec.filled<f32>(6, 1.0))?
     let good = Standing { orders: [0.0, 3.0] }
-    assert calibre.rollout(stock, mut good, demand, COSTS)?.orders == [0.0, 0.0, 3.0, 3.0]
+    assert calibre.rollout(stock, mut good, sales, COSTS)?.orders == [0.0, 0.0, 3.0, 3.0]
     let bad: Vec<Vec<f32>> = [[], [3.0], [3.0, 3.0, 3.0]]
     for x in [-1.0f32, std.f32.NAN, std.f32.INFINITY, std.f32.NEG_INFINITY] {
         bad.push([x, 3.0])
@@ -531,8 +541,23 @@ test "a rollout refuses an order that is negative, not finite or of another leng
     }
     for i in 0..bad.len() {
         let stepper = Standing { orders: bad[i].clone() }
-        if (try calibre.rollout(stock, mut stepper, demand, COSTS)).is_ok() { std.test.fail_msg("the bad orders $i are accepted") }
+        if (try calibre.rollout(stock, mut stepper, sales, COSTS)).is_ok() { std.test.fail_msg("the bad orders $i are accepted") }
     }
+}
+
+test "the orders of a user's source arrive after its lead time, whatever the stock says" {
+    let sales = calibre.Panel.complete(["a"], Vec.filled<f32>(9, 5.0))?
+    let bare = calibre.InventoryState.new([0.0])?
+    let slow = Standing { orders: [5.0], lead_time: 2 }
+    for stock in [bare.clone(), calibre.InventoryState.new([0.0], [0.0, 0.0])?] {
+        let r = calibre.rollout(stock, mut slow, sales, COSTS)?
+        assert r.arrivals == [0.0, 0.0, 5.0, 5.0] && r.missed == [5.0, 5.0, 0.0, 0.0]
+    }
+    let quick = Standing { orders: [5.0], lead_time: 0 }
+    let r = calibre.rollout(bare, mut quick, sales, COSTS)?
+    assert r.arrivals == [5.0, 5.0] && r.missed == [0.0, 0.0]
+    // One slot, for a truck that takes 2 periods.
+    assert (try calibre.rollout(calibre.InventoryState.new([0.0], [0.0])?, mut slow, sales, COSTS)).is_err()
 }
 
 // A timeline.
@@ -550,28 +575,27 @@ test "a timeline takes the lead time from the policy" {
     // 5 origins and 3 steps before the first order.
     let policy = calibre.OrderUpTo { lead_time: 2 }
     let whole = calibre.Timeline.new(30, 20, policy, orders: 4, calibration_origins: 5)?
-    assert whole.horizon() == 3
+    assert policy.horizon() == 3
     assert ranges(whole) == [(12, 20), (20, 24), (21, 27), (21, 27), (23, 27)]
     assert whole.origins() == [12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23]
     // The same one, from the last period that an order covers.
     let ending = calibre.Timeline.ending_at(30, 26, policy, orders: 4, calibration_origins: 5)?
-    assert ending.horizon() == 3 && ranges(ending) == ranges(whole) && ending.origins() == whole.origins()
+    assert ranges(ending) == ranges(whole) && ending.origins() == whole.origins()
 
     // A user's policy with a lead time of 1, on the same periods.
     let shorter = calibre.Timeline.new(30, 20, Refill {}, orders: 4, calibration_origins: 5)?
-    assert shorter.horizon() == 2
     assert ranges(shorter) == [(13, 20), (20, 24), (21, 26), (21, 26), (22, 26)]
     assert ranges(calibre.Timeline.ending_at(30, 26, Refill {}, orders: 4, calibration_origins: 5)?) == [(14, 21), (21, 25), (22, 27), (22, 27), (23, 27)]
 }
 
-test "a timeline stops at both ends of the calendar, and takes a longer horizon" {
+test "a timeline stops at both ends of the calendar, and takes the horizon of the policy" {
     let policy = calibre.OrderUpTo { lead_time: 2 }
     // Only the first 25 periods have sales.
     assert ranges(calibre.Timeline.new(25, 20, policy, orders: 4, calibration_origins: 5)?) == [(12, 20), (20, 24), (21, 27), (21, 25), (23, 25)]
     // The calibration would start before the period 1.
     assert ranges(calibre.Timeline.new(30, 4, policy, orders: 4, calibration_origins: 5)?) == [(1, 4), (4, 8), (5, 11), (5, 11), (7, 11)]
-    let far = calibre.Timeline.new(30, 20, policy, orders: 4, calibration_origins: 5, horizon: .Some(6))?
-    assert far.horizon() == 6 && ends(far.calibration()) == (9, 20)
+    let far = calibre.Timeline.new(30, 20, Ahead { policy: move policy, horizon: 6 }, orders: 4, calibration_origins: 5)?
+    assert ends(far.calibration()) == (9, 20)
 }
 
 test "a timeline refuses a policy without a review" {

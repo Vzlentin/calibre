@@ -17,11 +17,11 @@ pub fn backtest(sales: calibre.Panel, stock: calibre.InventoryState) -> calibre.
     let line = calibre.Timeline.ending_at(sales.periods(), sales.periods() - 1, policy, orders: 8, calibration_origins: 20)?
 
     // From each Sunday, forecast every day up to the arrival of the next order, then bound the total of the 7 days.
-    let forecasts = calibre.forecast(sales, calibre.SeasonalNaive { season: WEEK }, line.origins(), line.horizon())?
+    let forecasts = calibre.forecast(sales, calibre.SeasonalNaive { season: WEEK }, line.origins(), policy.horizon())?
     let bounds = calibre.replay(forecasts, calibre.ConformalPid {}, sales, target: policy.target(), level: [COSTS.critical_ratio(policy)?])?
 
     let orders = calibre.PolicyStepper.new(move policy, forecasts, bounds, line.decisions())?
-    calibre.rollout(stock, mut orders, sales.values(line.settled())?, COSTS)?
+    calibre.rollout(stock, mut orders, sales, COSTS)?
 }
 
 /// Three products over 40 weeks from a Monday on, and the days until the last order arrives. The weekend sells more.
@@ -37,7 +37,7 @@ pub fn main() needs { std.sys.Stdio } fails { calibre.Invalid, std.sys.IoError }
         }
         let sales = calibre.Panel.complete(["bread", "milk", "eggs"], move sold)?
         // Two weeks of sales in stock, and nothing on its way.
-        let stock = calibre.InventoryState.new([200.0, 200.0, 200.0], Vec.filled<f32>(3 * LEAD_TIME, 0.0))?
+        let stock = calibre.InventoryState.new([200.0, 200.0, 200.0])?
 
         let result = backtest(sales, stock)?
         std.sys.Stdio.write_out("${result.decisions} orders in ${result.periods} days\n")?

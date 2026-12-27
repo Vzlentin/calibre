@@ -7,14 +7,15 @@
 ///     combine(models, BestPerStratum {}, sales, strata)             one forecast from several
 ///     reconcile(mixed, BottomUp {}, tree)                           groups that are the sums of their series
 ///     replay(nodes, Aci {}, truth, target: week, level: [0.9])      bounds from the past errors, as if in real time
-///     rollout(stock, mut orders, demand, costs)                     what the orders sell, miss and cost
+///     rollout(stock, mut orders, sales, costs)                      what the orders sell, miss and cost
 ///
 /// `choose` takes what `combine` takes, and says which model each stratum took, at each step and origin.
 ///
 /// The second argument is a type of the library, or your own: a `Forecaster`, a `Combiner`, a `Reconciler` or a
 /// `Calibrator`. In `rollout`, a `PolicyStepper` places the orders of a `Policy`. The policy gives the lead time and the
-/// review once: a stock can sell in each period and order in every seventh one. `Timeline` then gives the origins. Outside
-/// of a backtest, `policy.order` gives the orders of one origin.
+/// review once: a stock can sell in each period and order in every seventh one. `policy.horizon` then says how many steps to
+/// forecast, and `Timeline` gives the origins. Outside of a backtest, `policy.order` gives the orders of one origin, and its
+/// `Outlook` has the reasons.
 ///
 /// A period is a position on the calendar of the panel, from 0. An origin is the last period that a forecast has seen, and
 /// step 1 is the period after it. A node is a series, or a group of series that `Hierarchy` adds up. A stratum is a set of

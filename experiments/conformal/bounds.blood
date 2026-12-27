@@ -74,10 +74,14 @@ priv fn Bench.cost(b: Bench, trade: Trade, bounds: calibre.Bounds) -> Vec<f32> f
         count: trade.series.len(), columns: bounds.columns, origins: bounds.origins.clone(), claim: bounds.claim
     }
     let first = bounds.origins[trade.first]
+    let end = first + 1 + trade.orders + LEAD_TIME
     let orders = calibre.PolicyStepper.new(policy_of(bounds.columns), forecasts, own, first..first + trade.orders)?
     let state = calibre.InventoryState.new(trade.on_hand.clone(), trade.in_transit.clone())?
-    let demand = blocks_of(b.study.truth.values(first + 1..first + 1 + trade.orders + LEAD_TIME)?, count, trade.series)
-    let r = calibre.rollout(state, mut orders, demand, COSTS)?
+    // The rollout reads the sales of these weeks only.
+    let demand = blocks_of(b.study.truth.values(first + 1..end)?, count, trade.series)
+    let (n, weeks) = (trade.series.len(), end - first - 1)
+    let sales = calibre.Panel.new(forecasts.series().to_vec(), end, move demand, [s * weeks for s in 0..=n], Vec.filled<u64>(n, first + 1))?
+    let r = calibre.rollout(state, mut orders, sales, COSTS)?
     let out: Vec<f32> = []
     for s in 0..r.count {
         let sum: f64 = 0.0

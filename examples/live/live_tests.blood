@@ -63,11 +63,11 @@ test "six Mondays give the orders of one backtest, and no Monday orders twice" {
         // The backtest has all the weeks, and forecasts from every origin at once.
         let policy = calibre.ProjectedOrderUpTo { lead_time: LEAD_TIME, round_orders: true }
         let origins: Vec<u64> = [t for t in FIRST_MONDAY - 51..FIRST_MONDAY + MONDAYS]
-        let forecasts = forecast_from(sales, origins)?
+        let forecasts = forecast_from(sales, origins, policy.horizon())?
         let bounds = calibre.replay(forecasts, calibre.ConformalPid {}, sales, target: policy.target(), level: [COSTS.critical_ratio(policy)?])?
         let stepper = calibre.PolicyStepper.new(move policy, forecasts, bounds, FIRST_MONDAY..FIRST_MONDAY + MONDAYS)?
         let start = calibre.InventoryState.new(ON_HAND.to_vec(), IN_TRANSIT.to_vec())?
-        let backtest = calibre.rollout(start, mut stepper, sales.values(FIRST_MONDAY + 1..weeks)?, COSTS)?
+        let backtest = calibre.rollout(start, mut stepper, sales, COSTS)?
         // Without a stockout and orders that move, the weeks below prove little.
         assert backtest.total_shortage_cost() > 0.0
         for s in 0..PRODUCTS { assert backtest.orders[s * backtest.periods] != backtest.orders[s * backtest.periods + 1] }
@@ -90,7 +90,11 @@ test "six Mondays give the orders of one backtest, and no Monday orders twice" {
                 let order = std.num.parse_f32(cells[1])?
                 assert order == backtest.orders[s * backtest.periods + monday]
                 // The first Monday is origin number 51 of the backtest.
-                assert std.num.parse_f32(cells[2])? == bounds.of(s, .Upper)[51 + monday]
+                let at_most = std.num.parse_f32(cells[3])?
+                assert at_most == bounds.of(s, .Upper)[51 + monday]
+                assert std.num.parse_f32(cells[2])? == forecasts.points()[(s * 3 + LEAD_TIME) * origins.len() + 51 + monday]
+                // The reasons give the order.
+                assert at_most.is_finite() && order == std.f32.round_ties_even(std.f32.max(at_most - std.num.parse_f32(cells[4])?, 0.0))
                 let left = stock[s] + transit[s * LEAD_TIME] - sold[s * weeks + known]
                 stock[s] = if left > 0.0 { left } else { 0.0 }
                 transit[s * LEAD_TIME] = transit[s * LEAD_TIME + 1]

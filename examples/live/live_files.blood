@@ -42,9 +42,10 @@ priv fn read_stock(path: str, products: [str]) -> calibre.InventoryState needs {
     calibre.InventoryState.new([number(path, rows, i, 1)? for i in 1..rows.len()], move in_transit)?
 }
 
-/// The orders, each with the bound that it comes from: `inf` while the past errors are too few for one.
-priv fn write_orders(path: str, products: [str], orders: [f32], bounds: calibre.Bounds) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let text = "product,order,at_most\n"
-    for s in 0..products.len() { text.push("${products[s]},${orders[s].to_u64()},${bounds.last(s, .Upper)}\n") }
+/// The orders, each with its reasons. The bound is `inf` while the past errors are too few for one.
+priv fn write_orders(path: str, products: [str], placed: calibre.OrderResult, now: calibre.Outlook) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let left = placed.projected_stock ?? []
+    let text = "product,order,forecast,at_most,left\n"
+    for s in 0..products.len() { text.push("${products[s]},${placed.orders[s].to_u64()},${now.points[s].to_f32()},${now.bounds[s].to_f32()},${left[s].to_f32()}\n") }
     std.sys.write_text(path, text)?
 }

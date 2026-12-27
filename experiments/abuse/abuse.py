@@ -68,7 +68,7 @@ FAULTS: dict[str, list[tuple[str, ...]]] = {
          *(f"{trap} in {place}" for trap in ("bounds_check", "integer_overflow") for place in ("Outlook.step", "steps_at"))),
     ],
     "Bounds that a user fills himself": [
-        ("Bounds.* Outlook.step PolicyStepper.new rollout", "bounds=cells-empty", "bounds_check in Bounds.of"),
+        ("Bounds.* Outlook.* PolicyStepper.new rollout", "bounds=cells-empty", "bounds_check in Bounds.of"),
         ("Bounds.*", "bounds=cells-short", "wrong: bounds with too few cells give the values of other cells"),
         ("Bounds.last", "bounds=no-origins", "integer_overflow in Bounds.last"),
     ],

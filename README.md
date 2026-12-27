@@ -84,13 +84,14 @@ This branch is a rewrite of the Python library on `main`. It's early, and Blood 
 
 ```rust
     // The new sales say how wrong the forecasts were, and that gives the bounds of this week.
-    let policy = calibre.ProjectedOrderUpTo { lead_time: LEAD_TIME, round_orders: true }
     let bounds = calibre.replay(made, calibre.ConformalPid {}, sales, target: policy.target(), level: [COSTS.critical_ratio(policy)?])?
-    let placed = policy.order(made, bounds, last_week, stock)?
+    let now = calibre.Outlook.new(made, bounds, last_week)?
+    let placed = policy.order(now, stock)?
 ```
 
 `made` holds the forecasts of each week so far, and `last_week` is the last week with sales. An order is the bound on the
-sales that it is for, minus the stock that should be left when it arrives. `live` writes both the order and the bound, and
+sales that it is for, minus the stock that should be left when it arrives. `now` has the forecasts and the bounds behind the
+orders, and `placed.projected_stock` that stock. `live` writes them next to each order, and
 [`live.blood`](examples/live/live.blood) shows the lines of the files:
 
 ```sh
@@ -98,7 +99,8 @@ blood run live.main -- ~/shop     # reads sales.csv and stock.csv, writes orders
 ```
 
 `lead_time` and `review` count periods. On daily sales, `lead_time: 2, review: 7` is an order each Monday for a truck on
-Wednesday, and the forecasts need `lead_time + review` steps, so 9.
+Wednesday. `policy.horizon()` is how many steps to forecast, here 9. When nothing is on its way, the stock is
+`calibre.InventoryState.new(on_hand)`.
 
 ## Add a method
 
@@ -165,7 +167,7 @@ The other steps of the pipeline have a contract too:
 | a combiner, `Combiner` | `weigh` | `combine`, with the errors that are known at each origin, and `choose`, which says which model each stratum took |
 | a reconciler, `Reconciler` | `spread`: how far off each node is | `reconcile` |
 | a policy, `Policy` | `lead_time`, `review`, `target`, `act` | `order` for one period, and `rollout` through a `PolicyStepper` |
-| another source of orders, `OrderStepper` | `step`, `order_steps`, maybe `review` and `record` | `rollout` |
+| another source of orders, `OrderStepper` | `lead_time`, `decisions`, `step`, maybe `review` and `record` | `rollout` |
 
 [`cases/contracts_tests.blood`](cases/contracts_tests.blood) has a small one of each.
 

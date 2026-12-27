@@ -23,8 +23,31 @@ test "an order says which units in transit it needs, and what to do for a series
         let policy = calibre.OrderUpTo { lead_time: 2 }
         let ahead = calibre.Forecasts.new(["a", "b"], [5.0, 5.0, 5.0, NAN, NAN, NAN], 3, [3])?
         let bounds = calibre.replay(ahead, calibre.RollingSplit {}, sales, target: policy.target(), level: [0.9])?
-        refused(try policy.order(ahead, bounds, 3, calibre.InventoryState.new([1.0, 1.0], [])?), "the state has 0 periods of units in transit and the policy has a lead time of 2: give InventoryState.new 2 values per series, 0 where nothing arrives")
-        refused(try policy.order(ahead, bounds, 3, calibre.InventoryState.new([1.0, 1.0], [0.0, 0.0, 0.0, 0.0])?), "there are 2 orders for 2 series: give one per series, finite and at least 0. An order is NaN when its series has no forecast: give it one, or leave the series out")
+        let now = calibre.Outlook.new(ahead, bounds, 3)?
+        refused(try policy.order(now, calibre.InventoryState.new([1.0, 1.0], [0.0, 0.0])?), "the state has 1 periods of units in transit and the orders have a lead time of 2: give InventoryState.new 2 values per series, 0 where nothing arrives, or leave them out when nothing is on its way")
+        refused(try policy.order(now, calibre.InventoryState.new([1.0, 1.0])?), "no order for b (NaN): an order must be finite and at least 0. It is NaN when its series has no forecast: give it one, or leave the series out")
         refused(try calibre.InventoryState.new([1.0, 1.0], [0.0]), "there are 1 values in transit for 2 series: give each series one for each period of the lead time, 0 where nothing arrives")
+    }
+}
+
+/// The reason why a rollout and a live order refuse these orders for the products `p0`, `p1` and so on.
+priv fn refused_orders(move orders: Vec<f32>, reason: str) needs { std.tasks.Tasks, std.test.Asserts } fails { calibre.Invalid } {
+    let names = ["p$s" for s in 0..orders.len()]
+    let sales = calibre.Panel.complete(names.clone(), Vec.filled<f32>(2 * names.len(), 1.0))?
+    let ahead = calibre.Forecasts.new(move names, move orders, 1, [0])?
+    // Without a score there is no bound, so an order is the forecast.
+    let policy = calibre.OrderUpTo { lead_time: 0 }
+    let bounds = calibre.replay(ahead, calibre.RollingSplit {}, sales, target: policy.target(), level: [0.9])?
+    let stock = calibre.InventoryState.new(Vec.filled<f32>(ahead.count(), 0.0))?
+    refused(try policy.order(calibre.Outlook.new(ahead, bounds, 0)?, stock), reason)
+    let stepper = calibre.PolicyStepper.new(move policy, ahead, bounds, 0..1)?
+    refused(try calibre.rollout(stock, mut stepper, sales, COSTS), reason)
+}
+
+test "an order names each product that has no forecast, and the first ten when there are more" {
+    provide { std.tasks.PoolTasks } {
+        let rest = "an order must be finite and at least 0. It is NaN when its series has no forecast: give it one, or leave the series out"
+        refused_orders([5.0, NAN, 5.0, NAN, 5.0], "no order for p1 (NaN), p3 (NaN): $rest")?
+        refused_orders([if s < 2 { 5.0 } else { NAN } for s in 0..14u64], "no order for ${std.text.join(["p$s (NaN)" for s in 2..12u64], ", ")} and 2 more: $rest")?
     }
 }

@@ -12,7 +12,7 @@ priv fn opening_state(s: Study, origin: u64) -> calibre.InventoryState fails { c
     let in_transit = Vec.filled<f32>(s.count * lead, 0.0)
     for i in 0..s.count {
         let sum: f64 = 0.0
-        for x in s.units.view_of()[i * s.periods + origin + 1 - 4 * week..i * s.periods + origin + 1] { sum += x.to_f64() }
+        for x in s.sales.data()[i * s.periods + origin + 1 - 4 * week..i * s.periods + origin + 1] { sum += x.to_f64() }
         let mean = std.f64.round_ties_even(sum / 4.0).to_f32()
         on_hand.push(mean)
         for slot in 0..LEAD_WEEKS { in_transit[i * lead + slot * week] = mean }
@@ -44,10 +44,8 @@ priv fn settle_block(s: Study, f: calibre.Forecasts, method: Method, first: u64)
     let from = s.origins[first] + 1
     let settled = (LEAD_WEEKS + ORDERS) * week
     let out = Settled { costs: Vec.filled<f32>(FACTS * s.count, 0.0), orders: [] }
-    let demand = Vec.with_capacity<f32>(s.count * settled)
     for i in 0..s.count {
-        let sold = s.units.view_of()[i * s.periods + from..i * s.periods + from + settled]
-        demand.append_copy(sold.to_vec())
+        let sold = s.sales.data()[i * s.periods + from..i * s.periods + from + settled]
         let upper = bounds.of(i, .Upper)
         for k in 0..ORDERS {
             let sum: f64 = 0.0
@@ -65,7 +63,7 @@ priv fn settle_block(s: Study, f: calibre.Forecasts, method: Method, first: u64)
     }
     let last = s.origins[first + ORDERS - 1]
     let orders = calibre.PolicyStepper.new(move policy, nodes, bounds, from - 1..last + 1)?
-    let r = calibre.rollout(opening_state(s, from - 1)?, mut orders, demand, COSTS)?
+    let r = calibre.rollout(opening_state(s, from - 1)?, mut orders, s.sales, COSTS)?
     // From the first arrival on.
     for i in 0..s.count {
         for t in LEAD_WEEKS * week..settled {

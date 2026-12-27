@@ -61,10 +61,10 @@ priv fn call(name: str, d: Dial) -> str needs { std.tasks.Tasks, std.sys.Stdio }
         "pinball" | "pinball_loss" => losses(name, d)?
         "UnitCosts.critical_ratio" => ratio(d)?
         "InventoryState.new" | "InventoryState.count" | "InventoryState.on_hand" | "InventoryState.in_transit" => state_of(d)?.1
-        "PolicyStepper.new" | "Outlook.step" => policies(name, d)?
+        "PolicyStepper.new" | "Outlook.new" | "Outlook.step" => policies(name, d)?
         "rollout" | "RolloutResult.capped_fraction" | "RolloutResult.cost_from" => rolled(name, d)?
         "RolloutResult.total_cost" | "RolloutResult.total_holding_cost" | "RolloutResult.total_shortage_cost" => rolled(name, d)?
-        "Timeline.new" | "Timeline.ending_at" | "Timeline.horizon" | "Timeline.origins" | "Timeline.calibration" => line_of(name, d)?
+        "Timeline.new" | "Timeline.ending_at" | "Timeline.origins" | "Timeline.calibration" => line_of(name, d)?
         "Timeline.decisions" | "Timeline.settlements" | "Timeline.settled" | "Timeline.scored" => line_of(name, d)?
         "bootstrap_ci" => interval(d)?
         _ => fail Unknown {}

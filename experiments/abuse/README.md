@@ -134,7 +134,7 @@ A policy of a user, on forecasts of one step:
 
 ```rust
 fn act(p: Self, now: calibre.Outlook, state: calibre.InventoryState) -> calibre.OrderResult fails { calibre.Invalid } {
-    calibre.OrderResult { orders: [now.step(0, 2).to_f32()], capped: [false] }
+    calibre.OrderResult { orders: [now.step(0, 2).to_f32()] }
 }
 ```
 
@@ -153,7 +153,7 @@ b.of(1, .Truth)
 ```
 
 - **What happens**: 1 80 70, and the truths of `b` are 80 70 60. The fields of `Bounds` are public, and nothing checks them. One cell too few moves the values
-  of the other nodes. Without any cell, `Bounds.of` and `PolicyStepper.new` stop on `bounds_check`. Without an origin, `Bounds.last` stops on `integer_overflow`.
+  of the other nodes. Without any cell, `Bounds.of`, `Outlook.new` and `PolicyStepper.new` stop on `bounds_check`. Without an origin, `Bounds.last` stops on `integer_overflow`.
 - **Python**: `Replay` takes a field with too few cells too. Each field is an array of its own, so the others keep their values.
 - **Should**: `priv` fields and a constructor, as `Forecasts` has.
 
@@ -166,7 +166,7 @@ let policy = calibre.OrderUpTo { lead_time: 1 }
 let bounds = calibre.replay(f, calibre.RollingSplit {}, p, target: policy.target(), level: [0.5])?
 let orders = calibre.PolicyStepper.new(move policy, f, bounds, 0..2)?
 let stock = calibre.InventoryState.new([3e38], [3e38])?
-calibre.rollout(stock, mut orders, [1.0, 1.0], calibre.UnitCosts { holding: 0.2, shortage: 1.0 })?.end_inventory
+calibre.rollout(stock, mut orders, p, calibre.UnitCosts { holding: 0.2, shortage: 1.0 })?.end_inventory
 ```
 
 - **What happens**: the stock is `+inf`, and it stays infinite. The costs of `rollout` and the stock of `rollout_closed_loop` do it too.
@@ -227,14 +227,14 @@ What each public type takes. The fields of a type marked * are public and only c
 | `CalibratorStepper` | One step for each origin, scores of any origin at any time |
 | `Bounds` * | An answer. A user can change it, see fault 7 |
 | `Field`, `Claim`, `Regime`, `Quantity`, `Metric` | Answers |
-| `InventoryState` | From `InventoryState.new`: finite units from 0, and as many slots for each series |
+| `InventoryState` | From `InventoryState.new`: finite units from 0, and as many slots for each series, or none |
 | `UnitCosts` *, `HoldingEach` | Finite costs from 0 for a rollout, above 0 for `critical_ratio` |
 | `OrderUpTo` *, `ProjectedOrderUpTo` * | A review and a lookahead from 1, a finite `max_order` from 0. They are checked at the first order |
-| `Outlook`, `PolicyStepper` | Only from the library, see fault 6 for `Outlook` |
-| `OrderResult` * | A finite order from 0 and a flag for each series |
+| `Outlook`, `PolicyStepper` | From `Outlook.new` and `PolicyStepper.new`: point forecasts, bounds of the same nodes and origins, and origins that they have. See fault 6 for `Outlook` |
+| `OrderResult` * | A finite order from 0 for each series, then a flag for each one or none, and a projected stock for each one or none |
 | `ClosedLoopOptions` * | As `ReplayOptions`, and one or more periods that order |
 | `RolloutResult`, `ClosedLoopResult` | Answers |
-| `Timeline`, `TimelineOptions` * | A first order after the first period, orders inside the calendar, a review from 1, a horizon from the lead time plus the review |
+| `Timeline`, `TimelineOptions` * | A first order after the first period, orders inside the calendar, a policy with a review from 1 and a horizon from the lead time plus the review |
 | `BootstrapOptions` *, `Resample`, `Statistic`, `Baseline` *, `Interval` | One label per series, a block from 1 up to the periods, a baseline with the shape of the values. `Interval` is an answer |
 | `Invalid` | Any text |
 
@@ -315,29 +315,29 @@ and fewer refusals than here give status 1. "Faults" are the numbers above.
 | `Table.columns` | Nothing | 1 | 0 |  |
 | `Table.from_rows` | A column, and whole rows | 62 | 8 |  |
 | `Table.rows` | Nothing | 1 | 0 |  |
-| `rollout_closed_loop` | As `replay`, a state and a demand of the same series, a policy, and a method with steps | 2201 | 1088 | 5, 8 |
+| `rollout_closed_loop` | As `replay`, a state and a demand of the same series, a policy, and a method with steps | 2201 | 1080 | 5, 8 |
 | `InventoryState.count` | Nothing | 72 | 18 |  |
 | `InventoryState.in_transit` | Nothing | 72 | 18 |  |
-| `InventoryState.new` | Finite units from 0, one per series, and as many slots for each one | 72 | 18 |  |
+| `InventoryState.new` | Finite units from 0, one per series, and as many slots for each one or none | 72 | 18 |  |
 | `InventoryState.on_hand` | Nothing | 72 | 18 |  |
 | `UnitCosts.critical_ratio` | Finite costs above 0, a policy with a review from 1 | 70 | 11 | 9 |
-| `Outlook.step` | A node and a step of the forecasts, not checked | 76 | 13 | 5, 6, 7 |
+| `Outlook.new` | Point forecasts, bounds of the same nodes and origins, one of these origins | 67 | 12 | 7 |
+| `Outlook.step` | A node and a step of the forecasts, not checked | 76 | 14 | 5, 6, 7 |
 | `PolicyStepper.new` | Point forecasts, bounds of the same nodes and origins, a decision per review among these origins | 204 | 42 | 5, 7 |
 | `RolloutResult.capped_fraction` | Nothing | 128 | 44 | 8 |
 | `RolloutResult.cost_from` | Any period | 134 | 44 | 8 |
 | `RolloutResult.total_cost` | Nothing | 128 | 44 | 8 |
 | `RolloutResult.total_holding_cost` | Nothing | 128 | 44 | 8 |
 | `RolloutResult.total_shortage_cost` | Nothing | 128 | 44 | 8 |
-| `rollout` | A finite demand per series and period, finite costs from 0, a finite order from 0 per series | 470 | 192 | 5, 7, 8 |
-| `Timeline.calibration` | Nothing | 168 | 47 |  |
-| `Timeline.decisions` | Nothing | 168 | 47 |  |
-| `Timeline.ending_at` | A last period inside the calendar with room for the orders before it, then as `new` | 84 | 25 |  |
-| `Timeline.horizon` | Nothing | 168 | 47 |  |
-| `Timeline.new` | See `Timeline` | 84 | 22 |  |
-| `Timeline.origins` | Nothing | 168 | 47 |  |
-| `Timeline.scored` | Nothing | 168 | 47 |  |
-| `Timeline.settled` | Nothing | 168 | 47 |  |
-| `Timeline.settlements` | Nothing | 168 | 47 |  |
+| `rollout` | Sales of the series of the stock in each period that it settles, a first order inside their calendar, finite costs from 0, a finite order from 0 per series | 470 | 190 | 5, 7, 8 |
+| `Timeline.calibration` | Nothing | 154 | 43 |  |
+| `Timeline.decisions` | Nothing | 154 | 43 |  |
+| `Timeline.ending_at` | A last period inside the calendar with room for the orders before it, then as `new` | 77 | 23 |  |
+| `Timeline.new` | See `Timeline` | 77 | 20 |  |
+| `Timeline.origins` | Nothing | 154 | 43 |  |
+| `Timeline.scored` | Nothing | 154 | 43 |  |
+| `Timeline.settled` | Nothing | 154 | 43 |  |
+| `Timeline.settlements` | Nothing | 154 | 43 |  |
 | `Projection.reconcile` | Finite point forecasts of every node in the order of the tree. `BottomUp` also takes the series alone, and missing ones | 386 | 88 |  |
 | `Projection.reconcile_errors` | Errors of every node in the order of the tree. `BottomUp` also takes those of the series alone | 386 | 39 |  |
 | `fit_reconciler` | A tree, and a history or a variance of every node | 298 | 22 | 4 |

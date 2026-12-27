@@ -50,7 +50,7 @@ priv fn run(folder: str, setup: Setup) -> Backtest needs { std.sys.Fs, std.tasks
     // The last order covers the last week of the file.
     let policy = calibre.ProjectedOrderUpTo { lead_time: LEAD_TIME, round_orders: true }
     let line = calibre.Timeline.ending_at(sales.periods(), sales.periods() - 1, policy, orders: ORDERS, calibration_origins: CALIBRATION_ORIGINS)?
-    let (origins, horizon) = (line.origins(), line.horizon())
+    let (origins, horizon) = (line.origins(), policy.horizon())
 
     // Forecast: every model forecasts every node.
     let models = [calibre.forecast(truth, calibre.WindowAverage { window }, origins, horizon)? for window in WINDOWS]
@@ -70,7 +70,7 @@ priv fn run(folder: str, setup: Setup) -> Backtest needs { std.sys.Fs, std.tasks
     // Roll out: order, sell, and pay for what is left or missing.
     let stock = calibre.InventoryState.new(move on_hand, move in_transit)?
     let orders = calibre.PolicyStepper.new(move policy, nodes, bounds, line.decisions())?
-    let rollout = calibre.rollout(stock, mut orders, sales.values(line.settled())?, COSTS)?
+    let rollout = calibre.rollout(stock, mut orders, sales, COSTS)?
     Backtest { series: sales.series().to_vec(), rollout: move rollout }
 }
 

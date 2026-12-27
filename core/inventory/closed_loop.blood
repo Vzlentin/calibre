@@ -27,6 +27,8 @@ pub struct ClosedLoopOptions {
 /// The orders of a policy on bounds that learn from the sales that these orders allow.
 priv struct ClosedLoop<S, M, P> {
     policy: P
+    /// Name of each series.
+    series: Vec<str>
     /// First and last step that each column of its target covers.
     covers: Vec<(u64, u64)>
     calibration: CalibratorStepper<S, M>
@@ -50,6 +52,7 @@ priv fn calibrated_outlook<S, M: Calibrator<S>, P: Policy>(l: ClosedLoop<S, M, P
     let count = read.levels.len()
     let n = read.origins
     Outlook {
+        series: l.series
         points: [l.points[s * read.columns * n + o].to_f64() for s in 0..count]
         bounds: [upper_bound(read.score, read.quantiles, cell_of(read, s, 0, o), thresholds[s * read.columns * tails..s * read.columns * tails + tails]) for s in 0..count]
         horizon: l.steps.len() / (n * count), steps: l.steps, origins: n, at: o
@@ -57,7 +60,12 @@ priv fn calibrated_outlook<S, M: Calibrator<S>, P: Policy>(l: ClosedLoop<S, M, P
 }
 
 impl<S, M: Calibrator<S>, P: Policy> OrderStepper for ClosedLoop<S, M, P> {
+    fn lead_time(l: Self) -> u64 { l.policy.lead_time() }
+
     fn review(l: Self) -> u64 { l.policy.review() }
+
+    /// The calendar of a closed loop starts with its first order.
+    fn decisions(l: Self) -> std.Range { 0..(l.calibration.book.targets.origins.len() - 1) * l.policy.review() + 1 }
 
     /// On the thresholds of the targets that settled before the period `t`.
     fn step(mut l: Self, t: u64, state: InventoryState) -> OrderResult fails { Invalid } {
@@ -65,12 +73,8 @@ impl<S, M: Calibrator<S>, P: Policy> OrderStepper for ClosedLoop<S, M, P> {
         let now = calibrated_outlook(l, t / l.policy.review(), thresholds)
         check_state(state, l.policy.lead_time(), now)?
         let placed = l.policy.act(now, state)?
-        let projected = l.policy.projected_stock(now, state)
-        if projected is .Some(stock) {
-            if stock.len() != state.count() { fail Invalid { reason: "each series needs a projected stock" } }
-            if l.covers[0].0 != state.lead_time + 1 { fail Invalid { reason: "a policy that projects its stock needs a target that starts when the order arrives" } }
-        }
-        l.projected.push(move projected)
+        if placed.projected_stock.is_some() && l.covers[0].0 != state.lead_time + 1 { fail Invalid { reason: "a policy that projects its stock needs a target that starts when the order arrives" } }
+        l.projected.push(placed.projected_stock.clone())
         placed
     }
 
@@ -105,8 +109,6 @@ impl<S, M: Calibrator<S>, P: Policy> OrderStepper for ClosedLoop<S, M, P> {
             l.calibration.record(j, c, scores, censored)?
         }
     }
-
-    fn order_steps(l: Self) -> u64 { l.calibration.book.targets.origins.len() }
 }
 
 /// Positions of the origins of a seed, and of the first forecast origin, in one calendar of all their
@@ -138,6 +140,10 @@ priv fn midpoints(points: [f32], depth: u64) -> Vec<f32> {
 ///
 /// Origin number `k` of the forecasts orders in the period `k * review` of `demand [S, T]`, and the costs count as in `rollout`.
 /// With a review above 1, the origins must be one review apart. With a review of 1, a gap between two origins closes.
+///
+/// So `demand` starts one period after the first origin of the forecasts: `sales.values(line.settled())?` when they start at
+/// the first order of the timeline `line`. With an earlier start, an order knows the sales of its own period, and nothing
+/// here can see it.
 ///
 /// The bounds learn from a target once its last period settled. They read its sales and not its demand, with a flag when the
 /// stock ran out.
@@ -187,6 +193,7 @@ pub fn rollout_closed_loop<S, M: Calibrator<S>, P: Policy>(
         past = .Some(SeedScores { scores: move scores, censored: move censored, origins: move places })
     }
 
+    let state = with_slots(initial, policy.lead_time())?
     let f = origins_of(forecasts, [o for o in 0..decisions])
     let depth = depth_of(f.quantiles)
     let points = target_points(f, target, columns)
@@ -198,10 +205,10 @@ pub fn rollout_closed_loop<S, M: Calibrator<S>, P: Policy>(
     let targets = TargetForecasts { points: move points, delays: move delays, origins: move times, columns, quantiles: f.quantiles.clone() }
     let calibration = CalibratorStepper.new(move targets, move method, levels, how.score, past, how.law)?
     let stepper = ClosedLoop {
-        policy: move policy, covers: move covers, calibration: move calibration, points: move middles, steps: move steps
+        policy: move policy, series: forecasts.series.clone(), covers: move covers, calibration: move calibration, points: move middles, steps: move steps
         truths: Vec.filled<f32>(count * columns * decisions, std.f32.NAN)
         projected: [], stock: initial.on_hand.clone(), sales: []
     }
-    let settled = rollout(initial, mut stepper, demand, costs)?
+    let settled = settle_orders(state, mut stepper, demand, forecasts.series, costs)?
     ClosedLoopResult { rollout: move settled, bounds: stepped_bounds(stepper.calibration, stepper.truths, forecasts.origins.view_of()[0..decisions]) }
 }

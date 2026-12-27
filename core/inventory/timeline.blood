@@ -16,6 +16,7 @@ pub struct Timeline {
     /// Periods from an origin to the next one.
     priv review: u64
     priv calibration_origins: u64
+    /// Steps that the policy reads.
     priv horizon: u64
 }
 
@@ -26,23 +27,22 @@ pub struct TimelineOptions {
     pub orders: u64
     /// Origins with a complete horizon before the first order, to calibrate the bounds. The calendar can hold fewer.
     pub calibration_origins: u64
-    /// Steps of each forecast. By default, the last one is the last period that an order covers.
-    pub horizon: Option<u64> = .None
 }
 
-/// Timeline on a calendar of `periods`, whose first order is at `first_order`. The policy gives the lead time and the review.
+/// Timeline on a calendar of `periods`, whose first order is at `first_order`. The policy gives the lead time, the review and
+/// the horizon.
 pub fn Timeline.new<P: Policy>(periods: u64, first_order: u64, policy: P, options: TimelineOptions) -> Timeline fails { Invalid } {
-    let TimelineOptions { orders, calibration_origins, .. } = options
+    let TimelineOptions { orders, calibration_origins } = options
     let (lead_time, review) = (policy.lead_time(), policy.review())
     check_review(review)?
     let reach = std.u64.saturating_add(lead_time, review)
-    let horizon = options.horizon ?? reach
     if orders == 0 || calibration_origins == 0 { fail Invalid { reason: "a timeline needs an order and a calibration origin" } }
-    if horizon < reach { fail Invalid { reason: "the horizon must reach the last period that an order covers: the lead time plus the review" } }
     if first_order == 0 || first_order >= periods { fail Invalid { reason: "the first order must be a period of the calendar, after the first one" } }
     if orders - 1 > (periods - 1 - first_order) / review { fail Invalid { reason: "an order falls after the end of the calendar" } }
     // The last order is inside the calendar, so every later sum stays below this one.
     if reach > std.u64.MAX - periods { fail Invalid { reason: "the lead time and the review are too long to count the periods that an order covers" } }
+    let horizon = policy.horizon()
+    if horizon < reach { fail Invalid { reason: "the horizon of the policy is $horizon: it must be at least $reach, the lead time plus the review" } }
     Timeline { periods, first_order, orders, lead_time, review, calibration_origins, horizon }
 }
 
@@ -54,9 +54,6 @@ pub fn Timeline.ending_at<P: Policy>(periods: u64, last: u64, policy: P, options
     if lead_time >= last || options.orders > (last - lead_time - 1) / review { fail Invalid { reason: "the periods before the last one are too few for the orders" } }
     Timeline.new(periods, last - lead_time - options.orders * review, policy, options)?
 }
-
-/// Steps of each forecast.
-pub fn Timeline.horizon(t: Timeline) -> u64 { t.horizon }
 
 /// Every origin to forecast from, one per review: those of the calibration, then the decisions.
 pub fn Timeline.origins(t: Timeline) -> Vec<u64> {
@@ -78,7 +75,7 @@ pub fn Timeline.calibration(t: Timeline) -> std.Range {
 pub fn Timeline.decisions(t: Timeline) -> std.Range { t.first_order..t.first_order + (t.orders - 1) * t.review + 1 }
 
 /// Periods that sell after the first order, up to the last one that an order covers. They can run past the calendar.
-pub fn Timeline.settlements(t: Timeline) -> std.Range { t.first_order + 1..t.first_order + 1 + t.lead_time + t.orders * t.review }
+pub fn Timeline.settlements(t: Timeline) -> std.Range { settled_after(t.first_order, t.orders, t.lead_time, t.review) }
 
 /// Settlements inside the calendar. The timeline reads no period from the end of this range on.
 pub fn Timeline.settled(t: Timeline) -> std.Range { t.first_order + 1..std.num.min(t.settlements().end, t.periods) }

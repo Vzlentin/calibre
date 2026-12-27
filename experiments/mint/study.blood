@@ -40,7 +40,7 @@ priv struct Study {
     count: u64
     periods: u64
     /// `[S, T]`, 0 before the first sale.
-    units: Vec<f32>
+    sales: calibre.Panel
     /// Codes `[A, S]` of the attributes.
     codes: Vec<u32>
     tree: calibre.Hierarchy
@@ -68,6 +68,7 @@ priv fn study_of(move design: Design, move units: Vec<f32>, move codes: Vec<u32>
     let count = codes.len() / attributes
     let periods = units.len() / count
     let names: Vec<str> = ["s$s" for s in 0..count]
+    let plain = names.clone()
     let data = Vec.with_capacity<f32>(units.len())
     let starts: Vec<u64> = []
     let indptr: Vec<u64> = [0]
@@ -86,7 +87,7 @@ priv fn study_of(move design: Design, move units: Vec<f32>, move codes: Vec<u32>
     let sums = truth.values(0..periods)?
     for x in mut sums { x = if x.is_nan() { 0.0 } else { x } }
     let origins = [design.final_order + o * design.week - PAST * design.week for o in 0..PAST + ORDERS]
-    Study { design: move design, count, periods, units: move units, codes: move codes, tree: move tree, truth: move truth, sums: move sums, origins: move origins }
+    Study { design: move design, count, periods, sales: calibre.Panel.complete(move plain, move units)?, codes: move codes, tree: move tree, truth: move truth, sums: move sums, origins: move origins }
 }
 
 /// The sales that `run.py` wrote in `folder`.

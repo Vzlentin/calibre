@@ -69,7 +69,7 @@ priv fn run(folder: str) -> Study needs { std.sys.Fs, std.tasks.Tasks } fails { 
 
     // Every setup starts from the same stock, and meets the same demand.
     let state = opening_state(sales, first)?
-    let demand = [sales.units[i / SETTLED * sales.days + first + 1 + i % SETTLED] for i in 0..sales.series.len() * SETTLED]
+    let demand = demand_from(sales, first + 1)?
     let plain = plan_rule(sales, truth.starts(), order_days)?
     let silence = silence_of(sales, first + 1 + LEAD_TIME)
     // Nothing reads the table of the sales from here on, and the fits need its room.
@@ -220,22 +220,29 @@ priv fn shares_of(chosen: [Option<u64>], model: u64) -> Vec<f64> {
     out
 }
 
-/// Days from the first order to the last day that an order covers.
-priv const SETTLED: u64 = LEAD_TIME + ORDERS * REVIEW
+/// The sales of each series from the period `first` on. A zero before the first sale is one too.
+priv fn demand_from(sales: Sales, first: u64) -> calibre.Panel fails { calibre.Invalid } {
+    let count = sales.series.len()
+    let kept = sales.days - first
+    let units = [sales.units[i / kept * sales.days + first + i % kept] for i in 0..count * kept]
+    calibre.Panel.new(sales.series.clone(), sales.days, move units, [s * kept for s in 0..=count], Vec.filled<u64>(count, first))?
+}
 
 /// Order each week of `decisions` on `plan`, and settle each day after the first order.
-priv fn settle<P: calibre.Policy>(move plan: Plan<P>, decisions: std.Range, state: calibre.InventoryState, demand: [f32]) -> Settled fails { calibre.Invalid } {
+priv fn settle<P: calibre.Policy>(move plan: Plan<P>, decisions: std.Range, state: calibre.InventoryState, demand: calibre.Panel) -> Settled fails { calibre.Invalid } {
     let Plan { setup, policy, nodes, bounds, last_model } = move plan
     // The days that the bound of an order covers, from 1 for the day after it.
     let .Span { first: from, last: to, .. } = policy.target() else { fail calibre.Invalid { reason: "a weekly order needs a bound on a sum of days" } }
     // Share of the bounds that hold, at the last `ORDERS` origins.
     let before = bounds.origins.len() - ORDERS
     let held: u64 = 0
+    let days = demand.periods() - decisions.cur - 1
+    let sold = demand.values(decisions.cur + 1..demand.periods())?
     for s in 0..state.count() {
         let upper = bounds.of(s, .Upper)
         for k in 0..ORDERS {
             let sum: f64 = 0.0
-            for step in from..=to { sum += demand[s * SETTLED + k * REVIEW + step - 1].to_f64() }
+            for step in from..=to { sum += sold[s * days + k * REVIEW + step - 1].to_f64() }
             held += if sum <= upper[before + k].to_f64() { 1 } else { 0 }
         }
     }

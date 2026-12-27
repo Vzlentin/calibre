@@ -12,7 +12,7 @@ test "a stock that orders every third period, worked out by hand" {
     provide { std.tasks.PoolTasks } {
         let policy = calibre.OrderUpTo { lead_time: 1, review: 3 }
         let line = calibre.Timeline.new(12, 4, policy, orders: 2, calibration_origins: 1)?
-        assert line.origins() == [1, 4, 7] && line.horizon() == 4
+        assert line.origins() == [1, 4, 7] && policy.horizon() == 4
         // The same forecast at each of the 4 steps. An order goes up to the total of the 4 steps, plus 2.
         let points: Vec<f32> = []
         for each in [[9.0f32, 2.0, 3.0], [9.0f32, 1.0, 2.0]] {
@@ -34,7 +34,7 @@ test "a stock that orders every third period, worked out by hand" {
         //        left      4   3   0   0   8   5   4       left      1   4   3   1   5   3   0
         for each_review in [false, true] {
             let orders = calibre.PolicyStepper.new(policy.clone(), forecasts, bounds, line.decisions())?
-            let r = calibre.rollout(stock, mut orders, demand, costs_each(each_review))?
+            let r = calibre.rollout(stock, mut orders, sales_after(4, demand, 2)?, costs_each(each_review))?
             assert r.count == 2 && r.periods == 7 && r.decisions == 2
             assert r.orders == [2.0, 0.0, 0.0, 14.0, 0.0, 0.0, 0.0, 5.0, 0.0, 0.0, 7.0, 0.0, 0.0, 0.0]
             assert r.arrivals == [3.0, 2.0, 0.0, 0.0, 14.0, 0.0, 0.0, 0.0, 5.0, 0.0, 0.0, 7.0, 0.0, 0.0]
@@ -71,13 +71,13 @@ test "a timeline that sells each day and orders each week" {
     // covers the days 57 to 63. The origin 33 is the last one before the first order, and the origins 26 and 19 are the
     // last 2 whose 9 days are over then.
     let whole = calibre.Timeline.new(70, 40, policy, orders: 3, calibration_origins: 2)?
-    assert whole.horizon() == 9
+    assert policy.horizon() == 9
     assert whole.origins() == [19, 26, 33, 40, 47, 54]
     assert dates_of(whole) == ([19, 26, 33], [40, 47, 54], [(41, 64), (41, 64), (43, 64)])
 
     // The same one, from the last day that an order covers.
     let ending = calibre.Timeline.ending_at(70, 63, policy, orders: 3, calibration_origins: 2)?
-    assert ending.horizon() == 9 && ending.origins() == whole.origins() && dates_of(ending) == dates_of(whole)
+    assert ending.origins() == whole.origins() && dates_of(ending) == dates_of(whole)
 
     // The calendar ends with the day 59, then with the last order. No day of that one is left to score.
     assert dates_of(calibre.Timeline.new(60, 40, policy, orders: 3, calibration_origins: 2)?).2 == [(41, 64), (41, 60), (43, 60)]
@@ -87,7 +87,7 @@ test "a timeline that sells each day and orders each week" {
     assert calibre.Timeline.new(70, 15, policy, orders: 2, calibration_origins: 5)?.origins() == [1, 8, 15, 22]
     assert calibre.Timeline.new(70, 14, policy, orders: 2, calibration_origins: 5)?.origins() == [7, 14, 21]
     // More steps need one more week before the first order.
-    assert calibre.Timeline.new(70, 40, policy, orders: 1, calibration_origins: 1, horizon: .Some(14))?.origins() == [19, 26, 33, 40]
+    assert calibre.Timeline.new(70, 40, Ahead { policy: policy.clone(), horizon: 14 }, orders: 1, calibration_origins: 1)?.origins() == [19, 26, 33, 40]
 }
 
 test "a timeline of weeks refuses orders outside the calendar, and a horizon that ends before the next arrival" {
@@ -99,8 +99,8 @@ test "a timeline of weeks refuses orders outside the calendar, and a horizon tha
     assert (try calibre.Timeline.ending_at(70, 24, policy, orders: 3, calibration_origins: 2)).is_ok()
     assert (try calibre.Timeline.ending_at(70, 23, policy, orders: 3, calibration_origins: 2)).is_err()
     assert (try calibre.Timeline.ending_at(70, 5, policy, orders: 3, calibration_origins: 2)).is_err()
-    assert (try calibre.Timeline.new(70, 40, policy, orders: 3, calibration_origins: 2, horizon: .Some(9))).is_ok()
-    assert (try calibre.Timeline.new(70, 40, policy, orders: 3, calibration_origins: 2, horizon: .Some(8))).is_err()
+    assert (try calibre.Timeline.new(70, 40, Ahead { policy: policy.clone(), horizon: 9 }, orders: 3, calibration_origins: 2)).is_ok()
+    assert (try calibre.Timeline.new(70, 40, Ahead { policy: policy.clone(), horizon: 8 }, orders: 3, calibration_origins: 2)).is_err()
 }
 
 // The same simulation, written another way: one series at a time, with a list of orders and no state to move along.
@@ -159,7 +159,7 @@ priv fn check_against_diaries<P: calibre.Policy>(move policy: P, projects: bool,
     let periods = first + (orders - 1) * review + 2 + random.below(lead + review)
     let line = calibre.Timeline.new(periods, first, policy, orders: orders, calibration_origins: 1 + random.below(3))?
     let origins = line.origins()
-    let horizon = line.horizon()
+    let horizon = policy.horizon()
     assert horizon == lead + review
     let forecasts = forecasts_of(whole_from(mut random, 2 * horizon * origins.len(), -1.0, 8), 2, horizon, origins)?
     let sales = calibre.Panel.complete(["a", "b"], whole_from(mut random, 2 * periods, 0.0, 9))?
@@ -170,7 +170,7 @@ priv fn check_against_diaries<P: calibre.Policy>(move policy: P, projects: bool,
 
     let state = calibre.InventoryState.new(on_hand.clone(), in_transit.clone())?
     let stepper = calibre.PolicyStepper.new(move policy, forecasts, bounds, line.decisions())?
-    let r = calibre.rollout(state, mut stepper, demand, costs_each(each_review))?
+    let r = calibre.rollout(state, mut stepper, sales, costs_each(each_review))?
     let dates = periods - first - 1
     assert r.periods == dates && r.decisions == orders
 
@@ -254,7 +254,7 @@ priv fn check_against_replay<S, M: calibre.Calibrator<S>>(move method: M, lookah
     } else { .None }
 
     let want = calibre.replay(forecasts, method, sales, target: policy.target(), level: [0.6], seed: past.clone())?
-    let stock = calibre.InventoryState.new([100000.0, 100000.0], Vec.filled<f32>(2 * lead, 0.0))?
+    let stock = calibre.InventoryState.new([100000.0, 100000.0])?
     let done = calibre.rollout_closed_loop(stock, move policy, forecasts, move method, sales.values(first + 1..periods)?, COSTS, level: [0.6], seed: past.clone())?
     assert done.rollout.total_shortage_cost() == 0.0 && done.rollout.decisions == orders
     assert done.bounds.origins == origins
@@ -317,16 +317,15 @@ priv fn decide<P: calibre.Policy>(move policy: P, sales: calibre.Panel, closed: 
     let line = calibre.Timeline.ending_at(sales.periods(), sales.periods() - 1, policy, orders: ORDERS, calibration_origins: 4)?
     let tracker = calibre.QuantileTracker { lr: 2.0, start: 3.0 }
     let stock = calibre.InventoryState.new([9.0, 4.0], Vec.filled<f32>(2 * policy.lead_time(), 3.0))?
-    let demand = sales.values(line.settled())?
     let origins = if closed { origins_in(line, line.decisions()) } else { line.origins() }
-    let forecasts = calibre.forecast(sales, calibre.WindowAverage { window: 6 }, origins, line.horizon())?
+    let forecasts = calibre.forecast(sales, calibre.WindowAverage { window: 6 }, origins, policy.horizon())?
     let (r, bounds) = if closed {
-        let calibre.ClosedLoopResult { rollout, bounds } = calibre.rollout_closed_loop(stock, move policy, forecasts, tracker, demand, COSTS, level: [0.8])?
+        let calibre.ClosedLoopResult { rollout, bounds } = calibre.rollout_closed_loop(stock, move policy, forecasts, tracker, sales.values(line.settled())?, COSTS, level: [0.8])?
         (move rollout, move bounds)
     } else {
         let bounds = calibre.replay(forecasts, tracker, sales, target: policy.target(), level: [0.8])?
         let stepper = calibre.PolicyStepper.new(move policy, forecasts, bounds, line.decisions())?
-        (calibre.rollout(stock, mut stepper, demand, COSTS)?, move bounds)
+        (calibre.rollout(stock, mut stepper, sales, COSTS)?, move bounds)
     }
     for i in 0..r.orders.len() { assert i % r.periods % review == 0 || r.orders[i] == 0.0 }
     let out = Decided { orders: [], thresholds: [] }

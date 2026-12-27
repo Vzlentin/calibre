@@ -55,7 +55,7 @@ impl calibre.Policy for Reading {
     fn review(p: Self) -> u64 { 1 }
     fn target(p: Self) -> calibre.Target { .Span { first: 1, last: 3 } }
     fn act(p: Self, now: calibre.Outlook, state: calibre.InventoryState) -> calibre.OrderResult fails { calibre.Invalid } {
-        calibre.OrderResult { orders: Vec.filled<f32>(state.count(), now.step(p.node, p.h).to_f32()), capped: Vec.filled<bool>(state.count(), false) }
+        calibre.OrderResult { orders: Vec.filled<f32>(state.count(), now.step(p.node, p.h).to_f32()) }
     }
 }
 
@@ -64,7 +64,9 @@ impl calibre.Policy for Reading {
 priv struct Placing { label: view str, steps: u64, review: u64 }
 
 impl calibre.OrderStepper for Placing {
+    fn lead_time(s: Self) -> u64 { 2 }
     fn review(s: Self) -> u64 { s.review }
+    fn decisions(s: Self) -> std.Range { FIRST_ORDER..std.u64.saturating_add(FIRST_ORDER, std.u64.saturating_mul(s.steps, s.review)) }
     fn step(mut s: Self, t: u64, state: calibre.InventoryState) -> calibre.OrderResult fails { calibre.Invalid } {
         let orders: Vec<f32> = [2.0, 2.0, 2.0]
         match s.label {
@@ -77,32 +79,59 @@ impl calibre.OrderStepper for Placing {
         }
         calibre.OrderResult { orders: move orders, capped: Vec.filled<bool>(if s.label == "flags-short" { 2 } else { 3 }, true) }
     }
+}
 
-    fn order_steps(s: Self) -> u64 { s.steps }
+/// The usual first origin that orders.
+const FIRST_ORDER: u64 = 25
+
+/// Sales of the three series: none up to the first order, then `demand`.
+priv fn sales_after(demand: [f32]) -> calibre.Panel fails { calibre.Invalid } {
+    let data: Vec<f32> = []
+    let width = demand.len() / 3
+    for s in 0..3u64 {
+        for _ in 0..FIRST_ORDER + 1 { data.push(0.0) }
+        data.append_copy(demand[s * width..(s + 1) * width].to_vec())
+    }
+    // With values left over, the panel refuses them all.
+    data.append_copy(demand[3 * width..].to_vec())
+    calibre.Panel.complete(usual_names(), move data)?
+}
+
+/// Forecasts of the panel, and bounds for a target.
+priv struct Sight { forecasts: calibre.Forecasts, bounds: calibre.Bounds }
+
+priv fn sight_of(d: Dial, target: calibre.Target) -> Sight needs { std.sys.Stdio, std.tasks.Tasks } fails { calibre.Invalid } {
+    let p = plain_panel(d)?
+    let f = forecasts_of(d, "forecasts", p.series())?
+    let b = changed_bounds(d, calibre.replay(f, calibre.RollingSplit { window: 5 }, p, target: target, level: [0.5])?, f)
+    Sight { forecasts: move f, bounds: move b }
 }
 
 /// The stepper of a policy, on bounds for its target.
 priv fn stepper_of<P: calibre.Policy>(d: Dial, move policy: P) -> calibre.PolicyStepper<P> needs { std.sys.Stdio, std.tasks.Tasks } fails { calibre.Invalid } {
-    let p = plain_panel(d)?
-    let f = forecasts_of(d, "forecasts", p.series())?
-    let b = changed_bounds(d, calibre.replay(f, calibre.RollingSplit { window: 5 }, p, target: policy.target(), level: [0.5])?, f)
+    let Sight { forecasts: f, bounds: b } = sight_of(d, policy.target())?
     let decisions = match d.turn("decisions", ["none", "reversed", "earlier", "past", "1e9", "max"]) {
-        "none" => 25..25
+        "none" => FIRST_ORDER..FIRST_ORDER
         "reversed" => 31..25
         "earlier" => 0..5
         "past" => 30..PERIODS + 1
         "1e9" => 0..1_000_000_000
         "max" => 0..std.u64.MAX
-        _ => 25..31
+        _ => FIRST_ORDER..31
     }
     calibre.PolicyStepper.new(move policy, f, b, decisions)?
 }
 
 priv fn policies(name: str, d: Dial) -> str needs { std.sys.Stdio, std.tasks.Tasks } fails { calibre.Invalid } {
+    if name == "Outlook.new" {
+        let Sight { forecasts, bounds } = sight_of(d, .Span { first: 1, last: 3 })?
+        let now = calibre.Outlook.new(forecasts, bounds, std.u64.saturating_add(FIRST_ORDER, d.count("origin", 0, 10)))?
+        return if now.points.len() == forecasts.count() && now.bounds.len() == forecasts.count() { "" } else { "not a point and a bound for each node" }
+    }
     if name == "Outlook.step" {
         let policy = Reading { node: d.position("node", 3), h: d.count("h", 1, STEPS) }
         let orders = stepper_of(d, policy)?
-        return result_fault(calibre.rollout(calibre.InventoryState.new([5.0, 3.0, 8.0], Vec.filled<f32>(6, 0.0))?, mut orders, [1.0, 1.0, 1.0], calibre.UnitCosts { holding: 0.2, shortage: 1.0 })?)
+        return result_fault(calibre.rollout(calibre.InventoryState.new([5.0, 3.0, 8.0])?, mut orders, sales_after([1.0, 1.0, 1.0])?, calibre.UnitCosts { holding: 0.2, shortage: 1.0 })?)
     }
     if d.choose("policy", ["OrderUpTo", "ProjectedOrderUpTo"]) == "OrderUpTo" {
         let _ = stepper_of(d, plain_order(settings_of(d)))?
@@ -125,21 +154,21 @@ priv fn rolled(name: str, d: Dial) -> str needs { std.sys.Stdio, std.tasks.Tasks
     let kind = if name == "rollout" { d.choose("orders", ["Placing", "OrderUpTo", "ProjectedOrderUpTo"]) } else { "Placing" }
     let (state, why) = state_of(d)?
     if !why.is_empty() { return why }
-    let demand = d.reals("demand", [(i % 5).to_f32() for i in 0..18u64])
+    let sales = sales_after(d.reals("demand", [(i % 5).to_f32() for i in 0..18u64]))?
     let costs = costs_of(d)
     let r = match kind {
         "Placing" => {
             let label = d.turn("order", ["short", "nan", "inf", "-inf", "minus", "flags-short"])
             let orders = Placing { label, steps: d.count("order_steps", 4, 6), review: d.count("review", 1, 2) }
-            calibre.rollout(state, mut orders, demand, costs)?
+            calibre.rollout(state, mut orders, sales, costs)?
         }
         "OrderUpTo" => {
             let orders = stepper_of(d, plain_order(settings_of(d)))?
-            calibre.rollout(state, mut orders, demand, costs)?
+            calibre.rollout(state, mut orders, sales, costs)?
         }
         _ => {
             let orders = stepper_of(d, projected_order(settings_of(d)))?
-            calibre.rollout(state, mut orders, demand, costs)?
+            calibre.rollout(state, mut orders, sales, costs)?
         }
     }
     let x = match name {
@@ -204,10 +233,7 @@ priv fn line_of(name: str, d: Dial) -> str needs { std.sys.Stdio } fails { calib
     let at = d.count("first", 25, PERIODS - 1)
     let orders = d.count("orders", 6, 15)
     let policy = calibre.OrderUpTo { lead_time: d.count("lead_time", 2, 40), review: d.count("review", 1, 6) }
-    // The usual horizon follows a long lead time or review, so that neither is refused for the horizon alone.
-    let reach = std.u64.saturating_add(policy.lead_time, policy.review)
-    let horizon: Option<u64> = if d.flag("default-horizon", false) { .None } else { .Some(d.count("horizon", reach, 40)) }
-    let options = calibre.TimelineOptions { orders, calibration_origins: d.count("calibration_origins", 10, 40), horizon }
+    let options = calibre.TimelineOptions { orders, calibration_origins: d.count("calibration_origins", 10, 40) }
     let from = match name {
         "Timeline.new" => "new"
         "Timeline.ending_at" => "ending_at"
@@ -219,7 +245,6 @@ priv fn line_of(name: str, d: Dial) -> str needs { std.sys.Stdio } fails { calib
     if from == "new" && (at == 0 || at >= periods) { return "a timeline with a first order outside of the calendar, or in its first period, is taken" }
     if from == "ending_at" && at >= periods { return "a timeline with a last period after the calendar is taken" }
     if name == "Timeline.new" || name == "Timeline.ending_at" { return "" }
-    if name == "Timeline.horizon" { return if t.horizon() >= reach { "" } else { "a timeline with a horizon that ends before the next arrival is taken" } }
     if name == "Timeline.origins" {
         let origins = t.origins()
         for i in 1..origins.len() { if origins[i] - origins[i - 1] != policy.review { return "origins that are not one review apart" } }

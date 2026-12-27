@@ -48,7 +48,7 @@ priv fn check_later(s: Study, folder: str, first: u64) -> bool needs { std.sys.F
     let before = [settle_block(s, f, v.method, first)?.orders.clone() for v in four]
     for k in 0..ORDERS {
         let origin = s.origins[first + k]
-        let units = s.units.clone()
+        let units = s.sales.data().to_vec()
         for i in 0..units.len() { if i % s.periods > origin { units[i] = 3.0 * units[i] + 7.0 } }
         let design = Design { week: s.design.week, final_order: s.design.final_order, levels: s.design.levels.clone() }
         let other = study_of(move design, move units, s.codes.clone())?

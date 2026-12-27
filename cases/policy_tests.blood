@@ -18,10 +18,8 @@ impl calibre.Policy for Lookout {
     fn target(p: Self) -> calibre.Target { .Span { first: 2, last: 2 } }
 
     fn act(p: Self, now: calibre.Outlook, state: calibre.InventoryState) -> calibre.OrderResult fails { calibre.Invalid } {
-        calibre.OrderResult {
-            orders: [std.f64.max(now.step(s, 2) - left_at_arrival(now, state, s), 0.0).to_f32() for s in 0..state.count()]
-            capped: Vec.filled<bool>(state.count(), false)
-        }
+        let left = [left_at_arrival(now, state, s) for s in 0..state.count()]
+        calibre.OrderResult { orders: [std.f64.max(now.step(s, 2) - left[s], 0.0).to_f32() for s in 0..left.len()], projected_stock: .Some(move left) }
     }
 }
 
@@ -33,8 +31,170 @@ test "a user's policy reads the forecast of each step" {
         let bounds = calibre.replay(forecasts, calibre.RollingSplit {}, sales, target: Lookout {}.target(), level: [0.5])?
         let state = calibre.InventoryState.new([3.0, 2.0], [2.0, 1.0])?
         // At the origin 0, `a` has 3 + 2 - 4 = 1 left for a forecast of 6. `b` has nothing left for a forecast of 1.
-        assert Lookout {}.order(forecasts, bounds, 0, state)?.orders == [5.0, 1.0]
+        assert Lookout {}.order(calibre.Outlook.new(forecasts, bounds, 0)?, state)?.orders == [5.0, 1.0]
         // At the origin 1, nothing is left of either, for the forecasts 7 and 2.
-        assert Lookout {}.order(forecasts, bounds, 1, state)?.orders == [7.0, 2.0]
+        assert Lookout {}.order(calibre.Outlook.new(forecasts, bounds, 1)?, state)?.orders == [7.0, 2.0]
+    }
+}
+
+test "a user's policy projects a stock without units in transit, and one that does not fit its lead time is refused" {
+    provide { std.tasks.PoolTasks } {
+        let forecasts = calibre.Forecasts.new(["a", "b"], [4.0, 6.0, 1.0, 5.0], 2, [0])?
+        let sales = calibre.Panel.complete(["a", "b"], [0.0, 0.0])?
+        let bounds = calibre.replay(forecasts, calibre.RollingSplit {}, sales, target: Lookout {}.target(), level: [0.5])?
+        let now = calibre.Outlook.new(forecasts, bounds, 0)?
+        // `Lookout` reads the slots. `a` has nothing left of 3 for a forecast of 4, and `b` has 2 - 1 = 1.
+        let placed = Lookout {}.order(now, calibre.InventoryState.new([3.0, 2.0])?)?
+        assert (placed.projected_stock ?? []) == [0.0, 1.0] && placed.orders == [6.0, 4.0]
+        assert (try Lookout {}.order(now, calibre.InventoryState.new([3.0, 2.0], [0.0, 0.0, 0.0, 0.0])?)).is_err()
+    }
+}
+
+/// Orders nothing. Its target lists the steps of each series, for 3 orders in a row.
+priv struct Listed { first: Vec<u64>, last: Vec<u64> }
+
+impl calibre.Policy for Listed {
+    fn lead_time(p: Self) -> u64 { 1 }
+
+    fn review(p: Self) -> u64 { 1 }
+
+    fn target(p: Self) -> calibre.Target { .Spans { first: p.first, last: p.last, columns: 3 } }
+
+    fn act(p: Self, now: calibre.Outlook, state: calibre.InventoryState) -> calibre.OrderResult fails { calibre.Invalid } {
+        calibre.OrderResult { orders: [0.0] }
+    }
+}
+
+/// Orders nothing. Its target has no last step, so only the two delays say how far to forecast.
+@derive(Copy)
+priv struct EachDay {}
+
+impl calibre.Policy for EachDay {
+    fn lead_time(p: Self) -> u64 { 2 }
+
+    fn review(p: Self) -> u64 { 7 }
+
+    fn target(p: Self) -> calibre.Target { .Step }
+
+    fn act(p: Self, now: calibre.Outlook, state: calibre.InventoryState) -> calibre.OrderResult fails { calibre.Invalid } {
+        calibre.OrderResult { orders: Vec.filled<f32>(state.count(), 0.0) }
+    }
+}
+
+test "a policy whose target has no last step still forecasts up to the next arrival" {
+    assert EachDay {}.horizon() == 9
+}
+
+/// Check that `horizon` steps are enough for the target of a policy and for its projection, and that one step fewer is not.
+priv fn check_horizon<P: calibre.Policy>(policy: P, want: u64) needs { std.tasks.Tasks, std.test.Asserts } fails { calibre.Invalid } {
+    std.test.assert_eq("horizon", policy.horizon(), want)
+    let sales = calibre.Panel.complete(["a"], Vec.filled<f32>(9, 1.0))?
+    for (steps, enough) in [(want, true), (want - 1, false)] {
+        let ahead = calibre.Forecasts.new(["a"], Vec.filled<f32>(steps, 1.0), steps, [3])?
+        let bounds = try calibre.replay(ahead, calibre.RollingSplit {}, sales, target: policy.target(), level: [0.5])
+        assert bounds.is_ok() == enough
+        if bounds is .Ok(b) { assert (try policy.order(calibre.Outlook.new(ahead, b, 3)?, calibre.InventoryState.new([1.0])?)).is_ok() }
+    }
+}
+
+test "a policy says how many steps to forecast, also when it plans several orders ahead" {
+    provide { std.tasks.PoolTasks } {
+        check_horizon(calibre.OrderUpTo { lead_time: 2, review: 7 }, 9)?
+        check_horizon(calibre.ProjectedOrderUpTo { lead_time: 2, review: 7 }, 9)?
+        // The next 2 orders arrive 3 and 6 periods later.
+        check_horizon(calibre.OrderUpTo { lead_time: 1, review: 3, lookahead: 3 }, 10)?
+        check_horizon(calibre.ProjectedOrderUpTo { lead_time: 1, review: 3, lookahead: 3 }, 10)?
+        check_horizon(Lookout {}, 2)?
+        // The third column ends 2 steps after the first one.
+        check_horizon(Listed { first: [1], last: [2] }, 4)?
+        // The timeline waits for the 10 steps: the horizon of the origin 9 is not over at the first order, and that of 6 is.
+        assert calibre.Timeline.new(40, 18, calibre.OrderUpTo { lead_time: 1, review: 3, lookahead: 3 }, orders: 1, calibration_origins: 1)?.origins() == [6, 9, 12, 15, 18]
+    }
+}
+
+/// Order, roll out and close the loop with these units in transit, and give what the three order or receive. The closed loop
+/// takes its policy, so there is one more.
+priv fn orders_from<P: calibre.Policy>(move policy: P, move again: P, move in_transit: Vec<f32>) -> Vec<f32> needs { std.tasks.Tasks } fails { calibre.Invalid } {
+    let sales = calibre.Panel.complete(["a", "b"], [(i * 7 % 11).to_f32() for i in 0..80u64])?
+    let line = calibre.Timeline.ending_at(40, 39, policy, orders: 4, calibration_origins: 8)?
+    let ahead = calibre.forecast(sales, calibre.WindowAverage { window: 3 }, line.origins(), policy.horizon())?
+    let bounds = calibre.replay(ahead, calibre.RollingSplit { window: 5 }, sales, target: policy.target(), level: [0.7])?
+    let stock = calibre.InventoryState.new([9.0, 4.0], move in_transit)?
+    let costs = calibre.UnitCosts { holding: 0.2, shortage: 1.0 }
+
+    let now = calibre.Outlook.new(ahead, bounds, line.decisions().cur)?
+    let placed = policy.order(now, stock)?
+    let out = placed.orders.clone()
+    if placed.projected_stock is .Some(left) { for x in left { out.push(x.to_f32()) } }
+    let next = calibre.forecast(sales, calibre.WindowAverage { window: 3 }, [t for t in line.origins() if t >= line.decisions().cur], policy.horizon())?
+    let orders = calibre.PolicyStepper.new(move policy, ahead, bounds, line.decisions())?
+    let open = calibre.rollout(stock, mut orders, sales, costs)?
+    out.append_copy(open.orders)
+    out.append_copy(open.arrivals)
+    out.append_copy(calibre.rollout_closed_loop(stock, move again, next, calibre.QuantileTracker { lr: 1.0 }, sales.values(line.settled())?, costs, level: [0.7])?.rollout.arrivals)
+    out
+}
+
+test "a stock without units in transit is one with a 0 in each slot, for any lead time" {
+    provide { std.tasks.PoolTasks } {
+        for lead_time in 0..4u64 {
+            let zeros = Vec.filled<f32>(2 * lead_time, 0.0)
+            let (plain, projected) = (calibre.OrderUpTo { lead_time, review: 2 }, calibre.ProjectedOrderUpTo { lead_time, review: 2 })
+            let bare = orders_from(plain.clone(), plain.clone(), [])?
+            assert bare == orders_from(plain.clone(), plain.clone(), zeros.clone())?
+            assert orders_from(projected.clone(), projected.clone(), [])? == orders_from(projected.clone(), projected.clone(), zeros.clone())?
+            // Other units in transit move the orders.
+            if lead_time > 0 { assert bare != orders_from(plain.clone(), plain.clone(), Vec.filled<f32>(2 * lead_time, 1.0))? }
+        }
+    }
+}
+
+/// One series with these sales, ordered once at the origin 2, for the period 4.
+priv fn rolled_on(sales: calibre.Panel) -> calibre.RolloutResult needs { std.tasks.Tasks } fails { calibre.Invalid } {
+    let ahead = calibre.Forecasts.new(["a"], [3.0, 6.0], 2, [2])?
+    let whole = calibre.Panel.complete(["a"], Vec.filled<f32>(9, 0.0))?
+    let bounds = calibre.replay(ahead, Margin { units: 1.0 }, whole, target: Lookout {}.target(), level: [0.5])?
+    let orders = calibre.PolicyStepper.new(Lookout {}, ahead, bounds, 2..3)?
+    calibre.rollout(calibre.InventoryState.new([5.0])?, mut orders, sales, COSTS)?
+}
+
+test "a rollout takes the whole calendar, and settles the periods from the first order to the last one that it covers" {
+    provide { std.tasks.PoolTasks } {
+        // 5 units on the day 3, then the order of 6 - 2 = 4 on the day 4. The other days do not count.
+        let r = rolled_on(calibre.Panel.complete(["a"], [900.0, 900.0, 900.0, 4.0, 7.0, 900.0, 900.0])?)?
+        assert r.sales == [4.0, 5.0] && r.orders == [4.0, 0.0] && r.missed == [0.0, 2.0] && r.periods == 2
+        // The calendar can end before the last one, and even with the origin.
+        assert rolled_on(calibre.Panel.complete(["a"], [900.0, 900.0, 900.0, 4.0])?)?.sales == [4.0]
+        assert rolled_on(calibre.Panel.complete(["a"], [900.0, 900.0, 900.0])?)?.periods == 0
+
+        refused(try rolled_on(calibre.Panel.complete(["a"], [1.0, 1.0])?), "the first order is at the period 2 and the sales have 2 periods: order inside their calendar")
+        refused(try rolled_on(calibre.Panel.complete(["a", "b"], Vec.filled<f32>(14, 1.0))?), "the sales have 2 series and the stock has 1: give them the same series in the same order")
+        // A series that starts at the period 4.
+        refused(try rolled_on(calibre.Panel.new(["a"], 7, [1.0, 1.0, 1.0], [0, 3], [4])?), "series a has no sales at the period 3: a rollout needs them from the period 3 to 4, 0 where nothing sold")
+    }
+}
+
+test "a rollout names the series and the period without sales, also when it is not the first one" {
+    // `a` has the periods 0 to 6, and `b` has 0 to 3. The rollout settles 3 and 4.
+    let sales = calibre.Panel.new(["a", "b"], 7, Vec.filled<f32>(11, 1.0), [0, 7, 11], [0, 0])?
+    let echo = Echo { decisions: 2..3, next: [1.0, 1.0] }
+    refused(try calibre.rollout(calibre.InventoryState.new([5.0, 5.0])?, mut echo, sales, COSTS), "series b has no sales at the period 4: a rollout needs them from the period 3 to 4, 0 where nothing sold")
+}
+
+test "the outlook has the reasons for each order" {
+    provide { std.tasks.PoolTasks } {
+        // The forecasts of 3 steps for two series, at the origins 1 and 2. The order is for the last one.
+        let ahead = calibre.Forecasts.new(["a", "b"], [0.0, 3.0, 0.0, 2.0, 0.0, 7.0, 0.0, 1.0, 0.0, 9.0, 0.0, 4.0], 3, [1, 2])?
+        let sales = calibre.Panel.complete(["a", "b"], Vec.filled<f32>(6, 0.0))?
+        let policy = calibre.ProjectedOrderUpTo { lead_time: 2 }
+        let bounds = calibre.replay(ahead, Margin { units: 2.0 }, sales, target: policy.target(), level: [0.5])?
+        let stock = calibre.InventoryState.new([4.0, 8.0], [0.0, 3.0, 0.0, 0.0])?
+        let now = calibre.Outlook.new(ahead, bounds, 2)?
+        assert now.points == [7.0, 4.0] && now.bounds == [9.0, 6.0]
+        // `a` has 4 - 3 = 1, then 1 + 3 - 2 = 2. `b` has 8 - 1 = 7, then nothing.
+        let placed = policy.order(now, stock)?
+        assert (placed.projected_stock ?? []) == [2.0, 0.0] && placed.orders == [7.0, 6.0]
+        // The origin 1 has its own.
+        assert calibre.Outlook.new(ahead, bounds, 1)?.points == [0.0, 0.0]
     }
 }
