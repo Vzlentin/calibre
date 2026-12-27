@@ -655,6 +655,26 @@ test "a stepper refuses a step after its last origin, and a target outside its c
     }
 }
 
+test "the columns of a span are one stride apart" {
+    provide { std.tasks.PoolTasks } {
+        let truth = pair(40)?
+        // Another point for each cell, so that no other step gives the same total.
+        let f = Forecasts { series: named(2), points: [((i * 5) % 17).to_f32() for i in 0..2 * 7 * 20u64], count: 2, horizon: 7, origins: [o for o in 5..25u64] }
+        let split = RollingSplit { window: 6 }
+        let wide = replay(f, split, truth, target: .Span { first: 2, last: 3, columns: 3, stride: 2 }, level: [0.6])?
+        for c in 0..3u64 {
+            let one = replay(f, split, truth, target: .Span { first: 2 + 2 * c, last: 3 + 2 * c }, level: [0.6])?
+            for field in [Field.Truth, Field.Threshold, Field.Upper] {
+                for s in 0..2u64 { assert part(wide.of(s, field)[c * 20..(c + 1) * 20], 20, 0, 20) == part(one.of(s, field), 20, 0, 20) }
+            }
+        }
+        // The last column would end with the step 8, then a stride of 0, then one that no number can count.
+        for (columns, stride) in [(2u64, 5u64), (2, 0), (1, 0), (3, std.u64.MAX)] {
+            assert (try replay(f, split, truth, target: .Span { first: 2, last: 3, columns, stride }, level: [0.6])).is_err()
+        }
+    }
+}
+
 test "spans per node refuse a node outside the horizon, and one plan needs one delay" {
     provide { std.tasks.PoolTasks } {
         let truth = pair(40)?

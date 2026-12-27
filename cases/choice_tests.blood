@@ -1,0 +1,87 @@
+// The model that a combiner chose for each stratum, of the library or of a user.
+namespace cases
+
+/// Three series that are always 10, and two models for 2 steps. The first model is right for `a`, and it is silent for `total`
+/// at the origins 7 and 9.
+priv fn silent_models() -> (calibre.Panel, Vec<calibre.Forecasts>) fails { calibre.Invalid } {
+    let origins: Vec<u64> = [1, 3, 5, 7, 9]
+    let truth = calibre.Panel.complete(["a", "b", "total"], Vec.filled<f32>(36, 10.0))?
+    let first = [
+        10.0f32, 10.0, 10.0, 10.0, 10.0
+        10.0, 10.0, 10.0, 10.0, 10.0
+        16.0, 16.0, 16.0, 16.0, 16.0
+        10.0, 18.0, 18.0, 10.0, 10.0
+        16.0, 16.0, 16.0, NAN, NAN
+        10.0, 18.0, 18.0, NAN, 18.0
+    ]
+    let models: Vec<calibre.Forecasts> = [forecasts_of(first, 3, 2, origins)?, forecasts_of(Vec.filled<f32>(30, 13.0), 3, 2, origins)?]
+    (move truth, move models)
+}
+
+/// Check that each model that a combiner chose gives the forecast of `combine` for the series of its stratum, and return the
+/// choices `[K, H, O]`.
+priv fn choices_of<C: calibre.Combiner>(combiner: C, truth: calibre.Panel, models: [calibre.Forecasts], strata: [u32]) -> Vec<Option<u64>> needs { std.tasks.Tasks, std.test.Asserts } fails { calibre.Invalid } {
+    let mixed = calibre.combine(models, combiner, truth, strata)?
+    let chosen = calibre.choose(models, combiner, truth, strata)?
+    let labels: Set<u32> = Set.new()
+    for label in strata { let _ = labels.insert(label) }
+    let size = mixed.points().len() / strata.len()
+    assert chosen.len() == labels.len() * size
+    let rows = calibre.stratum_rows(strata)
+    for i in 0..mixed.points().len() {
+        let choice = chosen[rows[i / size] * size + i % size]
+        // Without a choice, the forecast is the mean of the two models, or there is none.
+        let want = if choice is .Some(m) { models[m].points()[i] } else { 0.5 * (models[0].points()[i] + models[1].points()[i]) }
+        let have = mixed.points()[i]
+        if have.to_bits() != want.to_bits() && !have.is_nan() { std.test.fail_msg("the forecast $i is $have, and the choice gives $want") }
+        if have.is_nan() && choice is .Some(_) { assert want.is_nan() }
+    }
+    chosen
+}
+
+test "a combiner says which model each stratum took" {
+    provide { std.tasks.PoolTasks } {
+        let (truth, models) = silent_models()?
+        let (none, zero, one): (Option<u64>, Option<u64>, Option<u64>) = (.None, .Some(0), .Some(1))
+        // `b` and `total` share a stratum, and that of `a` comes first. At the origin 3, only the errors of the origin 1 are
+        // known.
+        let strata: Vec<u32> = [9, 4, 4]
+        let causal = [
+            none, zero, zero, zero, zero
+            none, zero, zero, zero, zero
+            none, one, one, one, one
+            none, zero, one, one, one
+        ]
+        assert choices_of(calibre.BestPerStratum {}, truth, models, strata)? == causal
+        assert choices_of(Least {}, truth, models, strata)? == causal
+        // One choice for every step and origin. The errors are 0 against 3 for `a`, and 6 against 3 for the others.
+        let frozen = calibre.FrozenBestPerStratum { validation_end: 6, window: 3 }
+        assert choices_of(frozen, truth, models, strata)? == [if i < 10 { zero } else { one } for i in 0..20u64]
+        // The other stratum can only take the first model, which is silent for `total` at the end.
+        let first_only = calibre.FrozenBestPerStratum { validation_end: 6, window: 3, eligible: .Some([true, true, true, false]) }
+        assert choices_of(first_only, truth, models, [0, 1, 1])? == [zero for _ in 0..20u64]
+    }
+}
+
+test "a combiner that mixes its models chose none, and a frozen one without an error neither" {
+    provide { std.tasks.PoolTasks } {
+        let (truth, models) = silent_models()?
+        assert calibre.choose(models, calibre.ExpWeights {}, truth, [0, 0, 0])?.all({ m => m.is_none() })
+        assert calibre.choose(models, Fixed { first: 3.0, second: 1.0 }, truth, [0, 0, 0])?.all({ m => m.is_none() })
+        // `b` starts after the validation.
+        let late = calibre.Panel.new(["a", "b", "total"], 12, Vec.filled<f32>(28, 10.0), [0, 12, 16, 28], [0, 8, 0])?
+        let frozen = calibre.FrozenBestPerStratum { validation_end: 6, window: 3 }
+        let chosen = choices_of(frozen, late, models, [0, 1, 2])?
+        for i in 0..30u64 { assert chosen[i].is_none() == (i / 10 == 1) }
+    }
+}
+
+test "a combiner refuses to choose where combine refuses" {
+    provide { std.tasks.PoolTasks } {
+        let (truth, models) = silent_models()?
+        let want = "strata has 2 labels for 3 series: give one label per series"
+        refused(try calibre.combine(models, calibre.BestPerStratum {}, truth, [0, 1]), want)
+        refused(try calibre.choose(models, calibre.BestPerStratum {}, truth, [0, 1]), want)
+        assert (try calibre.choose(models, calibre.ExpWeights { eta: -1.0 }, truth, [0, 1, 2])).is_err()
+    }
+}

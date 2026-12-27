@@ -172,28 +172,37 @@ test "a rollout refuses units and costs that are negative or not finite" {
     }
 }
 
-/// The same orders and flags in each of the first `periods`.
-priv struct Same { orders: Vec<f32>, capped: Vec<bool>, periods: u64 }
+/// The same orders and flags, `placed` times.
+priv struct Same { orders: Vec<f32>, capped: Vec<bool>, placed: u64, review: u64 = 1 }
 
 impl OrderStepper for Same {
+    fn review(s: Self) -> u64 { s.review }
+
     fn step(mut s: Self, t: u64, state: InventoryState) -> OrderResult fails { Invalid } { OrderResult { orders: s.orders.clone(), capped: s.capped.clone() } }
 
-    fn order_steps(s: Self) -> u64 { s.periods }
+    fn order_steps(s: Self) -> u64 { s.placed }
 }
 
 /// True when a rollout takes these unit costs.
 priv fn costed(holding: f64, shortage: f64) -> bool fails { Invalid } {
-    let same = Same { orders: [0.0], capped: [false], periods: 1 }
+    let same = Same { orders: [0.0], capped: [false], placed: 1 }
     (try rollout(InventoryState.new([5.0], [])?, mut same, [1.0], UnitCosts { holding, shortage })).is_ok()
 }
 
 test "a period receives the first slot, sells, and puts its order in the last slot" {
-    let same = Same { orders: [6.0, 7.0], capped: [false, true], periods: 1 }
+    let same = Same { orders: [6.0, 7.0], capped: [false, true], placed: 1 }
     let r = rollout(InventoryState.new([5.0, 1.0], [2.0, 3.0, 4.0, 0.0])?, mut same, [3.0, 9.0], UnitCosts { holding: 0.5, shortage: 2.0 })?
     assert r.orders == [6.0, 7.0] && r.capped == [false, true] && r.capped_fraction() == 0.5
     assert r.arrivals == [2.0, 4.0] && r.sales == [3.0, 5.0] && r.missed == [0.0, 4.0] && r.end_inventory == [4.0, 0.0]
     assert r.holding_cost == [2.0, 0.0] && r.shortage_cost == [0.0, 8.0]
     assert r.final_state.on_hand == [4.0, 0.0] && r.final_state.in_transit == [3.0, 6.0, 0.0, 7.0]
+}
+
+test "an order after the end of the demand does not count" {
+    // The orders are in the periods 0 and 2, and the third one is too late.
+    let same = Same { orders: [1.0], capped: [true], placed: 3, review: 2 }
+    let r = rollout(InventoryState.new([5.0], [])?, mut same, [1.0, 1.0, 1.0, 1.0], COSTS)?
+    assert r.decisions == 2 && r.capped_fraction() == 1.0
 }
 
 test "a rounded order is a whole number at or below the maximum, and an empty interval orders nothing" {
@@ -395,7 +404,7 @@ test "a failure of a stepper comes out of the rollout" {
 
 /// True when `rollout` takes these orders and this number of capped flags in each period.
 priv fn takes(orders: [f32], flags: u64) -> bool fails { Invalid } {
-    let same = Same { orders: orders.to_vec(), capped: Vec.filled<bool>(flags, false), periods: 1 }
+    let same = Same { orders: orders.to_vec(), capped: Vec.filled<bool>(flags, false), placed: 1 }
     (try rollout(InventoryState.new([5.0, 1.0], [2.0, 3.0])?, mut same, [1.0, 1.0], COSTS)).is_ok()
 }
 
@@ -409,12 +418,26 @@ test "a rollout refuses the orders of a stepper that are not finite units of eac
 }
 
 test "the critical ratio refuses a cost that is not finite and above 0" {
-    assert UnitCosts { holding: 1.0, shortage: 3.0 }.critical_ratio()? == 0.75
-    assert (try UnitCosts { holding: 0.001, shortage: 0.001 }.critical_ratio()).is_ok()
+    let policy = OrderUpTo { lead_time: 1 }
+    assert UnitCosts { holding: 1.0, shortage: 3.0 }.critical_ratio(policy)? == 0.75
+    assert (try UnitCosts { holding: 0.001, shortage: 0.001 }.critical_ratio(policy)).is_ok()
     for x in [0.0f64, -1.0, std.f64.NAN, std.f64.INFINITY] {
-        assert (try UnitCosts { holding: x, shortage: 1.0 }.critical_ratio()).is_err()
-        assert (try UnitCosts { holding: 1.0, shortage: x }.critical_ratio()).is_err()
+        assert (try UnitCosts { holding: x, shortage: 1.0 }.critical_ratio(policy)).is_err()
+        assert (try UnitCosts { holding: 1.0, shortage: x }.critical_ratio(policy)).is_err()
     }
+}
+
+test "the critical ratio counts the stock as often as a rollout does between two orders" {
+    let each_period = UnitCosts { holding: 1.0, shortage: 7.0 }
+    let each_review = UnitCosts { holding_each: .Review, ..each_period }
+    // A unit that stays for a review of 7 periods costs 7 or 1, whatever the lead time.
+    for lead_time in [0u64, 9] {
+        let policy = ProjectedOrderUpTo { lead_time, review: 7 }
+        assert each_period.critical_ratio(policy)? == 0.5
+        assert each_review.critical_ratio(policy)? == 0.875
+    }
+    assert (try each_period.critical_ratio(OrderUpTo { lead_time: 1, review: 0 })).is_err()
+    assert (try UnitCosts { holding: 1e308, ..each_period }.critical_ratio(OrderUpTo { lead_time: 1, review: 7 })).is_err()
 }
 
 /// The arguments of a timeline of 20 periods, with `at` as the first order or as the last period.
@@ -447,14 +470,15 @@ test "a timeline refuses decisions and settings outside the calendar" {
     let base = Dates { at: 10 }
     assert Dates { orders: 1, ..base }.starts() && Dates { orders: 1, ..base }.ends()
     assert Dates { lead_time: 0, horizon: 1, ..base }.starts() && Dates { lead_time: 0, horizon: 1, ..base }.ends()
+    assert Dates { review: 2, horizon: 4, ..base }.starts() && Dates { review: 2, horizon: 4, ..base }.ends()
     let bad: Vec<Dates> = [
         Dates { orders: 0, ..base },
         Dates { calibration_origins: 0, ..base },
-        // The horizon must reach the period that the order covers.
+        // The horizon must reach the last period that an order covers.
         Dates { horizon: 2, ..base },
+        Dates { review: 2, horizon: 3, ..base },
         Dates { lead_time: 0, horizon: 0, ..base },
         Dates { review: 0, ..base },
-        Dates { review: 2, horizon: 4, ..base },
     ]
     for i in 0..bad.len() {
         if bad[i].starts() || bad[i].ends() { std.test.fail_msg("the bad dates $i are accepted") }
@@ -708,12 +732,32 @@ test "a closed loop needs a horizon up to the last column of its target" {
             let origins: Vec<u64> = [o for o in 4..14u64]
             check_loops([
                 Loop { forecasts: level(2, origins), lookahead: 1, ..base.clone() },
-                Loop { review: 2, lookahead: 1, ..base.clone() },
+                // Six orders, one every second period.
+                Loop { forecasts: level(3, [4, 6, 8, 10, 12, 14]), review: 2, lookahead: 1, ..base.clone() },
             ], [
+                Loop { forecasts: level(3, [4, 6, 8, 10, 12, 14]), review: 2, ..base.clone() },
+                // The 12 periods have no room for 10 orders.
+                Loop { forecasts: level(3, [4 + 2 * k for k in 0..10u64]), review: 2, lookahead: 1, ..base.clone() },
                 Loop { forecasts: level(2, origins), ..base.clone() },
                 Loop { forecasts: level(1, origins), lookahead: 1, ..base.clone() },
                 Loop { lookahead: 3, ..base.clone() },
                 Loop { review: 2, ..base.clone() },
+            ])
+        }
+    }
+}
+
+test "a closed loop orders once per review, from origins one review apart, in periods that it has" {
+    provide { std.tasks.PoolTasks } {
+        for kind in KINDS {
+            // The 4 orders are in the periods 0, 2, 4 and 6.
+            let base = Loop { forecasts: level(3, [4, 6, 8, 10]), review: 2, lookahead: 1, demand: Vec.filled<f32>(2 * 8, 2.0), ..closed(kind) }
+            check_loops([
+                base.clone(),
+                Loop { demand: Vec.filled<f32>(2 * 7, 2.0), ..base.clone() },
+            ], [
+                Loop { forecasts: level(3, [4, 5, 6, 7]), ..base.clone() },
+                Loop { demand: Vec.filled<f32>(2 * 6, 2.0), ..base.clone() },
             ])
         }
     }
@@ -978,5 +1022,72 @@ test "a closed loop needs a projected stock for each series, and a target that s
         assert loops(Expecting { step: 2, stock: [1.0, 1.0] })?
         for step in [1u64, 3] { assert !loops(Expecting { step, stock: [1.0, 1.0] })? }
         for size in [0u64, 1, 3] { assert !loops(Expecting { step: 2, stock: Vec.filled<f64>(size, 1.0) })? }
+    }
+}
+
+/// Orders of 0, with this review.
+@derive(Copy)
+priv struct Idle { review: u64 }
+
+impl OrderStepper for Idle {
+    fn review(s: Self) -> u64 { s.review }
+
+    fn step(mut s: Self, t: u64, state: InventoryState) -> OrderResult fails { Invalid } { OrderResult { orders: [0.0], capped: [false] } }
+
+    fn order_steps(s: Self) -> u64 { 2 }
+}
+
+test "nobody orders every 0 periods" {
+    provide { std.tasks.PoolTasks } {
+        let state = InventoryState.new([5.0], [])?
+        let (every, never) = (Idle { review: 2 }, Idle { review: 0 })
+        assert rollout(state, mut every, [1.0, 1.0, 1.0], COSTS)?.decisions == 2
+        assert (try rollout(state, mut never, [1.0, 1.0, 1.0], COSTS)).is_err()
+        let (forecasts, bounds) = even_plan(1, 3)
+        assert (try PolicyStepper.new(OrderUpTo { lead_time: 1, review: 0 }, forecasts, bounds, 0..3)).is_err()
+        assert (try Loop { review: 0, lookahead: 1, ..closed(.UpTo) }.run()).is_err()
+    }
+}
+
+test "orders every third period read their own origins among those of each period" {
+    provide { std.tasks.PoolTasks } {
+        let sales = pair(40)?
+        // Another point for each cell, so that a wrong origin moves an order.
+        let daily = Forecasts { series: named(2), points: [((i * 7) % 19).to_f32() for i in 0..2 * 4 * 12u64], count: 2, horizon: 4, origins: [o for o in 5..17u64] }
+        let policy = ProjectedOrderUpTo { lead_time: 1, review: 3 }
+        let bounds = replay(daily, RollingSplit { window: 5 }, sales, target: policy.target(), level: [0.6])?
+        let start = InventoryState.new([3.0, 1.0], [2.0, 0.0])?
+        // The first order alone, then each next one from the stock that the live program has.
+        let state = start.clone()
+        let demand = sales.values(9..18)?
+        let stepper = PolicyStepper.new(policy.clone(), daily, bounds, 8..15)?
+        let whole = rollout(start, mut stepper, demand, COSTS)?
+        assert whole.decisions == 3
+        for k in 0..3u64 {
+            let placed = policy.order(daily, bounds, 8 + 3 * k, state)?
+            for s in 0..2u64 { assert placed.orders[s] == whole.orders[s * 9 + 3 * k] }
+            let one = PolicyStepper.new(policy.clone(), daily, bounds, 8 + 3 * k..9 + 3 * k)?
+            state = rollout(state, mut one, [demand[i / 3 * 9 + 3 * k + i % 3] for i in 0..6u64], COSTS)?.final_state
+        }
+        // A period without an order has no origin.
+        assert (try stepper.step(1, state)).is_err() && (try stepper.step(9, state)).is_err()
+    }
+}
+
+test "the truth of a closed loop has the projected minus the real stock at each arrival" {
+    provide { std.tasks.PoolTasks } {
+        let points: Vec<f32> = [((i * 7) % 5).to_f32() for i in 0..5 * 4u64]
+        let forecasts = Forecasts { series: named(1), points: points.clone(), count: 1, horizon: 5, origins: [3, 6, 9, 12] }
+        let demand: Vec<f32> = [((i * 5) % 7).to_f32() for i in 0..14u64]
+        // So much stock that every sale happens, and that no projection ends at 0.
+        let state = InventoryState.new([1000.0], [0.0, 0.0])?
+        let policy = ProjectedOrderUpTo { lead_time: 2, review: 3 }
+        let done = rollout_closed_loop(state, move policy, forecasts, QuantileTracker { lr: 1.0 }, demand, COSTS, level: [0.5])?
+        for k in 0..4u64 {
+            // The sales of all 5 steps, less the forecast of the 2 before the arrival.
+            let want: f32 = 0.0
+            for h in 0..5u64 { want += demand[3 * k + h] - (if h < 2 { points[h * 4 + k] } else { 0.0 }) }
+            assert done.bounds.of(0, .Truth)[k] == want
+        }
     }
 }

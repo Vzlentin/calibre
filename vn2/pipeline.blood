@@ -61,11 +61,11 @@ priv fn run(folder: str, setup: Setup) -> Backtest needs { std.sys.Fs, std.tasks
     let mixed = calibre.combine(models, choice, truth, tree.level())?
 
     // Reconcile: the forecast of each group becomes the sum of the forecasts of its series.
-    let errors = calibre.one_step_errors(mixed, truth, choice.fit_origins(truth.periods(), line.calibration())?)?
+    let errors = calibre.one_step_errors(mixed, truth, choice.fit_origins(origins, line.calibration())?)?
     let nodes = calibre.reconcile(mixed, calibre.MinTShrink { errors: move errors }, tree)?
 
     // Replay: the past errors give an upper bound on the demand of the week that each order covers.
-    let bounds = calibre.replay(nodes, calibre.ConformalPid {}, truth, target: policy.target(), level: [COSTS.critical_ratio()?])?
+    let bounds = calibre.replay(nodes, calibre.ConformalPid {}, truth, target: policy.target(), level: [COSTS.critical_ratio(policy)?])?
 
     // Roll out: order, sell, and pay for what is left or missing.
     let stock = calibre.InventoryState.new(move on_hand, move in_transit)?

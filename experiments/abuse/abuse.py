@@ -62,7 +62,6 @@ FAULTS: dict[str, list[tuple[str, ...]]] = {
         ("forecast", "horizon=1e15", "arena_out_of_memory in forecast"),
         ("PolicyStepper.new rollout rollout_closed_loop", "lead_time=max review=max",
          "integer_overflow in Policy_for_OrderUpTo", "integer_overflow in Policy_for_ProjectedOrderUpTo"),
-        ("Timeline.*", "lead_time=max", *(f"integer_overflow in Timeline.{name}" for name in ("new", "settlements", "scored"))),
     ],
     "A position outside of an array": [
         ("Outlook.step", "node=past node=max h=0 h=past h=1e9 h=1e15 h=max",
@@ -109,7 +108,6 @@ TOGETHER = (
     ("CalibratorStepper.*", "level=tiny seed=good"),
     ("rollout_closed_loop *", "level=tiny seed=good"),
     ("rollout_closed_loop method=ConformalPid policy=OrderUpTo", "holding=1e30 lr=1e30"),
-    ("Timeline.*", "default-horizon=flipped lead_time=max"),
 )
 """Inputs that are only bad together, by function and setting. No bad value alone reaches these refusals and faults."""
 

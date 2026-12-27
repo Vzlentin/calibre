@@ -55,6 +55,7 @@ The whole pipeline is five verbs: `forecast`, `combine`, `reconcile`, `replay` a
 [`core/package.blood`](core/package.blood) says what each one does, and defines the words and the letters of the docs.
 [`vn2/pipeline.blood`](vn2/pipeline.blood) runs all five, from the sales to the orders.
 [`experiments/m5_orders`](experiments/m5_orders) does the same on all of M5.
+[`examples/weekly`](examples/weekly/weekly.blood) is a backtest of a shop that sells each day and orders every Monday.
 
 Your own program needs no clone of this repository. Start it in any folder, and put the code above in its `main.blood`, with
 `namespace my_shop`:
@@ -83,7 +84,7 @@ This branch is a rewrite of the Python library on `main`. It's early, and Blood 
 ```rust
     // The new sales say how wrong the forecasts were, and that gives the bounds of this week.
     let policy = calibre.ProjectedOrderUpTo { lead_time: LEAD_TIME, round_orders: true }
-    let bounds = calibre.replay(made, calibre.ConformalPid {}, sales, target: policy.target(), level: [COSTS.critical_ratio()?])?
+    let bounds = calibre.replay(made, calibre.ConformalPid {}, sales, target: policy.target(), level: [COSTS.critical_ratio(policy)?])?
     let placed = policy.order(made, bounds, last_week, stock)?
 ```
 
@@ -160,10 +161,10 @@ The other steps of the pipeline have a contract too:
 |---|---|---|
 | a conformal method, `Calibrator` | `initial_state`, `threshold`, maybe `learn` | `replay` and the closed loop, with late targets, pools of series and censored values |
 | a model, `Forecaster` | `predict` | `forecast` on every series and origin |
-| a combiner, `Combiner` | `weigh` | `combine`, with the errors that are known at each origin |
+| a combiner, `Combiner` | `weigh` | `combine`, with the errors that are known at each origin, and `choose`, which says which model each stratum took |
 | a reconciler, `Reconciler` | `spread`: how far off each node is | `reconcile` |
 | a policy, `Policy` | `lead_time`, `review`, `target`, `act` | `order` for one period, and `rollout` through a `PolicyStepper` |
-| another source of orders, `OrderStepper` | `step`, `order_steps`, maybe `record` | `rollout` |
+| another source of orders, `OrderStepper` | `step`, `order_steps`, maybe `review` and `record` | `rollout` |
 
 [`cases/contracts_tests.blood`](cases/contracts_tests.blood) has a small one of each.
 
@@ -176,9 +177,9 @@ The other steps of the pipeline have a contract too:
 | [`core/combine`](core/combine) | `combine` with `BestPerStratum`, `FrozenBestPerStratum` and `ExpWeights` |
 | [`core/reconcile`](core/reconcile) | `reconcile` with `BottomUp`, `Ols`, `WlsStruct`, `WlsVar` and `MinTShrink`, for forecasts and their errors |
 | [`core/conformal`](core/conformal) | `replay` with `RollingSplit`, `NexCp`, `EnbPi`, `Spci`, `Aci`, `DtAci`, `ConformalPid`, `QuantileTracker`, `RiskControl`, `OnlineRiskControl` and `Bci`, on steps or spans of steps. Scores for points and quantiles. A `Law` for pools of nodes and for sales that a stockout cut short. `CalibratorStepper` gives the thresholds one origin at a time |
-| [`core/inventory`](core/inventory) | `rollout` and `rollout_closed_loop` with `OrderUpTo` and `ProjectedOrderUpTo`, and the `Timeline` of a backtest |
+| [`core/inventory`](core/inventory) | `rollout` and `rollout_closed_loop` with `OrderUpTo` and `ProjectedOrderUpTo`, and the `Timeline` of a backtest. An order can come in each period, or once per review of several periods |
 | [`core/stats`](core/stats) | `bootstrap_ci`, the interval of a mean, a sum or a root mean square |
-| [`examples`](examples) | `first`, `new_method` and `live` |
+| [`examples`](examples) | `first`, `new_method`, `live` and `weekly` |
 | [`vn2`](vn2) | the VN2 inventory competition, from the CSV files to the cost |
 | [`m5`](m5) | the M5 benchmark |
 | [`cases`](cases), [`python`](python) | the random cases that compare every step with the Python library |

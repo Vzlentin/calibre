@@ -64,7 +64,7 @@ test "six Mondays give the orders of one backtest, and no Monday orders twice" {
         let policy = calibre.ProjectedOrderUpTo { lead_time: LEAD_TIME, round_orders: true }
         let origins: Vec<u64> = [t for t in FIRST_MONDAY - 51..FIRST_MONDAY + MONDAYS]
         let forecasts = forecast_from(sales, origins)?
-        let bounds = calibre.replay(forecasts, calibre.ConformalPid {}, sales, target: policy.target(), level: [COSTS.critical_ratio()?])?
+        let bounds = calibre.replay(forecasts, calibre.ConformalPid {}, sales, target: policy.target(), level: [COSTS.critical_ratio(policy)?])?
         let stepper = calibre.PolicyStepper.new(move policy, forecasts, bounds, FIRST_MONDAY..FIRST_MONDAY + MONDAYS)?
         let start = calibre.InventoryState.new(ON_HAND.to_vec(), IN_TRANSIT.to_vec())?
         let backtest = calibre.rollout(start, mut stepper, sales.values(FIRST_MONDAY + 1..weeks)?, COSTS)?

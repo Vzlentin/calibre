@@ -116,7 +116,7 @@ impl Combiner for BestPerStratum {
 pub struct FrozenBestPerStratum {
     /// Last period of the validation. The choice reads no later value.
     pub validation_end: u64
-    /// Number of origins in the validation.
+    /// Number of origins in the validation: the last ones of the forecasts whose next period is at or before `validation_end`.
     pub window: u64
     /// The models that each stratum can take: a row for each label of `strata`, from 0, with a flag per model. `.None`
     /// allows all of them.
@@ -131,24 +131,16 @@ impl Combiner for FrozenBestPerStratum {
     fn evidence(c: Self) -> Evidence { .Validation { end: c.validation_end, window: c.window, eligible: c.eligible.clone() } }
 }
 
-/// Model of each series, `.None` where its stratum has no error to compare.
-pub fn FrozenBestPerStratum.select(c: FrozenBestPerStratum, models: [Forecasts], truth: Panel, strata: [u32]) -> Vec<Option<u64>> needs { std.tasks.Tasks } fails { Invalid } {
-    check_models(models, truth, strata)?
-    let m = models.len()
-    let numbered = number_strata(strata)
-    let alone = weigh_cells(c, validation_losses(models, truth, numbered, c.validation_end, c.window, c.eligible)?, m)?.alone
-    [if alone[k] < m { .Some(alone[k]) } else { .None } for k in numbered.of]
-}
-
-/// The origins of the validation, whose errors can fit a reconciler on a calendar of `periods`.
+/// Those of the `origins` of the forecasts that make the validation. Their errors can fit a reconciler.
 ///
 /// `calibration` is the range of origins before the first decision. It must hold all of them, so that
 /// the fit reads nothing after that decision.
-pub fn FrozenBestPerStratum.fit_origins(c: FrozenBestPerStratum, periods: u64, calibration: std.Range) -> Vec<u64> fails { Invalid } {
-    let origins = validation_origins(c.validation_end, c.window, periods)?
+pub fn FrozenBestPerStratum.fit_origins(c: FrozenBestPerStratum, origins: [u64], calibration: std.Range) -> Vec<u64> fails { Invalid } {
+    check_increasing(origins, "forecasts", "points")?
+    let places = validation_places(origins, c.validation_end, c.window)?
     if c.validation_end > calibration.end { fail Invalid { reason: "the validation must end before or at the first decision" } }
-    if origins[0] < calibration.cur { fail Invalid { reason: "the validation starts at the origin ${origins[0]} and the calibration at ${calibration.cur}: raise calibration_origins, or lower window" } }
-    origins
+    if origins[places.cur] < calibration.cur { fail Invalid { reason: "the validation starts at the origin ${origins[places.cur]} and the calibration at ${calibration.cur}: raise calibration_origins, or lower window" } }
+    origins[places.cur..places.end].to_vec()
 }
 
 /// Position of the first lowest loss, `.None` when all are NaN.

@@ -20,14 +20,20 @@ priv fn read_stock(mut w: Words) -> Stock {
 priv fn state_of(s: Stock) -> calibre.InventoryState fails { calibre.Invalid } { calibre.InventoryState.new(s.on_hand.clone(), s.in_transit.clone())? }
 
 /// The policy of a case: one of `POLICIES` in `python/inventory_cases.py`. Both have the settings of the case.
+///
+/// With a review of 2 or 3, the Python calibre still orders in every period, and the columns of its target are 1 step apart.
+/// So a `Rule` has a review of 1, and only the span of its target reads the review of the case.
 priv struct Rule { projects: bool, plain: calibre.OrderUpTo, projecting: calibre.ProjectedOrderUpTo }
 
 impl calibre.Policy for Rule {
     fn lead_time(p: Self) -> u64 { if p.projects { p.projecting.lead_time() } else { p.plain.lead_time() } }
 
-    fn review(p: Self) -> u64 { if p.projects { p.projecting.review() } else { p.plain.review() } }
+    fn review(p: Self) -> u64 { 1 }
 
-    fn target(p: Self) -> calibre.Target { if p.projects { p.projecting.target() } else { p.plain.target() } }
+    fn target(p: Self) -> calibre.Target {
+        let .Span { first, last, columns, .. } = (if p.projects { p.projecting.target() } else { p.plain.target() }) else { return .Step }
+        .Span { first, last, columns }
+    }
 
     fn act(p: Self, now: calibre.Outlook, state: calibre.InventoryState) -> calibre.OrderResult fails { calibre.Invalid } {
         if p.projects { p.projecting.act(now, state)? } else { p.plain.act(now, state)? }
@@ -96,8 +102,8 @@ priv fn run_rollout(mut w: Words, mut out: std.bytes.Bytes) fails { calibre.Inva
     let uppers = w.reals()
     let step_points = w.reals()
 
-    let all: Vec<f32> = [stock.costs.critical_ratio()?.to_f32()]
-    if rule.target() is .Span { first, last, columns: steps } {
+    let all: Vec<f32> = [stock.costs.critical_ratio(rule)?.to_f32()]
+    if rule.target() is .Span { first, last, columns: steps, .. } {
         for x in [first, last, steps] { all.push(x.to_f32()) }
     }
     let state = state_of(stock)?
@@ -157,6 +163,8 @@ priv fn read_timeline(mut w: Words) -> calibre.Timeline fails { calibre.Invalid 
     let calibration_origins = w.count()
     let horizon = w.count()
     let policy = calibre.OrderUpTo { lead_time, review: w.count() }
+    // The Python calibre has no timeline with another review.
+    if policy.review != 1 { fail calibre.Invalid { reason: "a timeline of the Python calibre orders in each period" } }
     let options = calibre.TimelineOptions { orders, calibration_origins, horizon: .Some(horizon) }
     if ending { calibre.Timeline.ending_at(periods, at, policy, options)? } else { calibre.Timeline.new(periods, at, policy, options)? }
 }
@@ -237,14 +245,14 @@ priv fn run_vn2(mut w: Words, mut out: std.bytes.Bytes) needs { std.tasks.Tasks 
     let truth = tree.aggregate(bottoms)?
     let models = [calibre.forecast(truth, calibre.WindowAverage { window }, origins, horizon)? for window in windows]
     let mixed = calibre.combine(models, choice, truth, tree.level())?
-    let errors = calibre.one_step_errors(mixed, truth, choice.fit_origins(truth.periods(), line.calibration())?)?
+    let errors = calibre.one_step_errors(mixed, truth, choice.fit_origins(origins, line.calibration())?)?
     let nodes = calibre.reconcile(mixed, calibre.MinTShrink { errors: move errors }, tree)?
-    let level = stock.costs.critical_ratio()?
+    let level = stock.costs.critical_ratio(rule)?
     let levels = Vec.filled<f64>(nodes.count(), level)
     let .Replay { bounds } = run_job(.Replay { forecasts: nodes.clone(), truth: truth.clone(), target: rule.target(), seed: .None }, s, levels)? else { return }
 
     let all: Vec<f32> = []
-    for model in choice.select(models, truth, tree.level())? { all.push(if model is .Some(m) { m.to_f32() } else { -1.0 }) }
+    for model in frozen_models(choice, models, truth, tree.level())? { all.push(if model is .Some(m) { m.to_f32() } else { -1.0 }) }
     all.append_move(last_origins(nodes.points(), origins.len(), orders))
     // The orders read column 0.
     for b in 0..count { all.append_move(last_origins(bounds.of(b, .Upper)[0..origins.len()], origins.len(), orders)) }

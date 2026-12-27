@@ -122,7 +122,7 @@ let _ = calibre.fit_reconciler(calibre.MinTShrink { errors: move history }, h)?
 calibre.OrderUpTo { lead_time: std.u64.MAX }.target()
 ```
 
-- **What happens**: `std.u64.MAX` as a lead time or a review stops on `integer_overflow`, in the two policies and in `Timeline`. A billion takes all the memory, or never ends. The counts are
+- **What happens**: `std.u64.MAX` as a lead time or a review stops on `integer_overflow` in the two policies. A billion takes all the memory, or never ends. The counts are
   `horizon`, `models`, `trees`, `grid`, `n_boot`, `max_estimators`, and the range of the decisions of `PolicyStepper.new`.
 - **Python**: a lead time or a review that large is an `OverflowError` when `replay` reads the target, and a smaller one is the `ValueError` of the span.
 - **Should**: refuse a lead time or a review whose sum overflows.
@@ -177,7 +177,7 @@ calibre.rollout(stock, mut orders, [1.0, 1.0], calibre.UnitCosts { holding: 0.2,
 ### 9. A level that rounds to 0 or 1
 
 ```rust
-calibre.UnitCosts { holding: 1.0, shortage: 1e17 }.critical_ratio()?
+calibre.UnitCosts { holding: 1.0, shortage: 1e17 }.critical_ratio(calibre.OrderUpTo { lead_time: 1 })?
 ```
 
 - **What happens**: the level is 1, and `replay` then refuses it.
@@ -206,11 +206,11 @@ What each public type takes. The fields of a type marked * are public and only c
 | `GlobalForecaster` *, `GlobalFit` | Counts from 1, `lookback` up to `max_history`, a pool or none for each series. `GlobalFit` is an answer |
 | `ExpWeights` *, `ModelLoss` | A finite `eta` from 0, a window from 1, `max_weight` in (0, 1] |
 | `BestPerStratum` * | A window from 1 |
-| `FrozenBestPerStratum` *, `Evidence` | A window from 1 that ends inside the calendar, a row of flags for each label from 0, with one or more eligible models |
+| `FrozenBestPerStratum` *, `Evidence` | A window from 1 up to the origins before its end, an end inside the calendar, a row of flags for each label from 0, with one or more eligible models |
 | `BottomUp`, `Ols`, `WlsStruct` | Nothing |
 | `WlsVar` *, `MinTShrink` * | One-step errors of every node, in the order of the tree |
 | `Spread`, `Projection` | A finite variance above 0 for each node. `Projection` is an answer |
-| `Score`, `Target` | Quantile forecasts for the last three scores. Steps with `1 <= first <= last <= horizon` |
+| `Score`, `Target` | Quantile forecasts for the last three scores. Steps with `1 <= first <= last <= horizon`, and a stride from 1 |
 | `ReplayOptions` * | A level in (0, 1) for all the nodes or for each one, a law that the method takes, a seed of the same nodes in the same order, and of the same steps |
 | `RollingSplit` *, `Aci` *, `DtAci` *, `EnbPi` *, `NexCp` * | A window from 1, a finite `gamma` above 0, an `interval` and a `grid` from 2, `rho` in (0, 1] and above the level of each tail |
 | `Bci` *, `OnlineRiskControl` * | The same, a `grid` from 5 and a `lookahead` from 1, a target risk in (0, 1) or none |
@@ -228,13 +228,13 @@ What each public type takes. The fields of a type marked * are public and only c
 | `Bounds` * | An answer. A user can change it, see fault 7 |
 | `Field`, `Claim`, `Regime`, `Quantity`, `Metric` | Answers |
 | `InventoryState` | From `InventoryState.new`: finite units from 0, and as many slots for each series |
-| `UnitCosts` * | Finite costs from 0 for a rollout, above 0 for `critical_ratio` |
+| `UnitCosts` *, `HoldingEach` | Finite costs from 0 for a rollout, above 0 for `critical_ratio` |
 | `OrderUpTo` *, `ProjectedOrderUpTo` * | A review and a lookahead from 1, a finite `max_order` from 0. They are checked at the first order |
 | `Outlook`, `PolicyStepper` | Only from the library, see fault 6 for `Outlook` |
 | `OrderResult` * | A finite order from 0 and a flag for each series |
 | `ClosedLoopOptions` * | As `ReplayOptions`, and one or more periods that order |
 | `RolloutResult`, `ClosedLoopResult` | Answers |
-| `Timeline`, `TimelineOptions` * | A first order after the first period, orders inside the calendar, a horizon above the lead time, a review of 1 |
+| `Timeline`, `TimelineOptions` * | A first order after the first period, orders inside the calendar, a review from 1, a horizon from the lead time plus the review |
 | `BootstrapOptions` *, `Resample`, `Statistic`, `Baseline` *, `Interval` | One label per series, a block from 1 up to the periods, a baseline with the shape of the values. `Interval` is an answer |
 | `Invalid` | Any text |
 
@@ -246,19 +246,20 @@ and fewer refusals than here give status 1. "Faults" are the numbers above.
 <!-- counts -->
 | Function | What it takes | Tries | Refused | Faults |
 |---|---|---:|---:|---|
+| `choose` | As `combine` | 566 | 126 |  |
 | `combine` | Models of one shape, the truth of the same series in the same order, a label per series, any number | 568 | 128 | 2 |
-| `FrozenBestPerStratum.fit_origins` | A calibration that holds the validation, a decision after it | 76 | 19 |  |
-| `FrozenBestPerStratum.select` | As `combine`, and forecasts at every origin of the validation | 96 | 27 |  |
+| `stratum_rows` | A label per series, any number | 47 | 0 |  |
+| `FrozenBestPerStratum.fit_origins` | Origins in strict order, a calibration that holds the validation, a decision after it | 79 | 22 |  |
 | `Bounds.all` | Bounds with all their cells, not checked | 55 | 0 | 7 |
 | `Bounds.coverage` | The same | 55 | 0 | 7 |
 | `Bounds.last` | The same, and a node below the count | 58 | 3 | 7 |
 | `Bounds.loss` | The same. Without a level per bound, it is NaN | 55 | 0 | 7 |
 | `Bounds.of` | The same, and a node below the count | 58 | 3 | 7 |
 | `Bounds.unbounded` | The same | 55 | 0 | 7 |
-| `Scores.quantile` | Any level. NaN gives no bound | 223 | 95 |  |
+| `Scores.quantile` | Any level. NaN gives no bound | 225 | 97 |  |
 | `pinball` | Any numbers, and a level in (0, 1) | 74 | 9 |  |
 | `pinball_loss` | A bound per truth, a level in (0, 1) | 82 | 17 |  |
-| `replay` | Forecasts and truth of the same nodes, a level in (0, 1), a score and a law that fit the method, maybe a seed | 2606 | 1018 | 3, 5 |
+| `replay` | Forecasts and truth of the same nodes, a level in (0, 1), a score and a law that fit the method, maybe a seed | 2636 | 1048 | 3, 5 |
 | `CalibratorStepper.finish` | Nothing | 2488 | 1065 | 3, 5 |
 | `CalibratorStepper.new` | See `TargetForecasts`, a level in (0, 1), a method with steps, maybe a seed and a law | 2213 | 1010 | 5 |
 | `CalibratorStepper.record` | An origin and a column inside the forecasts, a score and a flag per node | 2488 | 1120 | 3, 5 |
@@ -313,29 +314,29 @@ and fewer refusals than here give status 1. "Faults" are the numbers above.
 | `Table.columns` | Nothing | 1 | 0 |  |
 | `Table.from_rows` | A column, and whole rows | 62 | 8 |  |
 | `Table.rows` | Nothing | 1 | 0 |  |
-| `rollout_closed_loop` | As `replay`, a state and a demand of the same series, a policy, and a method with steps | 2193 | 1080 | 5, 8 |
+| `rollout_closed_loop` | As `replay`, a state and a demand of the same series, a policy, and a method with steps | 2201 | 1088 | 5, 8 |
 | `InventoryState.count` | Nothing | 72 | 18 |  |
 | `InventoryState.in_transit` | Nothing | 72 | 18 |  |
 | `InventoryState.new` | Finite units from 0, one per series, and as many slots for each one | 72 | 18 |  |
 | `InventoryState.on_hand` | Nothing | 72 | 18 |  |
-| `UnitCosts.critical_ratio` | Finite costs above 0 | 63 | 10 | 9 |
+| `UnitCosts.critical_ratio` | Finite costs above 0, a policy with a review from 1 | 70 | 11 | 9 |
 | `Outlook.step` | A node and a step of the forecasts, not checked | 76 | 13 | 5, 6, 7 |
-| `PolicyStepper.new` | Point forecasts, bounds of the same nodes and origins, decisions among these origins | 204 | 41 | 5, 7 |
-| `RolloutResult.capped_fraction` | Nothing | 121 | 43 | 8 |
-| `RolloutResult.cost_from` | Any period | 127 | 43 | 8 |
-| `RolloutResult.total_cost` | Nothing | 121 | 43 | 8 |
-| `RolloutResult.total_holding_cost` | Nothing | 121 | 43 | 8 |
-| `RolloutResult.total_shortage_cost` | Nothing | 121 | 43 | 8 |
-| `rollout` | A finite demand per series and period, finite costs from 0, a finite order from 0 per series | 461 | 191 | 5, 7, 8 |
-| `Timeline.calibration` | Nothing | 170 | 45 | 5 |
-| `Timeline.decisions` | Nothing | 170 | 45 | 5 |
-| `Timeline.ending_at` | A last period inside the calendar with room for the orders before it, then as `new` | 85 | 25 |  |
-| `Timeline.horizon` | Nothing | 170 | 45 | 5 |
-| `Timeline.new` | See `Timeline` | 85 | 20 | 5 |
-| `Timeline.origins` | Nothing | 170 | 45 | 5 |
-| `Timeline.scored` | Nothing | 170 | 45 | 5 |
-| `Timeline.settled` | Nothing | 170 | 45 | 5 |
-| `Timeline.settlements` | Nothing | 170 | 45 | 5 |
+| `PolicyStepper.new` | Point forecasts, bounds of the same nodes and origins, a decision per review among these origins | 204 | 42 | 5, 7 |
+| `RolloutResult.capped_fraction` | Nothing | 128 | 44 | 8 |
+| `RolloutResult.cost_from` | Any period | 134 | 44 | 8 |
+| `RolloutResult.total_cost` | Nothing | 128 | 44 | 8 |
+| `RolloutResult.total_holding_cost` | Nothing | 128 | 44 | 8 |
+| `RolloutResult.total_shortage_cost` | Nothing | 128 | 44 | 8 |
+| `rollout` | A finite demand per series and period, finite costs from 0, a finite order from 0 per series | 470 | 192 | 5, 7, 8 |
+| `Timeline.calibration` | Nothing | 168 | 47 |  |
+| `Timeline.decisions` | Nothing | 168 | 47 |  |
+| `Timeline.ending_at` | A last period inside the calendar with room for the orders before it, then as `new` | 84 | 25 |  |
+| `Timeline.horizon` | Nothing | 168 | 47 |  |
+| `Timeline.new` | See `Timeline` | 84 | 22 |  |
+| `Timeline.origins` | Nothing | 168 | 47 |  |
+| `Timeline.scored` | Nothing | 168 | 47 |  |
+| `Timeline.settled` | Nothing | 168 | 47 |  |
+| `Timeline.settlements` | Nothing | 168 | 47 |  |
 | `Projection.reconcile` | Finite point forecasts of every node in the order of the tree. `BottomUp` also takes the series alone, and missing ones | 386 | 88 |  |
 | `Projection.reconcile_errors` | Errors of every node in the order of the tree. `BottomUp` also takes those of the series alone | 386 | 39 |  |
 | `fit_reconciler` | A tree, and a history or a variance of every node | 298 | 22 | 4 |

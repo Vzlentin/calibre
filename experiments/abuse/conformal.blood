@@ -247,7 +247,7 @@ priv fn replayed<S, M: calibre.Calibrator<S>>(d: Dial, m: M, run: Run, nature: N
     let count = p.count()
     let score = score_of(d, usual_score(run.kind))
     let f = inputs_of(d, score, p.series())?
-    let label = d.turn("target", ["span", "shifted", "reversed", "first-0", "past", "max", "columns-0", "columns-max", "spans", "spans-short", "spans-uneven"])
+    let label = d.turn("target", ["span", "shifted", "reversed", "first-0", "past", "max", "columns-0", "columns-max", "stride-0", "stride-max", "spans", "spans-short", "spans-uneven"])
     let first: Vec<u64> = [1 for _ in 0..count]
     let last: Vec<u64> = [if label == "spans-uneven" { 1 + i } else { 1 } for i in 0..count]
     if label == "spans-short" { last.clear() }
@@ -260,6 +260,8 @@ priv fn replayed<S, M: calibre.Calibrator<S>>(d: Dial, m: M, run: Run, nature: N
         "max" => .Span { first: std.u64.MAX, last: std.u64.MAX }
         "columns-0" => .Span { first: 1, last: 1, columns: 0 }
         "columns-max" => .Span { first: 1, last: 1, columns: std.u64.MAX }
+        "stride-0" => .Span { first: 1, last: 1, stride: 0 }
+        "stride-max" => .Span { first: 1, last: 1, columns: 2, stride: std.u64.MAX }
         "spans" | "spans-short" | "spans-uneven" => .Spans { first, last }
         _ => .Step
     }

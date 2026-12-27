@@ -91,22 +91,17 @@ only serve the calibration.
 
 1. **The covariates take 2.7 GB**, the largest block of the program. `Calendar.with_covariates` wants a value for each covariate, node and day. Five of the
    eight are attributes that never change, and the event is the same for every node.
-2. **There is no weekly order on daily sales**. `Timeline` refuses a review other than 1, so I place the origins by hand. `PolicyStepper.new` takes a range of
-   consecutive origins, so I wrote an `OrderStepper` that calls `Policy.order` on one day of each week and orders 0 on the other six.
-3. **`FrozenBestPerStratum` needs an origin on each day of its validation**. With weekly origins I had to take `BestPerStratum`, which does not say what it
-   chose. I compare the forecasts to find out.
-4. **`rollout` charges the stock of each day**. I add up the cost of the week ends myself, so `total_cost` and `cost_from` are of no use here.
-5. **`one_step_errors` only has the error of the next day**, and `MinTShrink` refuses errors of more than one step. With weekly origins, it learns from the
+2. **`one_step_errors` only has the error of the next day**, and `MinTShrink` refuses errors of more than one step. With weekly origins, it learns from the
    errors of Mondays, and the orders cover whole weeks two weeks later.
-6. **New items stop the reconciler**. 554 series have their first sale after the first origin. The trees give NaN for them, and `reconcile` refuses NaN, so I
+3. **New items stop the reconciler**. 554 series have their first sale after the first origin. The trees give NaN for them, and `reconcile` refuses NaN, so I
    put 0 there. `Forecasts` are read-only, so that takes a copy of all of them.
-7. **Small fits get slower with more threads on a busy machine**. On 300 series and 100 trees, with a load between 40 and 60, the fits took 11 s with one thread and
+4. **Small fits get slower with more threads on a busy machine**. On 300 series and 100 trees, with a load between 40 and 60, the fits took 11 s with one thread and
    35 s with 18. Each split is a parallel pass that waits for its last thread.
-8. **A rule without a conformal method fills a `Bounds` by hand**. `Policy.order` wants one, and the library only makes one with a conformal method. The
+5. **A rule without a conformal method fills a `Bounds` by hand**. `Policy.order` wants one, and the library only makes one with a conformal method. The
    plain rule only has a stock to reach, but it needs all five fields of each node, although an order reads only the upper one.
-9. **A `Panel` does not give the row of one series**. It has all the values and the first day of each series, but not where each row starts. The plain rule, the
+6. **A `Panel` does not give the row of one series**. It has all the values and the first day of each series, but not where each row starts. The plain rule, the
    opening stock and the count of stockouts read the table of the sales file instead.
-10. **The sales reader of [`m5/`](../../m5) is private**, so [`files.blood`](files.blood) has its own.
+7. **The sales reader of [`m5/`](../../m5) is private**, so [`files.blood`](files.blood) has its own.
 
 None of these is a wrong result.
 

@@ -1,0 +1,66 @@
+namespace weekly
+
+const PRODUCTS: u64 = 2
+const DAYS: u64 = 7
+/// The sales start on a Monday. After the last whole week, the units ordered on the last Monday are sold during `LEAD_TIME` days.
+const LENGTH: u64 = 40 * DAYS + LEAD_TIME
+
+/// Units of each product on each day, more at the weekend. Those after the day `cut` are other ones.
+priv fn sales_up_to(cut: u64) -> calibre.Panel fails { calibre.Invalid } {
+    let random = std.rand.seeded(6)
+    let sold: Vec<f32> = []
+    for s in 0..PRODUCTS {
+        for day in 0..LENGTH {
+            let units = 5 + 4 * s + (if day % DAYS >= 5 { 6 } else { 0 }) + random.below(8)
+            sold.push((if day > cut { 2 * units + 3 } else { units }).to_f32())
+        }
+    }
+    calibre.Panel.complete(["p$s" for s in 0..PRODUCTS], move sold)?
+}
+
+/// A week of units, and nothing on its way.
+priv fn opening() -> calibre.InventoryState fails { calibre.Invalid } {
+    calibre.InventoryState.new(Vec.filled<f32>(PRODUCTS, 70.0), Vec.filled<f32>(PRODUCTS * LEAD_TIME, 0.0))?
+}
+
+test "the shop sells each day and orders each Monday" {
+    provide { std.tasks.PoolTasks } {
+        let sales = sales_up_to(LENGTH)?
+        let r = backtest(sales, opening()?)?
+        let first = LENGTH - r.periods
+        assert first % DAYS == 0
+        assert r.count == PRODUCTS && r.decisions > 1 && r.periods == LEAD_TIME + r.decisions * DAYS
+        for s in 0..PRODUCTS {
+            for day in 0..r.periods {
+                let at = s * r.periods + day
+                assert (r.orders[at] > 0.0) == (day % DAYS == 0 && day / DAYS < r.decisions)
+                assert r.sales[at] + r.missed[at] == sales.data()[s * LENGTH + first + day]
+            }
+        }
+    }
+}
+
+test "an order reads no sale from its Monday on" {
+    provide { std.tasks.PoolTasks } {
+        let whole = backtest(sales_up_to(LENGTH)?, opening()?)?
+        let first = LENGTH - whole.periods
+        let moved = false
+        for week in 0..whole.decisions {
+            // The sales up to Sunday are the same.
+            let other = backtest(sales_up_to(first + week * DAYS - 1)?, opening()?)?
+            for i in 0..whole.orders.len() {
+                if other.orders[i] == whole.orders[i] { continue }
+                if i % whole.periods <= week * DAYS { std.test.fail_msg("the order of the day ${i % whole.periods} reads a sale of the week $week") }
+                moved = true
+            }
+        }
+        assert moved
+    }
+}
+
+test "the program prints its result" {
+    provide { std.sys.Stdio.Capture } {
+        main()?
+        assert !std.sys.Stdio.Capture.stdout_text()?.trim().is_empty()
+    }
+}

@@ -132,7 +132,7 @@ priv fn check_last_target(f: Forecasts) fails { Invalid } {
     if f.horizon > std.u64.MAX - last { fail Invalid { reason: "the origin $last is too large for a horizon of ${f.horizon}: count the periods from a later start" } }
 }
 
-/// Add the forecasts of later origins, for the same series. A live run adds one origin per period.
+/// Add the forecasts of later origins, for the same series. A live run adds one origin at a time.
 ///
 /// When a series comes or goes, call `forecast` again from the past origins, with the series of now. A model that
 /// forecasts each series alone gives the other series the same forecasts as before.
@@ -157,16 +157,29 @@ pub fn Forecasts.append(mut f: Forecasts, later: Forecasts) fails { Invalid } {
     f.origins.append_copy(later.origins)
 }
 
-/// The forecasts of the origins number `from..to`.
-priv fn origins_of(f: Forecasts, from: u64, to: u64) -> Forecasts {
+/// The forecasts of the origins at these increasing `places`.
+priv fn origins_of(f: Forecasts, places: [u64]) -> Forecasts {
     let depth = depth_of(f.quantiles)
     let row = f.origins.len() * depth
-    let kept = (to - from) * depth
+    let kept = places.len() * depth
     let points = Vec.filled<f32>(f.count * f.horizon * kept, 0.0)
     for i in 0..f.count * f.horizon {
-        let _ = std.slice.copy_from(mut points.slice_mut(i * kept, (i + 1) * kept), f.points.view_of()[i * row + from * depth..i * row + to * depth])
+        copy_places(mut points.slice_mut(i * kept, (i + 1) * kept), f.points.view_of()[i * row..(i + 1) * row], places, depth)
     }
-    Forecasts { series: f.series.clone(), points: move points, count: f.count, horizon: f.horizon, origins: f.origins.view_of()[from..to].to_vec(), quantiles: f.quantiles.clone() }
+    Forecasts { series: f.series.clone(), points: move points, count: f.count, horizon: f.horizon, origins: [f.origins[o] for o in places], quantiles: f.quantiles.clone() }
+}
+
+/// Copy the `depth` values of each origin at these increasing `places` of a row.
+priv fn copy_places(mut out: [f32], row: [f32], places: [u64], depth: u64) {
+    let n = places.len()
+    if n > 0 && places[n - 1] - places[0] == n - 1 {
+        // The places follow each other, so one copy takes them all.
+        let _ = std.slice.copy_from(mut out, row[places[0] * depth..(places[n - 1] + 1) * depth])
+        return
+    }
+    for k in 0..n {
+        for q in 0..depth { out[k * depth + q] = row[places[k] * depth + q] }
+    }
 }
 
 /// What `to_bytes` writes. `Forecasts` has no `bind.Pack` of its own: any package could then unpack one unchecked.
@@ -276,8 +289,11 @@ priv fn find_origins(f: Forecasts, origins: [u64]) -> Vec<u64> fails { Invalid }
     out
 }
 
-/// Errors `[S, H, O]` of the model that each series takes, on the origins of all these models. `selected` comes from
-/// `FrozenBestPerStratum.select`.
+/// Errors `[S, H, O]` of the model that each series takes, on the origins of all these models. `selected` has the model of each
+/// series. A `FrozenBestPerStratum` has one for all of its `H * O` forecasts:
+///
+///     let chosen = choose(models, frozen, truth, strata)?
+///     selected_errors(errors, [chosen[k * horizon * origins.len()] for k in stratum_rows(strata)])?
 ///
 /// `errors` has one entry per model, for the same series and steps. A series without a model has no known error. The result is `.None` when
 /// a selected model has no errors.

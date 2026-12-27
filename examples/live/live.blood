@@ -27,7 +27,7 @@ pub fn order_week(folder: str) needs { std.sys.Fs, std.tasks.Tasks } fails { std
 
     // The new sales say how wrong the forecasts were, and that gives the bounds of this week.
     let policy = calibre.ProjectedOrderUpTo { lead_time: LEAD_TIME, round_orders: true }
-    let bounds = calibre.replay(made, calibre.ConformalPid {}, sales, target: policy.target(), level: [COSTS.critical_ratio()?])?
+    let bounds = calibre.replay(made, calibre.ConformalPid {}, sales, target: policy.target(), level: [COSTS.critical_ratio(policy)?])?
     let placed = policy.order(made, bounds, last_week, stock)?
 
     write_orders("$folder/orders.csv", sales.series(), placed.orders, bounds)?

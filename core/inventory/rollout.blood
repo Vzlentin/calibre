@@ -1,17 +1,20 @@
 namespace calibre
 
-/// Where the orders of a rollout come from, one period at a time.
+/// Where the orders of a rollout come from, one order at a time.
 ///
-/// To add one, write `step` and `order_steps`, and `record` when the orders learn from the sales. It never gets the
-/// demand, because a stockout hides the lost sales.
+/// To add one, write `step` and `order_steps`, `review` when it does not order in each period, and `record` when the orders
+/// learn from the sales. It never gets the demand, because a stockout hides the lost sales.
 pub trait OrderStepper {
-    /// The orders of period number `t`, from the stock before its demand.
+    /// Periods from an order to the next one. The first order is in the period 0.
+    fn review(s: Self) -> u64 { 1 }
+
+    /// The orders of period number `t`, a multiple of the review, from the stock before its demand.
     fn step(mut s: Self, t: u64, state: InventoryState) -> OrderResult fails { Invalid }
 
     /// The sales `[S]` of period number `t` and the stock after them, also in a period that does not order.
     fn record(mut s: Self, t: u64, sales: [f32], state: InventoryState) -> () fails { Invalid } {}
 
-    /// Number of periods that order, from the first one.
+    /// Number of orders.
     fn order_steps(s: Self) -> u64
 }
 
@@ -21,18 +24,25 @@ pub struct PolicyStepper<P> {
     priv plan: Plan
 }
 
-/// Each origin of `decisions` orders, one per period. The first nodes of the forecasts are the series of the stock.
+/// The first origin of `decisions` orders, then one origin per review of the policy. The forecasts can have other origins
+/// between them. Their first nodes are the series of the stock.
 ///
 /// `decisions` are periods of the calendar, not positions in the forecasts. The order of the origin `t` comes before the
 /// demand of the period `t + 1`.
 pub fn PolicyStepper.new<P: Policy>(move policy: P, forecasts: Forecasts, bounds: Bounds, decisions: std.Range) -> PolicyStepper<P> fails { Invalid } {
-    PolicyStepper { policy: move policy, plan: plan_of(forecasts, bounds, decisions)? }
+    let review = policy.review()
+    check_review(review)?
+    let orders = orders_in(std.u64.saturating_sub(decisions.end, decisions.cur), review)
+    PolicyStepper { policy: move policy, plan: plan_of(forecasts, bounds, [decisions.cur + k * review for k in 0..orders])? }
 }
 
 impl<P: Policy> OrderStepper for PolicyStepper<P> {
+    fn review(s: Self) -> u64 { s.policy.review() }
+
     fn step(mut s: Self, t: u64, state: InventoryState) -> OrderResult fails { Invalid } {
-        if t >= s.order_steps() { fail Invalid { reason: "each period that orders needs an origin" } }
-        let now = outlook_at(s.plan, t)
+        let review = s.review()
+        if t % review != 0 || t / review >= s.order_steps() { fail Invalid { reason: "each period that orders needs an origin" } }
+        let now = outlook_at(s.plan, t / review)
         check_state(state, s.policy.lead_time(), now)?
         s.policy.act(now, state)?
     }
@@ -46,8 +56,9 @@ pub struct RolloutResult {
     pub count: u64
     /// Number of periods `T`.
     pub periods: u64
-    /// Periods that ordered, from the first one. The orders after them are 0.
+    /// Number of orders, one per review from the first period on.
     pub decisions: u64
+    /// 0 in a period without an order.
     pub orders: Vec<f32>
     /// True where an order does not follow its bound, as in `OrderResult`.
     pub capped: Vec<bool>
@@ -57,6 +68,7 @@ pub struct RolloutResult {
     pub missed: Vec<f32>
     /// Stock at the end of each period.
     pub end_inventory: Vec<f32>
+    /// 0 in a period where the stock does not count, as `UnitCosts` says.
     pub holding_cost: Vec<f32>
     pub shortage_cost: Vec<f32>
     pub final_state: InventoryState
@@ -92,7 +104,7 @@ pub fn RolloutResult.cost_from(r: RolloutResult, start: u64) -> f64 { r.sum_cost
 /// Holding plus shortage cost of all the series and periods.
 pub fn RolloutResult.total_cost(r: RolloutResult) -> f64 { r.cost_from(0) }
 
-/// Order, sell and pay in each period of `demand [S, T]`, from the stock `initial`.
+/// Sell in each period of `demand [S, T]` and order once per review, from the stock `initial`.
 ///
 ///     let orders = calibre.PolicyStepper.new(move policy, forecasts, bounds, timeline.decisions())?
 ///     let result = calibre.rollout(stock, mut orders, sales.values(timeline.settled())?, costs)?
@@ -100,14 +112,23 @@ pub fn RolloutResult.total_cost(r: RolloutResult) -> f64 { r.cost_from(0) }
 /// The demand starts one period after the first decision, as `Timeline.settled` does. With the same start, an order
 /// already knows the sales of its own period, and nothing here can see it.
 ///
+/// The orders are in the periods 0, `review`, 2 * `review` and so on, each one before the sales of its period. After the last
+/// order, the stock goes on to sell up to the end of the demand.
+///
+/// Every lost sale costs. The stock costs at the end of each period, or with `holding_each: .Review` only at the end of each
+/// review, in the period before the next order. The reviews go on after the last order. A last review that the demand cuts
+/// short has no end, so its stock costs nothing then.
+///
 /// A demand below 0 is valid: it adds stock.
 pub fn rollout<O: OrderStepper>(initial: InventoryState, mut orders: O, demand: [f32], costs: UnitCosts) -> RolloutResult fails { Invalid } {
     let n = initial.count()
     if demand.len() % n != 0 { fail Invalid { reason: "the demand needs one value per series and period" } }
     if !all_finite(demand) { fail Invalid { reason: "the demand must be finite" } }
     if !all_units([costs.holding.to_f32(), costs.shortage.to_f32()]) { fail Invalid { reason: "the unit costs must be finite and at least 0" } }
+    let review = orders.review()
+    check_review(review)?
     let periods = demand.len() / n
-    let decisions = std.num.min(orders.order_steps(), periods)
+    let decisions = std.num.min(orders.order_steps(), orders_in(periods, review))
     let size = n * periods
     let out = RolloutResult {
         count: n
@@ -124,21 +145,21 @@ pub fn rollout<O: OrderStepper>(initial: InventoryState, mut orders: O, demand: 
         final_state: initial.clone()
     }
     for t in 0..periods {
-        let placed = if t < decisions {
+        let placed = if t % review == 0 && t / review < decisions {
             orders.step(t, out.final_state)?
         } else {
             OrderResult { orders: Vec.filled<f32>(n, 0.0), capped: Vec.filled<bool>(n, false) }
         }
         check_orders(placed, n)?
-        settle(mut out, t, placed, demand, costs)
+        settle(mut out, t, placed, demand, costs, costs.holding_each is .Period || (t + 1) % review == 0)
         orders.record(t, [out.sales[s * periods + t] for s in 0..n], out.final_state)?
     }
     out
 }
 
 /// Settle period `t` with lost sales: receive slot 0, sell, then put the orders in transit. Without a lead time, the
-/// orders arrive before the sales.
-priv fn settle(mut r: RolloutResult, t: u64, placed: OrderResult, demand: [f32], costs: UnitCosts) {
+/// orders arrive before the sales. The stock costs when it `counts`.
+priv fn settle(mut r: RolloutResult, t: u64, placed: OrderResult, demand: [f32], costs: UnitCosts, counts: bool) {
     let lead = r.final_state.lead_time
     for s in 0..r.count {
         let at = s * r.periods + t
@@ -159,7 +180,7 @@ priv fn settle(mut r: RolloutResult, t: u64, placed: OrderResult, demand: [f32],
         r.sales[at] = sold
         r.missed[at] = lost
         r.end_inventory[at] = left
-        r.holding_cost[at] = left * costs.holding.to_f32()
+        if counts { r.holding_cost[at] = left * costs.holding.to_f32() }
         r.shortage_cost[at] = lost * costs.shortage.to_f32()
     }
 }

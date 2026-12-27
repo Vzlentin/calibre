@@ -76,14 +76,12 @@ pub struct Row {
 pub struct Report { pub series: u64, pub nodes: u64, pub order_days: Vec<u64>, pub stages: Vec<Stage>, pub silence: Silence, pub rows: Vec<Row> }
 
 /// Holding and shortage cost of each series, in the weeks that the orders drive.
-///
-/// The library charges the stock of each day. As in VN2, only that of the last day of a week counts.
 priv fn costs_of(r: calibre.RolloutResult) -> (Vec<f32>, Vec<f32>) {
     let holding: Vec<f32> = Vec.filled<f32>(r.count, 0.0)
     let shortage: Vec<f32> = Vec.filled<f32>(r.count, 0.0)
     for s in 0..r.count {
         for day in LEAD_TIME..r.periods {
-            if (day - LEAD_TIME) % REVIEW == REVIEW - 1 { holding[s] += r.holding_cost[s * r.periods + day] }
+            holding[s] += r.holding_cost[s * r.periods + day]
             shortage[s] += r.shortage_cost[s * r.periods + day]
         }
     }

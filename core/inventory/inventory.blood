@@ -1,16 +1,35 @@
 namespace calibre
 
-/// Cost of a unit in stock at the end of a period, and of a unit of lost sales.
+/// Cost of a unit in stock, and of a unit of lost sales.
+///
+/// A lost sale costs `shortage` in its period. A unit in stock costs `holding` each time that the stock counts: at the end of
+/// each period, or once per review.
 @derive(Copy)
 pub struct UnitCosts {
     pub holding: f64
     pub shortage: f64
+    pub holding_each: HoldingEach = .Period
+}
+
+/// When the stock counts.
+@derive(Copy, Eq)
+pub enum HoldingEach {
+    /// At the end of each period.
+    Period,
+    /// At the end of the last period before the next order. The reviews go on after the last order.
+    Review,
 }
 
 /// Service level `shortage / (holding + shortage)` that balances the two costs. It is the level to give to `replay`.
-pub fn UnitCosts.critical_ratio(c: UnitCosts) -> f64 fails { Invalid } {
-    if !is_positive(c.holding) || !is_positive(c.shortage) { fail Invalid { reason: "the unit costs of a ratio must be finite and above 0" } }
-    c.shortage / (c.holding + c.shortage)
+///
+/// Here `holding` is the cost of a unit that stays from one order of the policy to the next. When the stock counts at the end of
+/// each period, that unit pays once for each period of the review.
+pub fn UnitCosts.critical_ratio<P: Policy>(c: UnitCosts, policy: P) -> f64 fails { Invalid } {
+    let review = policy.review()
+    check_review(review)?
+    let holding = if c.holding_each is .Period { review.to_f64() * c.holding } else { c.holding }
+    if !is_positive(holding) || !is_positive(c.shortage) { fail Invalid { reason: "the unit costs of a ratio must be finite and above 0" } }
+    c.shortage / (holding + c.shortage)
 }
 
 /// Stock and units in transit of `S` series, before the next period settles.

@@ -11,7 +11,7 @@ priv const ORDERS: u64 = 8
 priv const CALIBRATION: u64 = 52
 
 /// Cost of a unit in stock at the end of a week, and of a unit of lost sales.
-priv const COSTS: calibre.UnitCosts = calibre.UnitCosts { holding: 0.2, shortage: 1.0 }
+priv const COSTS: calibre.UnitCosts = calibre.UnitCosts { holding: 0.2, shortage: 1.0, holding_each: .Review }
 
 /// Days of each window average.
 priv const WINDOWS: [u64; 2] = [28, 91]
@@ -28,6 +28,9 @@ priv const FIT_DAYS: u64 = 400
 
 /// The ten aggregate levels of M5, as positions in item, dept, cat, store, state.
 priv fn levels() -> Vec<Vec<u64>> { [[4], [3], [2], [1], [4, 2], [4, 1], [3, 2], [3, 1], [0], [0, 4]] }
+
+/// The policy of the library: each order covers one week.
+priv fn weekly_policy() -> calibre.ProjectedOrderUpTo { calibre.ProjectedOrderUpTo { lead_time: LEAD_TIME, review: REVIEW, round_orders: true } }
 
 /// What a setup orders with: a policy, and the forecasts and the bounds that it reads.
 ///
@@ -57,9 +60,10 @@ priv fn run(folder: str) -> Study needs { std.sys.Fs, std.tasks.Tasks } fails { 
     clock.lap("sum the levels")
 
     // The week that the last order covers is the last one of the file.
-    if sales.days < (CALIBRATION + ORDERS) * REVIEW + LEAD_TIME + 1 { fail calibre.Invalid { reason: "the sales are too short" } }
-    let last = sales.days - 1 - HORIZON
-    let origins = [last - (CALIBRATION + ORDERS - 1 - o) * REVIEW for o in 0..CALIBRATION + ORDERS]
+    // The timeline adds the origins whose horizon is not over at the first order.
+    let line = calibre.Timeline.ending_at(sales.days, sales.days - 1, weekly_policy(), orders: ORDERS, calibration_origins: CALIBRATION - HORIZON / REVIEW)?
+    let origins = line.origins()
+    if origins.len() < CALIBRATION + ORDERS { fail calibre.Invalid { reason: "the sales are too short" } }
     let order_days = origins.view_of()[CALIBRATION..].to_vec()
     let first = order_days[0]
 
@@ -81,8 +85,8 @@ priv fn run(folder: str) -> Study needs { std.sys.Fs, std.tasks.Tasks } fails { 
     models.push(move trees)
     plans.push(plan_library("averages and trees", models, tree, truth, mut clock)?)
 
-    let results: Vec<Settled> = [settle(move plain, first, state, demand)?]
-    for plan in move plans { results.push(settle(move plan, first, state, demand)?) }
+    let results: Vec<Settled> = [settle(move plain, line.decisions(), state, demand)?]
+    for plan in move plans { results.push(settle(move plan, line.decisions(), state, demand)?) }
     clock.lap("order and settle")
     Study { series: sales.series.clone(), nodes: tree.count(), order_days: move order_days, stages: move clock.stages, silence: silence_of(sales, first + 1 + LEAD_TIME), results: move results }
 }
@@ -181,10 +185,11 @@ priv fn plan_rule(sales: Sales, starts: [u64], origins: [u64]) -> Plan<calibre.O
 /// The library from the forecasts of every node to the bounds of the series.
 priv fn plan_library(setup: str, models: [calibre.Forecasts], tree: calibre.Hierarchy, truth: calibre.Panel, mut clock: Clock) -> Plan<calibre.ProjectedOrderUpTo> needs { std.tasks.Tasks } fails { calibre.Invalid } {
     // Each level takes the best model of each step so far. An order covers a sum of days, so the mean matters: the squared error finds it.
-    let chosen = calibre.combine(models, calibre.BestPerStratum { loss: .Rmse }, truth, tree.level())?
+    let best = calibre.BestPerStratum { loss: .Rmse }
+    let chosen = calibre.combine(models, best, truth, tree.level())?
+    let last_model = shares_of(calibre.choose(models, best, truth, tree.level())?, models.len() - 1)
     // The trees have no forecast for a series before its first sale.
     let mixed = calibre.Forecasts.new(chosen.series().to_vec(), [if x.is_nan() { 0.0 } else { x } for x in chosen.points()], HORIZON, chosen.origins().to_vec())?
-    let last_model = shares_of(mixed, models[models.len() - 1], tree.level())
     clock.lap("$setup: choose")
 
     // The forecast of each group is then the sum of the forecasts of its series.
@@ -193,24 +198,20 @@ priv fn plan_library(setup: str, models: [calibre.Forecasts], tree: calibre.Hier
     clock.lap("$setup: reconcile")
 
     // An upper bound on the demand of the week that each order covers.
-    let policy = calibre.ProjectedOrderUpTo { lead_time: LEAD_TIME, review: REVIEW, round_orders: true }
-    let bounds = calibre.replay(nodes, calibre.ConformalPid {}, truth, target: policy.target(), level: [COSTS.critical_ratio()?])?
+    let policy = weekly_policy()
+    let bounds = calibre.replay(nodes, calibre.ConformalPid {}, truth, target: policy.target(), level: [COSTS.critical_ratio(policy)?])?
     clock.lap("$setup: bound")
     Plan { setup: setup.clone(), policy: move policy, nodes: move nodes, bounds: move bounds, last_model: move last_model }
 }
 
-/// Share of the forecasts at the orders that are those of `model`, for each level. The nodes of a level share the choice, so
-/// its first node tells. `BestPerStratum` does not say what it chose.
-priv fn shares_of(mixed: calibre.Forecasts, model: calibre.Forecasts, level: [u32]) -> Vec<f64> {
+/// Share of the forecasts at the orders that are those of `model`, for each level, from the choices `[level, step, origin]`.
+priv fn shares_of(chosen: [Option<u64>], model: u64) -> Vec<f64> {
     let width = CALIBRATION + ORDERS
+    let size = HORIZON * width
     let out: Vec<f64> = []
-    for node in 0..level.len() {
-        if node > 0 && level[node] == level[node - 1] { continue }
+    for level in 0..chosen.len() / size {
         let same: u64 = 0
-        for step in 0..HORIZON {
-            let row = (node * HORIZON + step) * width
-            for i in row + CALIBRATION..row + width { same += if mixed.points()[i] == model.points()[i] { 1 } else { 0 } }
-        }
+        for i in 0..size { same += if i % width >= CALIBRATION && chosen[level * size + i] == .Some(model) { 1 } else { 0 } }
         out.push(same.to_f64() / (HORIZON * ORDERS).to_f64())
     }
     out
@@ -219,27 +220,8 @@ priv fn shares_of(mixed: calibre.Forecasts, model: calibre.Forecasts, level: [u3
 /// Days from the first order to the last day that an order covers.
 priv const SETTLED: u64 = LEAD_TIME + ORDERS * REVIEW
 
-/// A policy that orders on one day of each week, and 0 on the other days.
-priv struct Weekly<P> {
-    policy: P
-    nodes: calibre.Forecasts
-    bounds: calibre.Bounds
-    /// Day of the first order.
-    first: u64
-}
-
-impl<P: calibre.Policy> calibre.OrderStepper for Weekly<P> {
-    fn step(mut w: Self, t: u64, state: calibre.InventoryState) -> calibre.OrderResult fails { calibre.Invalid } {
-        let count = state.count()
-        if t % REVIEW != 0 { return calibre.OrderResult { orders: Vec.filled<f32>(count, 0.0), capped: Vec.filled<bool>(count, false) } }
-        w.policy.order(w.nodes, w.bounds, w.first + t, state)?
-    }
-
-    fn order_steps(w: Self) -> u64 { ORDERS * REVIEW }
-}
-
-/// Order each week on `plan` from the day `first` on, and settle each day after it.
-priv fn settle<P: calibre.Policy>(move plan: Plan<P>, first: u64, state: calibre.InventoryState, demand: [f32]) -> Settled fails { calibre.Invalid } {
+/// Order each week of `decisions` on `plan`, and settle each day after the first order.
+priv fn settle<P: calibre.Policy>(move plan: Plan<P>, decisions: std.Range, state: calibre.InventoryState, demand: [f32]) -> Settled fails { calibre.Invalid } {
     let Plan { setup, policy, nodes, bounds, last_model } = move plan
     // The days that the bound of an order covers, from 1 for the day after it.
     let .Span { first: from, last: to, .. } = policy.target() else { fail calibre.Invalid { reason: "a weekly order needs a bound on a sum of days" } }
@@ -254,7 +236,7 @@ priv fn settle<P: calibre.Policy>(move plan: Plan<P>, first: u64, state: calibre
             held += if sum <= upper[before + k].to_f64() { 1 } else { 0 }
         }
     }
-    let orders = Weekly { policy: move policy, nodes: move nodes, bounds: move bounds, first }
+    let orders = calibre.PolicyStepper.new(move policy, nodes, bounds, decisions)?
     let rollout = calibre.rollout(state, mut orders, demand, COSTS)?
     Settled { setup: move setup, covered: held.to_f64() / (state.count() * ORDERS).to_f64(), last_model: move last_model, rollout: move rollout }
 }

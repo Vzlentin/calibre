@@ -18,7 +18,7 @@ test "a truth in another order is refused, and never gives a series the numbers 
         refused(try calibre.combine(models, calibre.ExpWeights {}, turned, [0, 1]), want)
         refused(try calibre.combine(models, calibre.BestPerStratum {}, turned, [0, 1]), want)
         refused(try calibre.combine(models, frozen, turned, [0, 1]), want)
-        refused(try frozen.select(models, turned, [0, 1]), want)
+        refused(try calibre.choose(models, frozen, turned, [0, 1]), want)
         refused(try calibre.one_step_errors(f, turned, [0, 1, 2]), want)
     }
 }
@@ -55,7 +55,7 @@ test "the labels of the strata are any numbers, such as the ids of the shops" {
         assert calibre.combine(models, calibre.BestPerStratum {}, sales, ids)?.points() == calibre.combine(models, calibre.BestPerStratum {}, sales, [0, 1])?.points()
         assert calibre.combine(models, calibre.ExpWeights {}, sales, ids)?.points() == calibre.combine(models, calibre.ExpWeights {}, sales, [0, 1])?.points()
         assert calibre.combine(models, frozen, sales, ids)?.points() == [1.0, 1.0, 1.0, 90.0, 90.0, 90.0]
-        assert frozen.select(models, sales, ids)? == [.Some(0), .Some(0)]
+        assert calibre.choose(models, frozen, sales, ids)? == Vec.filled<Option<u64>>(6, .Some(0))
     }
 }
 
@@ -161,15 +161,15 @@ test "a missing origin is named, and so is an error without a truth" {
         let sales = lone([1.0, 2.0, 3.0, 4.0, 5.0, 6.0])?
         let f = brought(sales, 1, [1, 2, 4, 5], [2.0, 3.0, 5.0, 6.0])?
         refused(try calibre.one_step_errors(f, sales, [1, 3]), "the forecasts have no origin 3: forecast from it too")
-        refused(try calibre.combine([f.clone()], calibre.FrozenBestPerStratum { validation_end: 4, window: 2 }, sales, [0]), "the forecasts have no origin 3: forecast from it too")
         refused(try calibre.one_step_errors(f, sales, [4, 5]), "the error at the origin 5 needs the truth of the period 6, and the truth ends at the period 5: leave out that origin")
     }
 }
 
 test "a calibration that starts too late names both origins" {
     let set = calibre.FrozenBestPerStratum { validation_end: 20, window: 4 }
-    assert set.fit_origins(40, 16..20)? == [16, 17, 18, 19]
-    refused(try set.fit_origins(40, 17..20), "the validation starts at the origin 16 and the calibration at 17: raise calibration_origins, or lower window")
+    let origins: Vec<u64> = [o for o in 10..40u64]
+    assert set.fit_origins(origins, 16..20)? == [16, 17, 18, 19]
+    refused(try set.fit_origins(origins, 17..20), "the validation starts at the origin 16 and the calibration at 17: raise calibration_origins, or lower window")
 }
 
 // Reconcilers.

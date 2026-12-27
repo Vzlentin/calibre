@@ -20,10 +20,13 @@ priv fn state_fault(state: calibre.InventoryState) -> str {
 
 priv fn units(xs: [f32]) -> bool { xs.all({ x => x.is_finite() && x >= 0.0 }) }
 
-priv fn costs_of(d: Dial) -> calibre.UnitCosts needs { std.sys.Stdio } { calibre.UnitCosts { holding: d.real("holding", 0.2), shortage: d.real("shortage", 1.0) } }
+priv fn costs_of(d: Dial) -> calibre.UnitCosts needs { std.sys.Stdio } {
+    let each: calibre.HoldingEach = if d.turn("holding_each", ["Review"]) == "Review" { .Review } else { .Period }
+    calibre.UnitCosts { holding: d.real("holding", 0.2), shortage: d.real("shortage", 1.0), holding_each: each }
+}
 
 priv fn ratio(d: Dial) -> str needs { std.sys.Stdio } fails { calibre.Invalid } {
-    let level = costs_of(d).critical_ratio()?
+    let level = costs_of(d).critical_ratio(calibre.OrderUpTo { lead_time: 2, review: d.count("review", 1, 2) })?
     if level > 0.0 && level < 1.0 { "" } else { "a level that `replay` refuses" }
 }
 
@@ -58,9 +61,10 @@ impl calibre.Policy for Reading {
 
 /// Orders that a user can place, as this label says.
 @derive(Copy)
-priv struct Placing { label: view str, steps: u64 }
+priv struct Placing { label: view str, steps: u64, review: u64 }
 
 impl calibre.OrderStepper for Placing {
+    fn review(s: Self) -> u64 { s.review }
     fn step(mut s: Self, t: u64, state: calibre.InventoryState) -> calibre.OrderResult fails { calibre.Invalid } {
         let orders: Vec<f32> = [2.0, 2.0, 2.0]
         match s.label {
@@ -126,7 +130,7 @@ priv fn rolled(name: str, d: Dial) -> str needs { std.sys.Stdio, std.tasks.Tasks
     let r = match kind {
         "Placing" => {
             let label = d.turn("order", ["short", "nan", "inf", "-inf", "minus", "flags-short"])
-            let orders = Placing { label, steps: d.count("order_steps", 4, 6) }
+            let orders = Placing { label, steps: d.count("order_steps", 4, 6), review: d.count("review", 1, 2) }
             calibre.rollout(state, mut orders, demand, costs)?
         }
         "OrderUpTo" => {
@@ -199,11 +203,10 @@ priv fn line_of(name: str, d: Dial) -> str needs { std.sys.Stdio } fails { calib
     let periods = d.count("periods", PERIODS, PERIODS)
     let at = d.count("first", 25, PERIODS - 1)
     let orders = d.count("orders", 6, 15)
-    // The usual horizon follows a long lead time, so that the lead time is not refused for the horizon alone.
-    let is_default = d.flag("default-horizon", false)
-    let lead = std.num.min(d.count("lead_time", 2, 40), if is_default { std.u64.MAX } else { std.u64.MAX - 1 })
-    let policy = calibre.OrderUpTo { lead_time: lead, review: d.count("review", 1, 1) }
-    let horizon: Option<u64> = if is_default { .None } else { .Some(d.count("horizon", lead + 1, 40)) }
+    let policy = calibre.OrderUpTo { lead_time: d.count("lead_time", 2, 40), review: d.count("review", 1, 6) }
+    // The usual horizon follows a long lead time or review, so that neither is refused for the horizon alone.
+    let reach = std.u64.saturating_add(policy.lead_time, policy.review)
+    let horizon: Option<u64> = if d.flag("default-horizon", false) { .None } else { .Some(d.count("horizon", reach, 40)) }
     let options = calibre.TimelineOptions { orders, calibration_origins: d.count("calibration_origins", 10, 40), horizon }
     let from = match name {
         "Timeline.new" => "new"
@@ -211,13 +214,17 @@ priv fn line_of(name: str, d: Dial) -> str needs { std.sys.Stdio } fails { calib
         _ => d.choose("from", ["new", "ending_at"])
     }
     let t = if from == "new" { calibre.Timeline.new(periods, at, policy, options)? } else { calibre.Timeline.ending_at(periods, at, policy, options)? }
-    if policy.review != 1 { return "a timeline with a review that is not 1 is taken" }
+    if policy.review == 0 { return "a timeline with a review of 0 is taken" }
     if orders == 0 || options.calibration_origins == 0 { return "a timeline without an order or a calibration origin is taken" }
     if from == "new" && (at == 0 || at >= periods) { return "a timeline with a first order outside of the calendar, or in its first period, is taken" }
     if from == "ending_at" && at >= periods { return "a timeline with a last period after the calendar is taken" }
     if name == "Timeline.new" || name == "Timeline.ending_at" { return "" }
-    if name == "Timeline.horizon" { return if t.horizon() > lead { "" } else { "a timeline with a horizon that is not above the lead time is taken" } }
-    if name == "Timeline.origins" { return if t.origins().all({ o => o < periods }) { "" } else { "a position after the calendar" } }
+    if name == "Timeline.horizon" { return if t.horizon() >= reach { "" } else { "a timeline with a horizon that ends before the next arrival is taken" } }
+    if name == "Timeline.origins" {
+        let origins = t.origins()
+        for i in 1..origins.len() { if origins[i] - origins[i - 1] != policy.review { return "origins that are not one review apart" } }
+        return if origins[origins.len() - 1] < periods { "" } else { "a position after the calendar" }
+    }
     let found = match name {
         "Timeline.calibration" => t.calibration()
         "Timeline.decisions" => t.decisions()

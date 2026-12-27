@@ -37,9 +37,10 @@ pub enum Evidence {
     /// At each origin, those of the last `window` origins whose target is known, step by step. An origin without
     /// an error counts in the window and adds nothing to the loss.
     Known { window: u64 = std.u64.MAX, loss: ModelLoss = .Mae },
-    /// The first-step errors of the `window` origins before the period `end`, divided by the mean change of the series
-    /// from one period to the next. They judge every step and origin. `eligible` has a row for each label of `strata`,
-    /// from 0, with a flag for each model that the stratum can take. `.None` allows all of them.
+    /// The first-step errors of the last `window` origins whose next period is at or before `end`, divided by the mean
+    /// change of the series from one period to the next. They judge every step and origin. The origins can be more than 1
+    /// period apart. `eligible` has a row for each label of `strata`, from 0, with a flag for each model that the stratum
+    /// can take. `.None` allows all of them.
     Validation { end: u64, window: u64, eligible: Option<Vec<bool>> },
 }
 
@@ -50,25 +51,16 @@ pub enum Evidence {
 /// `strata` has the stratum of each series, as any number. The series of a stratum get the same weights. Combine before
 /// `reconcile`, so that each level can take its best model.
 pub fn combine<C: Combiner>(models: [Forecasts], combiner: C, truth: Panel, strata: [u32]) -> Forecasts needs { std.tasks.Tasks } fails { Invalid } {
-    combiner.check()?
-    check_models(models, truth, strata)?
-    let numbered = number_strata(strata)
-    // A validation judges every step and origin, so it has one cell per stratum.
-    let (losses, steady) = match combiner.evidence() {
-        .Known { window, loss } => (causal_losses(models, truth, numbered, window, loss, combiner.weighs_silent())?, false)
-        .Validation { end, window, eligible } => (validation_losses(models, truth, numbered, end, window, eligible)?, true)
-    }
+    let weights = weigh_models(models, combiner, truth, strata)?
     let m = models.len()
-    let weights = weigh_cells(combiner, losses, m)?
-    let groups = numbered.labels.len()
     let count = models[0].count()
     let horizon = models[0].horizon
     let n = models[0].origins.len()
     let points = Vec.filled<f32>(count * horizon * n, 0.0)
     std.tasks.par_for_chunks_mut(mut points, horizon * n) { s, mut out =>
-        let k = numbered.of[s]
+        let k = weights.of[s]
         let first = s * horizon * n
-        if steady {
+        if weights.steady {
             let own = weights.values.view_of()[k * m..(k + 1) * m]
             if weights.alone[k] < m {
                 let _ = std.slice.copy_from(mut out, block_of(models[weights.alone[k]], s))
@@ -78,7 +70,7 @@ pub fn combine<C: Combiner>(models: [Forecasts], combiner: C, truth: Panel, stra
             return
         }
         for h in 0..horizon {
-            let row = (h * groups + k) * n
+            let row = (h * weights.groups + k) * n
             for o in 0..n {
                 let at = first + h * n + o
                 let own = (row + o) * m
@@ -89,6 +81,46 @@ pub fn combine<C: Combiner>(models: [Forecasts], combiner: C, truth: Panel, stra
     }
     check_mixed(models, points)?
     Forecasts { series: models[0].series.clone(), points: move points, count, horizon, origins: models[0].origins.clone() }
+}
+
+/// The model `[K, H, O]` that `combine` takes alone, `.None` where it mixes the models or has no forecast.
+///
+/// It takes what `combine` takes, for any combiner. `stratum_rows` gives the row `k` of each series. The series of a stratum share
+/// the choice, also a series that the model does not forecast. A `FrozenBestPerStratum` has the same choice at every step and
+/// origin.
+pub fn choose<C: Combiner>(models: [Forecasts], combiner: C, truth: Panel, strata: [u32]) -> Vec<Option<u64>> needs { std.tasks.Tasks } fails { Invalid } {
+    let weights = weigh_models(models, combiner, truth, strata)?
+    let n = models[0].origins.len()
+    let out = Vec.with_capacity<Option<u64>>(weights.groups * models[0].horizon * n)
+    for k in 0..weights.groups {
+        for h in 0..models[0].horizon {
+            for o in 0..n {
+                let model = weights.alone[if weights.steady { k } else { (h * weights.groups + k) * n + o }]
+                out.push(if model < models.len() { .Some(model) } else { .None })
+            }
+        }
+    }
+    out
+}
+
+/// Row `[S]` of the stratum of each series in the answer of `choose`. The strata come in the order of their first series: the labels
+/// `[7, 7, 2, 7, 5]` give the rows `[0, 0, 1, 0, 2]`.
+pub fn stratum_rows(strata: [u32]) -> Vec<u64> {
+    let Strata { of, .. } = number_strata(strata)
+    of
+}
+
+/// The weights of the models in each cell.
+priv fn weigh_models<C: Combiner>(models: [Forecasts], combiner: C, truth: Panel, strata: [u32]) -> Weights needs { std.tasks.Tasks } fails { Invalid } {
+    combiner.check()?
+    check_models(models, truth, strata)?
+    let numbered = number_strata(strata)
+    let (losses, steady) = match combiner.evidence() {
+        .Known { window, loss } => (causal_losses(models, truth, numbered, window, loss, combiner.weighs_silent())?, false)
+        .Validation { end, window, eligible } => (validation_losses(models, truth, numbered, end, window, eligible)?, true)
+    }
+    let (values, alone) = weigh_cells(combiner, losses, models.len())?
+    Weights { values: move values, alone: move alone, groups: numbered.labels.len(), of: move numbered.of, steady }
 }
 
 /// Refuse an infinite forecast `[S, H, O]` that no model gave.
@@ -103,12 +135,17 @@ priv fn check_mixed(models: [Forecasts], points: [f32]) fails { Invalid } {
     }
 }
 
-/// What `Combiner.weigh` gives for each cell. A cell is a stratum, or a stratum at a step and an origin.
+/// What `Combiner.weigh` gives for each cell. The cells are `[H, K, O]`, or `[K]` when they are `steady`: a validation judges
+/// every step and origin.
 priv struct Weights {
     /// `[cells, M]`
     values: Vec<f64>
     /// Model that a cell takes alone, `M` when it takes a mean.
     alone: Vec<u64>
+    /// Number of strata `K`, and the stratum of each series.
+    groups: u64
+    of: Vec<u64>
+    steady: bool
 }
 
 /// Largest sum of the sizes of the weights of a cell. Below it, no weighted sum of `f32` forecasts overflows, and the half
@@ -122,8 +159,8 @@ priv fn check_weights(weights: [f64]) fails { Invalid } {
     if size > MOST_WEIGHT { fail Invalid { reason: "the weights of the models add up to $size, which is too large: scale them down" } }
 }
 
-/// The weights from losses `[M, cells]`.
-priv fn weigh_cells<C: Combiner>(combiner: C, losses: [f64], m: u64) -> Weights fails { Invalid } {
+/// `values` and `alone` of the `Weights`, from losses `[M, cells]`.
+priv fn weigh_cells<C: Combiner>(combiner: C, losses: [f64], m: u64) -> (Vec<f64>, Vec<u64>) fails { Invalid } {
     let cells = losses.len() / m
     let values = Vec.filled<f64>(cells * m, 0.0)
     let alone = Vec.with_capacity<u64>(cells)
@@ -138,7 +175,7 @@ priv fn weigh_cells<C: Combiner>(combiner: C, losses: [f64], m: u64) -> Weights 
         if at == m { check_weights(own)? }
         alone.push(at)
     }
-    Weights { values: move values, alone: move alone }
+    (move values, move alone)
 }
 
 /// Weighted mean of the finite forecasts number `at`, NaN without a weight.
@@ -286,8 +323,8 @@ priv fn causal_losses(models: [Forecasts], truth: Panel, strata: Strata, window:
 
 /// Losses `[M, K]` of a validation: the mean scaled error of the series of each stratum, NaN without one.
 priv fn validation_losses(models: [Forecasts], truth: Panel, strata: Strata, end: u64, window: u64, eligible: Option<Vec<bool>>) -> Vec<f64> needs { std.tasks.Tasks } fails { Invalid } {
-    let origins = validation_origins(end, window, truth.periods)?
-    let columns = find_origins(models[0], origins)?
+    if end >= truth.periods { fail Invalid { reason: "the validation ends at the period $end, and the truth ends at the period ${truth.periods - 1}: give an earlier end, or a longer truth" } }
+    let places = validation_places(models[0].origins, end, window)?
     let m = models.len()
     let groups = strata.labels.len()
     let allowed: Vec<bool> = match eligible {
@@ -298,7 +335,7 @@ priv fn validation_losses(models: [Forecasts], truth: Panel, strata: Strata, end
     let errors = Vec.filled<f64>(strata.of.len() * m, std.f64.NAN)
     std.tasks.par_for_chunks_mut(mut errors, m) { s, mut row =>
         let k = strata.of[s]
-        scaled_errors(models, truth, s, allowed.view_of()[k * m..(k + 1) * m], origins, columns, mut row)
+        scaled_errors(models, truth, s, allowed.view_of()[k * m..(k + 1) * m], end, places, mut row)
     }
     let losses = Vec.filled<f64>(m * groups, 0.0)
     let scored = Vec.filled<u64>(groups, 0)
@@ -329,28 +366,30 @@ priv fn eligible_models(flags: [bool], labels: [u32], m: u64) -> Vec<bool> fails
     out
 }
 
-/// The `window` origins whose next period ends at `end`, on a calendar of `periods`.
-priv fn validation_origins(end: u64, window: u64, periods: u64) -> Vec<u64> fails { Invalid } {
-    if window == 0 || end < window || end >= periods { fail Invalid { reason: "the validation needs a window of at least 1 origin inside the calendar" } }
-    [o for o in end - window..end]
+/// Places of the last `window` origins whose next period is at or before `end`.
+priv fn validation_places(origins: [u64], end: u64, window: u64) -> std.Range fails { Invalid } {
+    if window == 0 { fail Invalid { reason: "the validation needs a window of at least 1 origin" } }
+    let known = std.slice.partition_point(origins) { o => o < end }
+    if known < window { fail Invalid { reason: "the validation needs $window origins before the period $end, and the forecasts have $known: forecast from earlier origins, or lower window" } }
+    known - window..known
 }
 
-/// Mean absolute one-step error of each allowed model for a series, over its naive scale.
-priv fn scaled_errors(models: [Forecasts], truth: Panel, s: u64, allowed: [bool], origins: [u64], columns: [u64], mut out: [f64]) {
+/// Mean absolute one-step error of each allowed model for a series, over its naive scale up to the period `end`. The errors
+/// are those of the origins at `places`.
+priv fn scaled_errors(models: [Forecasts], truth: Panel, s: u64, allowed: [bool], end: u64, places: std.Range, mut out: [f64]) {
     let sums = Vec.filled<f64>(models.len(), 0.0)
     let count: u64 = 0
-    for i in 0..origins.len() {
-        let value = value_at(truth, s, origins[i] + 1).to_f64()
+    for o in places {
+        let value = value_at(truth, s, models[0].origins[o] + 1).to_f64()
         let known = !value.is_nan()
-        for m in 0..models.len() { known = known && (!allowed[m] || block_of(models[m], s)[columns[i]].is_finite()) }
+        for m in 0..models.len() { known = known && (!allowed[m] || block_of(models[m], s)[o].is_finite()) }
         if !known { continue }
         count += 1
         for m in 0..models.len() {
-            if allowed[m] { sums[m] += std.f64.abs(block_of(models[m], s)[columns[i]].to_f64() - value) }
+            if allowed[m] { sums[m] += std.f64.abs(block_of(models[m], s)[o].to_f64() - value) }
         }
     }
     if count == 0 { return }
-    let end = origins[origins.len() - 1] + 1
     let scale = naive_scale(row_of(truth, s)[0..visible_in(truth, s, end)])
     for m in 0..models.len() {
         if allowed[m] { out[m] = sums[m] / count.to_f64() / scale }

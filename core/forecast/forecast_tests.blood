@@ -68,10 +68,14 @@ test "the one-step errors need a forecast and a value for each origin" {
 
 test "the fit origins are those of the validation, inside the calibration" {
     let set = FrozenBestPerStratum { validation_end: 20, window: 4 }
-    assert set.fit_origins(40, 16..20)? == [16, 17, 18, 19]
-    assert (try set.fit_origins(40, 17..20)).is_err()
-    assert (try set.fit_origins(40, 16..19)).is_err()
-    assert (try set.fit_origins(20, 16..20)).is_err()
+    let origins: Vec<u64> = [o for o in 10..40u64]
+    assert set.fit_origins(origins, 16..20)? == [16, 17, 18, 19]
+    assert (try set.fit_origins(origins, 17..20)).is_err()
+    assert (try set.fit_origins(origins, 16..19)).is_err()
+    // The origins that exist, then too few of them, then in another order.
+    assert set.fit_origins([4, 7, 10, 13, 16, 19, 22], 7..20)? == [10, 13, 16, 19]
+    assert (try set.fit_origins([13, 16, 19, 22], 7..20)).is_err()
+    assert (try set.fit_origins([4, 10, 7, 13, 16, 19, 22], 7..20)).is_err()
 }
 
 test "the errors follow the selected model on the origins of all the selected ones" {

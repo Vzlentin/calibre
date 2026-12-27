@@ -46,8 +46,9 @@ priv fn call(name: str, d: Dial) -> str needs { std.tasks.Tasks, std.sys.Stdio }
         "Booster.fit" | "Boosted.predict" => boost(name, d)?
         "Calendar.new" | "Calendar.with_covariates" => calendar_tried(name, d)?
         "GlobalForecaster.forecast" | "GlobalForecaster.forecast_with" | "GlobalForecaster.fit_with" | "GlobalForecaster.predict_with" => global(name, d)?
-        "combine" => combined(d)?
-        "FrozenBestPerStratum.fit_origins" | "FrozenBestPerStratum.select" => frozen(name, d)?
+        "combine" | "choose" => combined(name, d)?
+        "stratum_rows" => rows_tried(d)
+        "FrozenBestPerStratum.fit_origins" => frozen(name, d)?
         "reconcile" | "fit_reconciler" | "Projection.reconcile" | "Projection.reconcile_errors" => projected(name, d)?
         "FitErrors.new" => errors_new(d)?
         "FitErrors.errors" | "FitErrors.origins" => errors_read(name, d)?

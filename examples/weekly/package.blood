@@ -1,0 +1,7 @@
+/// A shop that sells each day and orders each Monday, in a backtest from the sales to the cost.
+Package {
+    name: "weekly"
+    entry: "weekly.main"
+    caps: [.Stdio, .Scheduler]
+    deps: [Dep { name: "calibre", caps: [.Scheduler] }]
+}

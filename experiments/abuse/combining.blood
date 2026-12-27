@@ -155,15 +155,44 @@ impl calibre.Combiner for Weighing {
     }
 }
 
-priv fn combined(d: Dial) -> str needs { std.sys.Stdio, std.tasks.Tasks } fails { calibre.Invalid } {
+/// `stratum_rows`: a row for each label, in the order of their first series.
+priv fn rows_tried(d: Dial) -> str needs { std.sys.Stdio } {
+    let strata = d.tags("strata", [4, 9, 4, 1])
+    let rows = calibre.stratum_rows(strata)
+    if rows.len() != strata.len() { return "not one row for each series" }
+    let labels: Vec<u32> = []
+    for s in 0..rows.len() {
+        if rows[s] == labels.len() && !labels.contains(strata[s]) { labels.push(strata[s]) }
+        if rows[s] >= labels.len() || labels[rows[s]] != strata[s] { return "a row that is not the one of its label" }
+    }
+    ""
+}
+
+/// What is wrong with the models that a combiner says it takes: each one gives the forecast of `combine`.
+priv fn choice_fault<C: calibre.Combiner>(models: [calibre.Forecasts], combiner: C, truth: calibre.Panel, strata: [u32]) -> str needs { std.tasks.Tasks } fails { calibre.Invalid } {
+    let chosen = calibre.choose(models, combiner, truth, strata)?
+    let f = calibre.combine(models, combiner, truth, strata)?
+    let rows = calibre.stratum_rows(strata)
+    let size = f.points().len() / f.count()
+    let last = rows.fold(0u64) { most, k => std.num.max(most, k) }
+    if chosen.len() != (last + 1) * size { return "not one choice for each stratum, step and origin" }
+    for i in 0..f.points().len() {
+        if chosen[rows[i / size] * size + i % size] is .Some(m) && !alike([f.points()[i]], [models[m].points()[i]]) { return "a forecast that the chosen model does not have" }
+    }
+    ""
+}
+
+/// `combine` or `choose`, on each combiner.
+priv fn combined(name: str, d: Dial) -> str needs { std.sys.Stdio, std.tasks.Tasks } fails { calibre.Invalid } {
     let kind = d.choose("combiner", ["ExpWeights", "BestPerStratum", "FrozenBestPerStratum", "Weighing"])
-    if kind == "FrozenBestPerStratum" { return frozen("combine", d)? }
+    if kind == "FrozenBestPerStratum" { return frozen(name, d)? }
     let p = panel_of(d, "truth")?
     let models = models_of(d, p.series())?
     let truth = truth_of(d, p)?
     let strata = d.tags("strata", [(s % 2).to_u32() for s in 0..p.count()])
     if kind == "Weighing" {
         let first = d.real("weight", 2.0)
+        if name == "choose" { return choice_fault(models, Weighing { first }, truth, strata)? }
         let f = calibre.combine(models, Weighing { first }, truth, strata)?
         let why = rows_fault(truth, p)
         if !why.is_empty() { return why }
@@ -174,9 +203,13 @@ priv fn combined(d: Dial) -> str needs { std.sys.Stdio, std.tasks.Tasks } fails 
     let loss: calibre.ModelLoss = if d.choose("loss", ["Mae", "Rmse"]) == "Mae" { .Mae } else { .Rmse }
     let window = d.limit("window", .None) ?? std.u64.MAX
     let f = if kind == "ExpWeights" {
-        calibre.combine(models, calibre.ExpWeights { eta: d.real("eta", 1.0), window, max_weight: d.real("max_weight", 0.8), loss }, truth, strata)?
+        let weights = calibre.ExpWeights { eta: d.real("eta", 1.0), window, max_weight: d.real("max_weight", 0.8), loss }
+        if name == "choose" { return choice_fault(models, weights, truth, strata)? }
+        calibre.combine(models, weights, truth, strata)?
     } else {
-        calibre.combine(models, calibre.BestPerStratum { window, loss }, truth, strata)?
+        let best = calibre.BestPerStratum { window, loss }
+        if name == "choose" { return choice_fault(models, best, truth, strata)? }
+        calibre.combine(models, best, truth, strata)?
     }
     let why = rows_fault(truth, p)
     if why.is_empty() { mix_fault(f, models) } else { why }
@@ -193,23 +226,25 @@ priv fn frozen(name: str, d: Dial) -> str needs { std.sys.Stdio, std.tasks.Tasks
     }
     let set = calibre.FrozenBestPerStratum { validation_end: d.count("validation_end", 30, PERIODS - 1), window: d.count("window", 6, 30), eligible: move eligible }
     if name == "FrozenBestPerStratum.fit_origins" {
-        let origins = set.fit_origins(d.count("periods", PERIODS, PERIODS), d.count("first", 10, 24)..d.count("decision", 32, PERIODS))?
-        return if origins.len() == set.window { "" } else { "not one origin for each period of the window" }
+        let (first, decision) = (d.count("first", 10, 24), d.count("decision", 32, PERIODS))
+        let origins = set.fit_origins(d.places("origins", [o for o in 5..PERIODS], PERIODS), first..decision)?
+        if origins.len() != set.window || !increasing<u64>(origins) { return "not as many origins as the window" }
+        return if origins[0] >= first && origins[origins.len() - 1] < set.validation_end && set.validation_end <= decision { "" } else { "an origin outside of the calibration" }
     }
     let p = panel_of(d, "truth")?
     let models = models_of(d, p.series())?
     let truth = truth_of(d, p)?
     let strata = d.tags("strata", [(s % 2).to_u32() for s in 0..p.count()])
-    let chosen = set.select(models, truth, strata)?
+    if name == "choose" { return choice_fault(models, set, truth, strata)? }
+    let chosen = calibre.choose(models, set, truth, strata)?
     let why = rows_fault(truth, p)
     if !why.is_empty() { return why }
-    if chosen.len() != p.count() { return "not one model for each series" }
-    if name == "FrozenBestPerStratum.select" { return "" }
     let f = calibre.combine(models, set, truth, strata)?
+    let rows = calibre.stratum_rows(strata)
     let size = f.points().len() / f.count()
     for i in 0..f.points().len() {
         // A stratum without an error has no model, and no forecast by contract.
-        let .Some(m) = chosen[i / size] else { continue }
+        let .Some(m) = chosen[rows[i / size] * size + i % size] else { continue }
         let x = f.points()[i]
         if !alike([x], [models[m].points()[i]]) { return "a forecast that the chosen model does not have" }
         if x.is_nan() && models.any({ y => !y.points()[i].is_nan() }) { return "models with a forecast give none" }

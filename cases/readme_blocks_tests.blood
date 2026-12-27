@@ -1,6 +1,6 @@
 namespace cases
 
-priv const PROGRAMS: [str; 3] = ["examples/first/first.blood", "examples/new_method/new_method.blood", "examples/live/live.blood"]
+priv const PROGRAMS: [str; 4] = ["examples/first/first.blood", "examples/new_method/new_method.blood", "examples/live/live.blood", "examples/weekly/weekly.blood"]
 
 test "all the Blood code of the README is in an example" {
     provide { std.sys.Host } {

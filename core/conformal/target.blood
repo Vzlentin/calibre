@@ -5,9 +5,10 @@ namespace calibre
 pub enum Target {
     /// One bound per step.
     Step,
-    /// Bounds on totals: column `c` sums the 1-based steps `first + c..=last + c`.
-    Span { first: u64, last: u64, columns: u64 = 1 },
-    /// A span with its own first and last step for each node.
+    /// Bounds on totals. The first column sums the 1-based steps `first..=last`, and each next one starts and ends
+    /// `stride` steps later.
+    Span { first: u64, last: u64, columns: u64 = 1, stride: u64 = 1 },
+    /// A span with its own first and last step for each node. Its columns are 1 step apart.
     Spans { first: [u64], last: [u64], columns: u64 = 1 },
 }
 
@@ -15,7 +16,7 @@ pub enum Target {
 priv fn covered(t: Target, node: u64, c: u64) -> (u64, u64) {
     match t {
         .Step => (c + 1, c + 1)
-        .Span { first, last, .. } => (first + c, last + c)
+        .Span { first, last, stride, .. } => (first + c * stride, last + c * stride)
         .Spans { first, last, .. } => (first[node] + c, last[node] + c)
     }
 }
@@ -29,13 +30,15 @@ priv fn check_target(t: Target, f: Forecasts) -> u64 fails { Invalid } {
     if t is .Spans { first, last, .. } && (first.len() != f.count || last.len() != f.count) {
         fail Invalid { reason: "each node needs a first and a last step" }
     }
+    let stride = if t is .Span { stride, .. } { stride } else { 1 }
     for node in 0..(if t is .Spans { .. } { f.count } else { 1 }) {
         let (first, last) = covered(t, node, 0)
         if first == 0 || first > last || columns == 0 {
             fail Invalid { reason: "the target has the steps $first to $last and $columns columns: start at step 1 or later, end at the first step or later, and give at least 1 column" }
         }
-        if last > f.horizon || columns - 1 > f.horizon - last {
-            let need = std.u64.saturating_add(last, columns - 1)
+        if stride == 0 { fail Invalid { reason: "the target has a stride of 0: its columns are at least 1 step apart" } }
+        if last > f.horizon || columns - 1 > (f.horizon - last) / stride {
+            let need = std.u64.saturating_add(last, std.u64.saturating_mul(columns - 1, stride))
             fail Invalid { reason: "the target needs $need steps and the forecasts have ${f.horizon}: forecast at least $need steps" }
         }
         if !f.quantiles.is_empty() && first != last { fail Invalid { reason: "a sum of quantiles is no quantile of the sum: these columns need one step" } }

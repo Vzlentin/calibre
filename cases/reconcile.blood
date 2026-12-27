@@ -14,6 +14,13 @@ priv fn push_errors(mut out: Vec<f32>, e: calibre.FitErrors) {
     push_origins(mut out, e.origins())
 }
 
+/// The model that a frozen combiner chose for each series. It is the same at every step and origin.
+priv fn frozen_models(choice: calibre.FrozenBestPerStratum, models: [calibre.Forecasts], truth: calibre.Panel, strata: [u32]) -> Vec<Option<u64>> needs { std.tasks.Tasks } fails { calibre.Invalid } {
+    let chosen = calibre.choose(models, choice, truth, strata)?
+    let size = models[0].horizon() * models[0].origins().len()
+    [chosen[k * size] for k in calibre.stratum_rows(strata)]
+}
+
 /// Where the row of each series starts, then where the last one ends.
 priv fn indptr_of(lengths: [u64]) -> Vec<u64> {
     let out: Vec<u64> = [0]
@@ -108,6 +115,12 @@ priv fn combine_case(mut w: Words) -> Vec<f32> needs { std.tasks.Tasks } fails {
         kept[error_models[e]] = .Some(calibre.FitErrors.new(truth.series().to_vec(), errors.slice(e * cells, (e + 1) * cells), horizon, error_origins.slice(e * columns, (e + 1) * columns))?)
     }
 
+    // The Python calibre refuses a validation with a missing origin, and the library takes the last origins that exist.
+    if method == 2 {
+        for back in 1..=window {
+            if back > validation_end || !origins.contains(validation_end - back) { fail calibre.Invalid { reason: "the forecasts miss an origin of the validation" } }
+        }
+    }
     let frozen = calibre.FrozenBestPerStratum { validation_end, window, eligible: move eligible }
     let mixed = match method {
         0 => {
@@ -118,7 +131,7 @@ priv fn combine_case(mut w: Words) -> Vec<f32> needs { std.tasks.Tasks } fails {
         2 => calibre.combine(models, frozen, truth, strata)?
         _ => calibre.combine(models, calibre.ExpWeights { eta, window: window_of(window), max_weight, loss }, truth, strata)?
     }
-    let selected: Vec<Option<u64>> = if method == 2 { frozen.select(models, truth, strata)? } else { Vec.filled<Option<u64>>(count, .Some(0)) }
+    let selected: Vec<Option<u64>> = if method == 2 { frozen_models(frozen, models, truth, strata)? } else { Vec.filled<Option<u64>>(count, .Some(0)) }
     let out = mixed.points().to_vec()
     if method == 2 || models.len() == 1 {
         if calibre.selected_errors(kept, selected)? is .Some(e) { push_errors(mut out, e) }
@@ -130,7 +143,7 @@ priv fn combine_case(mut w: Words) -> Vec<f32> needs { std.tasks.Tasks } fails {
                 .None => -1.0
             })
         }
-        let fit = frozen.fit_origins(truth.periods(), calibration[0]..calibration[1])?
+        let fit = frozen.fit_origins(origins, calibration[0]..calibration[1])?
         push_origins(mut out, [fit[0], fit.len()])
     } else {
         push_origins(mut out, [calibration[0], calibration[1] - calibration[0]])

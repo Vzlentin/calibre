@@ -1,0 +1,46 @@
+// A shop that sells each day and orders each Monday.
+namespace weekly
+
+/// Days from an order to its arrival, and from a Monday to the next one.
+const LEAD_TIME: u64 = 2
+const WEEK: u64 = 7
+/// What a unit costs that is left on Sunday evening, and a lost sale on any day.
+const COSTS: calibre.UnitCosts = calibre.UnitCosts { holding: 0.2, shortage: 1.0, holding_each: .Review }
+
+/// Order on 8 Mondays in a row, and pay for what is left or missing.
+///
+/// The order of a Monday reads the sales up to Sunday. It covers the 7 days from its arrival to the next one. The sales end
+/// with the last day that the last order covers.
+pub fn backtest(sales: calibre.Panel, stock: calibre.InventoryState) -> calibre.RolloutResult needs { std.tasks.Tasks } fails { calibre.Invalid } {
+    // The policy says when the shop orders, and nothing after it repeats that.
+    let policy = calibre.ProjectedOrderUpTo { lead_time: LEAD_TIME, review: WEEK, round_orders: true }
+    let line = calibre.Timeline.ending_at(sales.periods(), sales.periods() - 1, policy, orders: 8, calibration_origins: 20)?
+
+    // From each Sunday, forecast every day up to the arrival of the next order, then bound the total of the 7 days.
+    let forecasts = calibre.forecast(sales, calibre.SeasonalNaive { season: WEEK }, line.origins(), line.horizon())?
+    let bounds = calibre.replay(forecasts, calibre.ConformalPid {}, sales, target: policy.target(), level: [COSTS.critical_ratio(policy)?])?
+
+    let orders = calibre.PolicyStepper.new(move policy, forecasts, bounds, line.decisions())?
+    calibre.rollout(stock, mut orders, sales.values(line.settled())?, COSTS)?
+}
+
+/// Three products over 40 weeks from a Monday on, and the days until the last order arrives. The weekend sells more.
+pub fn main() needs { std.sys.Stdio } fails { calibre.Invalid, std.sys.IoError } {
+    provide { std.tasks.PoolTasks } {
+        let random = std.rand.seeded(1)
+        let sold: Vec<f32> = []
+        for _ in 0..3u64 {
+            for day in 0..40 * WEEK + LEAD_TIME {
+                let usual: u64 = if day % WEEK >= 5 { 18 } else { 10 }
+                sold.push((usual + random.below(9)).to_f32())
+            }
+        }
+        let sales = calibre.Panel.complete(["bread", "milk", "eggs"], move sold)?
+        // Two weeks of sales in stock, and nothing on its way.
+        let stock = calibre.InventoryState.new([200.0, 200.0, 200.0], Vec.filled<f32>(3 * LEAD_TIME, 0.0))?
+
+        let result = backtest(sales, stock)?
+        std.sys.Stdio.write_out("${result.decisions} orders in ${result.periods} days\n")?
+        std.sys.Stdio.write_out("left on Sundays ${std.text.fmt_f64_fixed(result.total_holding_cost(), 2)}, lost sales ${std.text.fmt_f64_fixed(result.total_shortage_cost(), 2)}\n")?
+    }
+}
