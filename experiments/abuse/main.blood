@@ -55,8 +55,13 @@ priv fn call(name: str, d: Dial) -> str needs { std.tasks.Tasks, std.sys.Stdio }
         "FitErrors.errors" | "FitErrors.origins" => errors_read(name, d)?
         "one_step_errors" => errors_measured(d)?
         "selected_errors" => errors_selected(d)?
-        "replay" | "Scores.quantile" | "rollout_closed_loop" => calibrated(name, d)?
+        "replay" | "rollout_closed_loop" | "Outcome.window" | "Outcome.cost_at" | "TargetColumns.widths" => calibrated(name, d)?
+        "Scores.quantile" | "Scores.tails" | "Scores.empirical" | "Scores.empiricals" | "Scores.shares_above" => calibrated(name, d)?
+        "Scores.smallest" | "Scores.largest" | "Scores.history" | "Scores.is_empty" => calibrated(name, d)?
         "CalibratorStepper.new" | "CalibratorStepper.record" | "CalibratorStepper.step" | "CalibratorStepper.finish" => calibrated(name, d)?
+        "CalibratorStepper.bound" | "CalibratorStepper.record_truths" | "CalibratorStepper.targets" | "CalibratorStepper.to_bounds" => calibrated(name, d)?
+        "SeedScores.new" | "TargetForecasts.new" | "Target.steps" => stepper_inputs(name, d)?
+        "check_per_node" | "empirical_rank" | "scores_needed" | "Score.is_probability" => method_tools(name, d)?
         "Bounds.of" | "Bounds.last" | "Bounds.all" | "Bounds.only" | "Bounds.coverage" | "Bounds.unbounded" | "Bounds.loss" => bounds_read(name, d)?
         "pinball" | "pinball_loss" => losses(name, d)?
         "UnitCosts.critical_ratio" => ratio(d)?

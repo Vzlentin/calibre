@@ -255,7 +255,7 @@ priv fn check_against_replay<S, M: calibre.Calibrator<S>>(move method: M, lookah
 
     let want = calibre.replay(forecasts, method, sales, target: policy.target(), level: [0.6], seed: past.clone())?
     let stock = calibre.InventoryState.new([100000.0, 100000.0])?
-    let done = calibre.rollout_closed_loop(stock, move policy, forecasts, move method, sales.values(first + 1..periods)?, COSTS, level: [0.6], seed: past.clone())?
+    let done = calibre.rollout_closed_loop(stock, move policy, forecasts, move method, sales, COSTS, level: [0.6], seed: past.clone())?
     assert done.rollout.total_shortage_cost() == 0.0 && done.rollout.decisions == orders
     assert done.bounds.origins == origins
     assert same_bits(done.bounds.all(.Truth), want.all(.Truth))
@@ -320,7 +320,7 @@ priv fn decide<P: calibre.Policy>(move policy: P, sales: calibre.Panel, closed: 
     let origins = if closed { origins_in(line, line.decisions()) } else { line.origins() }
     let forecasts = calibre.forecast(sales, calibre.WindowAverage { window: 6 }, origins, policy.horizon())?
     let (r, bounds) = if closed {
-        let calibre.ClosedLoopResult { rollout, bounds } = calibre.rollout_closed_loop(stock, move policy, forecasts, tracker, sales.values(line.settled())?, COSTS, level: [0.8])?
+        let calibre.ClosedLoopResult { rollout, bounds } = calibre.rollout_closed_loop(stock, move policy, forecasts, tracker, sales, COSTS, level: [0.8])?
         (move rollout, move bounds)
     } else {
         let bounds = calibre.replay(forecasts, tracker, sales, target: policy.target(), level: [0.8])?

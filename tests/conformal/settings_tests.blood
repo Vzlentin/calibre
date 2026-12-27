@@ -1,0 +1,509 @@
+// What `replay` and a stepper refuse: settings outside their range, and scores, laws, forecasts and seeds that do not fit.
+namespace tests.conformal
+
+test "the split and the adaptive method refuse settings outside their range" {
+    provide { std.tasks.PoolTasks } {
+        let good: Vec<Listed> = [split(1), pooled_split(std.u64.MAX, [4, 4]), aci(0.001, 1), alone(.Aci(calibre.Aci { gamma: 5.0, window: std.u64.MAX, cap: true }))]
+        let bad: Vec<Listed> = [split(0), pooled_split(0, [4, 4]), pooled_split(6, []), pooled_split(6, [4]), pooled_split(6, [4, 4, 4]), aci(0.2, 0)]
+        for gamma in [0.0f64, -0.2, std.f64.INFINITY, std.f64.NAN] { bad.push(aci(gamma, 6)) }
+        for i in 0..good.len() {
+            if !replayed(.Signed, good[i], .None)? { std.test.fail_msg("replay refuses the good method $i") }
+            if !takes_steps(columns_of(.Signed)?, good[i], [0.6, 0.8], .Signed) { std.test.fail_msg("the stepper refuses the good method $i") }
+        }
+        for i in 0..bad.len() {
+            if replayed(.Signed, bad[i], .None)? { std.test.fail_msg("replay takes the bad method $i") }
+            if takes_steps(columns_of(.Signed)?, bad[i], [0.6, 0.8], .Signed) { std.test.fail_msg("the stepper takes the bad method $i") }
+        }
+    }
+}
+
+test "a level of a tail must be below the decay of the weights" {
+    provide { std.tasks.PoolTasks } {
+        // The levels are 0.6 and 0.8, and the tail of a pair is at 0.9.
+        check_limits(.Signed, [nexcp(0.801, 1), nexcp(1.0, std.u64.MAX)], [
+            nexcp(0.8, 6), nexcp(0.9, 0), nexcp(1.001, 6), nexcp(0.0, 6), nexcp(std.f64.NAN, 6),
+        ])?
+        check_limits(.Asymmetric, [nexcp(0.901, 6)], [nexcp(0.9, 6)])?
+    }
+}
+
+test "a shortest interval refuses settings outside their range" {
+    provide { std.tasks.PoolTasks } {
+        check_limits(.Asymmetric, [enbpi(1, 2)], [enbpi(0, 2), enbpi(1, 1)])?
+    }
+}
+
+test "a forest refuses settings outside their range" {
+    provide { std.tasks.PoolTasks } {
+        let least = calibre.Spci { window: 2, lags: 1, min_train: 1, grid: 2, trees: 1, depth: .Some(1), min_leaf: 1 }
+        // Two trees, on the training sets of 2 and of 3 rows.
+        let given = calibre.Spci { window: 4, lags: 1, min_train: 2, trees: 2, rows: .Given { rows: [0, 1, 1, 1, 0, 1, 2, 2, 2, 2] }, ..least.clone() }
+        let good: Vec<calibre.Spci> = [least.clone(), calibre.Spci { window: 5, lags: 2, min_train: 3, depth: .None, rows: .Every, ..least.clone() }, given.clone()]
+        let bad: Vec<calibre.Spci> = [
+            calibre.Spci { lags: 0, ..least.clone() },
+            calibre.Spci { min_train: 0, ..least.clone() },
+            calibre.Spci { window: 1, ..least.clone() },
+            calibre.Spci { window: 4, lags: 2, min_train: 3, ..least.clone() },
+            calibre.Spci { lags: std.u64.MAX, ..least.clone() },
+            calibre.Spci { min_train: std.u64.MAX, ..least.clone() },
+            calibre.Spci { grid: 1, ..least.clone() },
+            calibre.Spci { trees: 0, ..least.clone() },
+            calibre.Spci { depth: .Some(0), ..least.clone() },
+            calibre.Spci { min_leaf: 0, ..least.clone() },
+            // One row too few, one too many, and a row outside the first training set.
+            calibre.Spci { rows: .Given { rows: [0, 1, 1, 1, 0, 1, 2, 2, 2] }, ..given.clone() },
+            calibre.Spci { rows: .Given { rows: [0, 1, 1, 1, 0, 1, 2, 2, 2, 2, 2] }, ..given.clone() },
+            calibre.Spci { rows: .Given { rows: [0, 1, 2, 1, 0, 1, 2, 2, 2, 2] }, ..given.clone() },
+        ]
+        check_limits(.Asymmetric, [spci(f) for f in good], [spci(f) for f in bad])?
+    }
+}
+
+test "the experts refuse settings outside their range" {
+    provide { std.tasks.PoolTasks } {
+        let bad: Vec<Listed> = [experts([], 2, 1, false), experts([0.1], 1, 1, false), experts([0.1], 2, 0, false)]
+        for gamma in [0.0f64, -0.1, std.f64.INFINITY, std.f64.NAN] { bad.push(experts([0.1, gamma], 2, 1, false)) }
+        check_limits(.Signed, [experts([0.001], 2, 1, true), experts([0.1, 5.0], std.u64.MAX, std.u64.MAX, false)], bad)?
+    }
+}
+
+test "a controller refuses settings outside their range" {
+    provide { std.tasks.PoolTasks } {
+        let good: Vec<calibre.ConformalPid> = [calibre.ConformalPid {}, calibre.ConformalPid { lr: 0.0, ki: 0.0, c_sat: 0.001, window: 2 }]
+        let bad: Vec<calibre.ConformalPid> = [calibre.ConformalPid { window: 0 }]
+        for x in [-0.001f64, std.f64.INFINITY, std.f64.NAN] {
+            bad.push(calibre.ConformalPid { lr: x })
+            bad.push(calibre.ConformalPid { ki: x })
+            bad.push(calibre.ConformalPid { c_sat: x })
+        }
+        bad.push(calibre.ConformalPid { c_sat: 0.0 })
+        let casts: Vec<calibre.Scorecast> = [
+            calibre.Scorecast { model: .SeasonalNaive { season: 1 }, window: 1, min_history: 1 },
+            calibre.Scorecast { model: .WindowAverage { window: 4 }, min_history: 4 },
+            calibre.Scorecast { model: .Ar1 { slope_limit: 0.999 } },
+        ]
+        for cast in casts { good.push(calibre.ConformalPid { scorecast: .Some(cast) }) }
+        let wrong: Vec<calibre.Scorecast> = [
+            calibre.Scorecast { model: .SeasonalNaive { season: 1 }, window: 0 },
+            calibre.Scorecast { model: .SeasonalNaive { season: 0 } },
+            calibre.Scorecast { model: .WindowAverage { window: 0 } },
+            calibre.Scorecast { model: .SeasonalNaive { season: 4 }, min_history: 3 },
+            calibre.Scorecast { model: .WindowAverage { window: 4 }, min_history: 3 },
+            calibre.Scorecast { model: .Ar1 { slope_limit: 0.9 }, min_history: 2 },
+        ]
+        for slope_limit in [0.0f64, 1.0, std.f64.NAN] { wrong.push(calibre.Scorecast { model: .Ar1 { slope_limit } }) }
+        for cast in wrong { bad.push(calibre.ConformalPid { scorecast: .Some(cast) }) }
+        check_limits(.Signed, [pid(settings) for settings in good], [pid(settings) for settings in bad])?
+    }
+}
+
+test "a tracker refuses settings outside their range" {
+    provide { std.tasks.PoolTasks } {
+        let bad: Vec<Listed> = []
+        for x in [0.0f64, -1.0, std.f64.INFINITY, std.f64.NAN] { bad.push(tracker(x, 0.0)) }
+        for start in [std.f64.INFINITY, std.f64.NEG_INFINITY, std.f64.NAN] { bad.push(tracker(1.0, start)) }
+        check_limits(.Signed, [tracker(0.001, 0.0), tracker(1.0, -900.0)], bad)?
+    }
+}
+
+test "risk control refuses a grid that does not widen, or that does not fit the nodes or the score" {
+    provide { std.tasks.PoolTasks } {
+        let good: Vec<calibre.Grid> = [calibre.Grid { upper: [1.0] }, calibre.Grid { upper: [-1.0, 0.0] }, calibre.Grid { upper: [1.0, 2.0, 0.0, 5.0], per_node: true }]
+        let bad: Vec<calibre.Grid> = [
+            calibre.Grid { upper: [] },
+            calibre.Grid { upper: [1.0, 1.0] },
+            calibre.Grid { upper: [2.0, 1.0] },
+            calibre.Grid { upper: [1.0, std.f64.INFINITY] },
+            calibre.Grid { upper: [std.f64.NAN] },
+            // The rows of two nodes, without the flag, and three values for two nodes.
+            calibre.Grid { upper: [1.0, 2.0, 0.0, 5.0] },
+            calibre.Grid { upper: [1.0, 2.0, 5.0], per_node: true },
+            calibre.Grid { upper: [], per_node: true },
+            calibre.Grid { upper: [1.0], lower: [-1.0] },
+        ]
+        check_limits(.Signed, [grid_control(.Miss, g) for g in good], [grid_control(.Miss, g) for g in bad])?
+        check_limits(.Signed, [grid_control(.Linear { scale: 0.1 }, calibre.Grid { upper: [1.0] })], [
+            grid_control(.Linear { scale: 0.0 }, calibre.Grid { upper: [1.0] }), grid_control(.Exponential { rate: 0.0 }, calibre.Grid { upper: [1.0] }),
+        ])?
+        let pairs: Vec<calibre.Grid> = [calibre.Grid { upper: [1.0, 2.0], lower: [3.0, 2.0] }]
+        let wrong: Vec<calibre.Grid> = [
+            calibre.Grid { upper: [1.0, 2.0] },
+            calibre.Grid { upper: [1.0, 2.0], lower: [0.0] },
+            calibre.Grid { upper: [1.0, 2.0], lower: [0.0, 0.0] },
+            calibre.Grid { upper: [1.0, 2.0], lower: [0.0, std.f64.NEG_INFINITY] },
+        ]
+        check_limits(.Asymmetric, [grid_control(.Miss, g) for g in pairs], [grid_control(.Miss, g) for g in wrong])?
+    }
+}
+
+test "risk control refuses a seed only when one of its targets is known at the first origin" {
+    provide { std.tasks.PoolTasks } {
+        // The first origin is 5, and the first column ends 3 periods after an origin.
+        let late = calibre.FitErrors.new(named(2), Vec.filled<f32>(8, 1.0), 4, [3])?
+        let known = calibre.FitErrors.new(named(2), Vec.filled<f32>(8, 1.0), 4, [2])?
+        assert replayed(.Signed, risk_grid(.Signed), .Some(move late))?
+        assert !replayed(.Signed, risk_grid(.Signed), .Some(move known))?
+    }
+}
+
+test "a stepper refuses a method without steps" {
+    provide { std.tasks.PoolTasks } {
+        for one in batch_trials() {
+            assert taken(one.score, one.method)?
+            assert !takes_steps(columns_of(one.score)?, one.method, [0.6, 0.8], one.score)
+        }
+    }
+}
+
+test "a method refuses a score that it cannot calibrate" {
+    provide { std.tasks.PoolTasks } {
+        let observed = calibre.Law { censoring: .AsObserved }
+        for score in SCORES {
+            let pair_score = score is .Asymmetric
+            let upper = score is .Signed | .UpperQuantiles
+            assert replayed(score, split(6), .None)?
+            // This method moves one threshold.
+            for method in [aci(0.2, 6), experts([0.2], 10, 6, false), pid(controller())] { assert taken(score, method)? != pair_score }
+            // These two look for an interval of the errors.
+            assert taken(score, enbpi(6, 5))? == pair_score
+            assert taken(score, spci(forest(3)))? == pair_score
+            // A censored score is a lower limit only when the score increases with the sales.
+            for method in censored_methods(6, calibre.Law {}) {
+                assert replayed(score, method, .None)? == upper
+                assert takes_steps(columns_of(score)?, method, [0.6, 0.8], score) == upper
+            }
+            assert replayed(score, on(observed, .Aci(calibre.Aci { gamma: 0.2, window: 6 })), .None)? == upper
+            assert replayed(score, bellman(6, observed, [1.0, 1.0]), .None)? != pair_score
+            assert takes_steps(columns_of(score)?, split(6), [0.6, 0.8], score)
+            assert takes_steps(columns_of(score)?, aci(0.2, 6), [0.6, 0.8], score) != pair_score
+        }
+        // Off the scale of the truth, only a miss has a cost, and a threshold on the curve has no size.
+        assert replayed(.UpperQuantiles, risk(.Miss, .None), .None)?
+        assert !replayed(.UpperQuantiles, risk(.Linear { scale: 1.0 }, .None), .None)?
+        assert !replayed(.UpperQuantiles, risk(.Exponential { rate: 1.0 }, .None), .None)?
+        assert !replayed(.UpperQuantiles, bellman(6, calibre.Law { scale: .Forecast { power: 1.0, floor: 1.0 } }, [1.0, 1.0]), .None)?
+    }
+}
+
+test "a method of the library refuses a law that the Python calibre has no answer for" {
+    provide { std.tasks.PoolTasks } {
+        let ranks = calibre.Pool { groups: [4, 4] }
+        let observed = calibre.Law { censoring: .AsObserved }
+        let laws: Vec<calibre.Law> = [calibre.Law {}, observed.clone(), calibre.Law { pool: .Some(ranks.clone()), censoring: .AsObserved }]
+        for law in laws {
+            // These methods read the scores of each node alone.
+            let good: Vec<Listed> = [nexcp(0.95, 6), experts([0.2], 10, 6, false), pid(controller()), tracker(1.0, 0.0), risk_grid(.Signed)]
+            for one in good {
+                assert taken(.Signed, one)?
+                assert !taken(.Signed, on(law, one.method.clone()))?
+            }
+            for one in [enbpi(6, 5), spci(forest(3))] {
+                assert taken(.Asymmetric, one)?
+                assert !taken(.Asymmetric, on(law, one.method.clone()))?
+            }
+            // A pair of thresholds has a law only when it counts the ranks of a pool.
+            for method in censored_methods(6, law) {
+                assert taken(.Asymmetric, method)? == (method.method is .RollingSplit(_) && law.pool.is_some())
+            }
+        }
+        // A split without a model of the censored scores counts the ranks of a pool.
+        check_limits(.Signed, [
+            on(calibre.Law { pool: .Some(ranks.clone()), censoring: .AsObserved }, .RollingSplit(calibre.RollingSplit {})),
+            on(calibre.Law {}, .RollingSplit(calibre.RollingSplit { cap: true })),
+        ], [
+            on(observed, .RollingSplit(calibre.RollingSplit {})),
+            on(calibre.Law { pool: .Some(calibre.Pool { weights: [1.0, 1.0], ..ranks.clone() }), censoring: .AsObserved }, .RollingSplit(calibre.RollingSplit {})),
+            on(calibre.Law { pool: .Some(ranks.clone()), scale: .Residual { window: 4, floor: 1.0 }, censoring: .AsObserved }, .RollingSplit(calibre.RollingSplit {})),
+            on(calibre.Law { pool: .Some(ranks.clone()), censoring: .AsObserved }, .RollingSplit(calibre.RollingSplit { cap: true })),
+            alone(.RollingSplit(calibre.RollingSplit { cap: true })),
+        ])?
+        // Without a law too, this one needs a score that increases with the truth.
+        assert taken(.Signed, alone(.OnlineRiskControl(calibre.OnlineRiskControl {})))?
+        assert !taken(.Absolute, alone(.OnlineRiskControl(calibre.OnlineRiskControl {})))?
+        assert !taken(.Absolute, on(observed, .OnlineRiskControl(calibre.OnlineRiskControl {})))?
+    }
+}
+
+test "a replay refuses quantile forecasts that do not fit the score or the target" {
+    provide { std.tasks.PoolTasks } {
+        let truth = pair(40)?
+        let levels: Vec<f64> = [0.6, 0.8]
+        let rolling = calibre.RollingSplit { window: 6 }
+        let step: calibre.Target = .Span { first: 2, last: 2 }
+        let two = forecasts_of(.Cqr)?
+        let three = fan([2.0, 4.0, 6.0], [0.001, 0.5, 0.999])?
+        for score in [calibre.Score.Cqr, calibre.Score.UpperQuantiles, calibre.Score.NestedQuantiles] {
+            assert (try calibre.replay(two, rolling, truth, target: step, level: levels, score: score)).is_ok()
+            assert (try calibre.replay(two, rolling, truth, target: .Step, level: levels, score: score)).is_ok()
+            // A sum of quantiles is no quantile of the sum.
+            assert (try calibre.replay(two, rolling, truth, target: .Span { first: 1, last: 2 }, level: levels, score: score)).is_err()
+            assert (try calibre.replay(flat()?, rolling, truth, target: step, level: levels, score: score)).is_err()
+            // `CQR` moves a lower and an upper quantile.
+            assert (try calibre.replay(three, rolling, truth, target: step, level: levels, score: score)).is_ok() == !(score is .Cqr)
+        }
+        for score in [calibre.Score.Signed, calibre.Score.Absolute, calibre.Score.Asymmetric] { assert (try calibre.replay(two, rolling, truth, target: step, level: levels, score: score)).is_err() }
+        for score in [calibre.Score.Cqr, calibre.Score.UpperQuantiles, calibre.Score.NestedQuantiles] {
+            assert (try calibre.replay(fan([2.0], [0.5])?, rolling, truth, target: step, level: levels, score: score)).is_err()
+        }
+        // A stepper takes levels that `Forecasts.new` did not see.
+        for (low, high) in [(0.5f64, 0.5f64), (0.9, 0.1), (0.0, 0.9), (0.1, 1.0), (0.1, std.f64.NAN)] {
+            assert (try fan([2.0, 6.0], [low, high])).is_err()
+            for score in [calibre.Score.Cqr, calibre.Score.UpperQuantiles, calibre.Score.NestedQuantiles] {
+                if takes_steps(calibre.TargetForecasts { quantiles: [low, high], ..columns_of(score)? }, split(6), levels, score) { std.test.fail_msg("a stepper takes the quantiles $low and $high") }
+            }
+        }
+    }
+}
+
+test "a replay refuses a seed that does not fit the forecasts or the method" {
+    provide { std.tasks.PoolTasks } {
+        // The errors of points are no scores of quantiles.
+        for one in all_trials() {
+            assert replayed(one.score, one.method, .Some(seed([])?))? == !(reads_quantiles(one.score) || one.method.method is .RiskControl(_))
+        }
+
+        // The last period, long after the first origin, then errors that are not known.
+        assert replayed(.Signed, split(6), .Some(calibre.FitErrors.new(named(2), Vec.filled<f32>(8, 1.0), 4, [39])?))?
+        assert replayed(.Signed, split(6), .Some(calibre.FitErrors.new(named(2), Vec.filled<f32>(8, std.f32.NAN), 4, [0])?))?
+        // A period after the panel, and errors of other nodes or steps.
+        assert !replayed(.Signed, split(6), .Some(calibre.FitErrors.new(named(2), Vec.filled<f32>(8, 1.0), 4, [40])?))?
+        assert !replayed(.Signed, split(6), .Some(calibre.FitErrors.new(named(4), Vec.filled<f32>(8, 1.0), 2, [0])?))?
+        assert !replayed(.Signed, split(6), .Some(calibre.FitErrors.new(named(1), Vec.filled<f32>(4, 1.0), 4, [0])?))?
+
+        // `FitErrors.new` refuses the other ones.
+        let sizes: Vec<u64> = [0, 7, 8, 16, 16]
+        let origins: Vec<Vec<u64>> = [[], [0], [0, 1], [1, 1], [1, 0]]
+        for i in 0..sizes.len() {
+            if (try calibre.FitErrors.new(named(2), Vec.filled<f32>(sizes[i], 1.0), 4, origins[i].clone())).is_ok() { std.test.fail_msg("the bad seed $i is accepted") }
+        }
+        for x in [std.f32.INFINITY, std.f32.NEG_INFINITY] { assert (try calibre.FitErrors.new(named(2), Vec.filled<f32>(8, x), 4, [0])).is_err() }
+    }
+}
+
+test "a stepper refuses columns and seeds of the wrong shape" {
+    provide { std.tasks.PoolTasks } {
+        let levels: Vec<f64> = [0.6, 0.8]
+        let split = split(6)
+        let plain = columns_of(.Signed)?
+        assert takes_steps(plain, split, levels, .Signed)
+        let short: Vec<f32> = plain.points.view_of()[1..].to_vec()
+        let bad: Vec<calibre.TargetForecasts> = [
+            calibre.TargetForecasts { points: move short, ..plain.clone() },
+            calibre.TargetForecasts { delays: [3, 4, 3], ..plain.clone() },
+            // The points fit one column, and the delays have one more.
+            calibre.TargetForecasts { points: plain.points.view_of()[0..62].to_vec(), delays: [3, 4, 3], ..plain.clone() },
+            calibre.TargetForecasts { delays: [], ..plain.clone() },
+            calibre.TargetForecasts { delays: [3, 4, 3, 0], ..plain.clone() },
+            calibre.TargetForecasts { points: [], origins: [], ..plain.clone() },
+            calibre.TargetForecasts { origins: [if o == 6 { 5 } else { o } for o in 5..36u64], ..plain.clone() },
+            columns_of(.UpperQuantiles)?,
+        ]
+        for i in 0..bad.len() {
+            if takes_steps(bad[i], split, levels, .Signed) { std.test.fail_msg("the bad columns $i are accepted") }
+        }
+        let curve = columns_of(.UpperQuantiles)?
+        assert !takes_steps(plain, split, levels, .UpperQuantiles)
+        assert !takes_steps(calibre.TargetForecasts { quantiles: [0.1, 0.5, 0.9], ..curve.clone() }, split, levels, .UpperQuantiles)
+        for wrong in [0.0f64, 1.0, std.f64.NAN] { assert !takes_steps(plain, split, [0.6, wrong], .Signed) }
+        // Four delays are no whole number of columns for three nodes.
+        assert !takes_steps(plain, split, [0.6, 0.6, 0.6], .Signed)
+
+        // The nodes of a column can end at different periods, but not in one plan over the columns.
+        let uneven = calibre.TargetForecasts { delays: [3, 4, 2, 4], ..plain.clone() }
+        assert takes_steps(uneven, split, levels, .Signed)
+        assert !takes_steps(uneven, bellman(6, calibre.Law {}, [1.0, 1.0]), levels, .Signed)
+
+        let scores: Vec<f32> = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]
+        let flags = Vec.filled<bool>(8, false)
+        let past = calibre.SeedScores { scores: move scores, censored: move flags, origins: [3, 4] }
+        assert takes_steps(plain, split, levels, .Signed, .Some(past.clone()))
+        let seeds: Vec<calibre.SeedScores> = [
+            calibre.SeedScores { scores: Vec.filled<f32>(7, 1.0), ..past.clone() },
+            calibre.SeedScores { censored: Vec.filled<bool>(7, false), ..past.clone() },
+            calibre.SeedScores { origins: [4], ..past.clone() },
+            calibre.SeedScores { origins: [4, 3], ..past.clone() },
+        ]
+        for i in 0..seeds.len() {
+            if takes_steps(plain, split, levels, .Signed, .Some(seeds[i].clone())) { std.test.fail_msg("the bad seed $i is accepted") }
+        }
+    }
+}
+
+test "a stepper refuses a step after its last origin, and a target outside its columns or origins" {
+    provide { std.tasks.PoolTasks } {
+        for one in trials() { let _ = use_listed(one.method, .Refusals { targets: columns_of(one.score)?, level: [0.6, 0.8], score: one.score })? }
+    }
+}
+
+test "spans per node refuse a node outside the horizon, and one plan needs one delay" {
+    provide { std.tasks.PoolTasks } {
+        let truth = pair(40)?
+        let levels: Vec<f64> = [0.6, 0.8]
+        let split = calibre.RollingSplit { window: 6 }
+        let plan = calibre.Bci { gamma: 0.5, window: 6, lookahead: 2, grid: 9 }
+        let one: Vec<u64> = [1, 1]
+        let ends: Vec<u64> = [3, 2]
+        let same: Vec<u64> = [3, 3]
+        let late: Vec<u64> = [3, 4]
+        let zero: Vec<u64> = [1, 0]
+        let short: Vec<u64> = [1]
+        assert (try calibre.replay(flat()?, split, truth, target: .Spans { first: one, last: ends, columns: 2 }, level: levels, score: .Signed)).is_ok()
+        // The last column of the second node covers steps 2 to 5, and the horizon is 4.
+        assert (try calibre.replay(flat()?, split, truth, target: .Spans { first: one, last: late, columns: 2 }, level: levels, score: .Signed)).is_err()
+        assert (try calibre.replay(flat()?, split, truth, target: .Spans { first: zero, last: ends }, level: levels, score: .Signed)).is_err()
+        assert (try calibre.replay(flat()?, split, truth, target: .Spans { first: late, last: same }, level: levels, score: .Signed)).is_err()
+        assert (try calibre.replay(flat()?, split, truth, target: .Spans { first: short, last: ends }, level: levels, score: .Signed)).is_err()
+        assert (try calibre.replay(flat()?, split, truth, target: .Spans { first: one, last: short }, level: levels, score: .Signed)).is_err()
+        assert (try calibre.replay(flat()?, split, truth, target: .Spans { first: one, last: ends, columns: 0 }, level: levels, score: .Signed)).is_err()
+        assert (try calibre.replay(flat()?, plan, truth, target: .Spans { first: one, last: same }, level: levels, score: .Signed)).is_ok()
+        assert (try calibre.replay(flat()?, plan, truth, target: .Spans { first: one, last: ends }, level: levels, score: .Signed)).is_err()
+        // Each node reads quantiles of one step.
+        assert (try calibre.replay(forecasts_of(.Cqr)?, split, truth, target: .Spans { first: ends, last: ends }, level: levels, score: .Cqr)).is_ok()
+        assert (try calibre.replay(forecasts_of(.Cqr)?, split, truth, target: .Spans { first: one, last: ends }, level: levels, score: .Cqr)).is_err()
+    }
+}
+
+test "a sum or a mean refuses quantile forecasts" {
+    provide { std.tasks.PoolTasks } {
+        let truth = pair(40)?
+        let hierarchy = calibre.Hierarchy.from_attributes(truth.series(), [])?
+        assert (try calibre.reconcile(flat()?, calibre.BottomUp {}, hierarchy)).is_ok()
+        assert (try calibre.reconcile(forecasts_of(.Cqr)?, calibre.BottomUp {}, hierarchy)).is_err()
+        let series = calibre.Hierarchy.from_attributes(truth.series(), [], total: false)?
+        assert (try calibre.reconcile(flat()?, calibre.Ols {}, series)).is_ok()
+        assert (try calibre.reconcile(forecasts_of(.Cqr)?, calibre.Ols {}, series)).is_err()
+        assert (try calibre.one_step_errors(flat()?, truth, [5, 6])).is_ok()
+        assert (try calibre.one_step_errors(forecasts_of(.Cqr)?, truth, [5, 6])).is_err()
+        let weights = calibre.ExpWeights { window: 6 }
+        assert (try calibre.combine([flat()?, flat()?], weights, truth, [0, 0])).is_ok()
+        assert (try calibre.combine([forecasts_of(.Cqr)?, forecasts_of(.Cqr)?], weights, truth, [0, 0])).is_err()
+    }
+}
+
+test "the mean pinball loss refuses a level outside its range and rows of two lengths" {
+    let truths: Vec<f32> = [1.0, 2.0]
+    assert (try calibre.pinball_loss(truths, truths, 0.9)).is_ok()
+    assert (try calibre.pinball_loss(truths, truths.view_of()[0..1], 0.9)).is_err()
+    for tau in [0.0f64, 1.0, std.f64.NAN] { assert (try calibre.pinball_loss(truths, truths, tau)).is_err() }
+}
+
+test "a replay refuses settings that do not fit the forecasts or the score" {
+    provide { std.tasks.PoolTasks } {
+        let span = calibre.Target.Span { first: 1, last: 3 }
+        let levels: Vec<f64> = [0.6, 0.8]
+        assert accepted(.Span { first: 1, last: 3, columns: 2 }, levels, .Signed, split(6))?
+        // The last column covers steps 3 to 5, and the horizon is 4.
+        assert !accepted(.Span { first: 1, last: 3, columns: 3 }, levels, .Signed, split(6))?
+        // One level for all the nodes, or one per node.
+        assert accepted(span, [0.6], .Signed, split(6))?
+        assert !accepted(span, [], .Signed, split(6))?
+        assert !accepted(span, [0.6, 0.8, 0.9], .Signed, split(6))?
+        for method in censored_methods(6, calibre.Law {}) {
+            assert accepted(span, levels, .Signed, method)?
+            // More demand than sales can lower `|truth - point|`, so a censored score is no limit.
+            assert !accepted(span, levels, .Absolute, method)?
+        }
+        assert accepted(span, levels, .Absolute, bellman(6, calibre.Law { censoring: .AsObserved }, [1.0, 1.0]))?
+        assert !accepted(span, levels, .Absolute, on(calibre.Law { censoring: .AsObserved }, .Aci(calibre.Aci { gamma: 0.2, window: 6 })))?
+        assert !accepted(span, levels, .Signed, bellman(6, calibre.Law {}, [1.0]))?
+        for method in censored_methods(6, calibre.Law { pool: .Some(calibre.Pool { groups: [0, 0], weights: [1.0, 2.0] }) }) {
+            assert accepted(span, levels, .Signed, method)?
+        }
+        for method in censored_methods(6, calibre.Law { pool: .Some(calibre.Pool { groups: [0], weights: [1.0, 2.0] }) }) {
+            assert !accepted(span, levels, .Signed, method)?
+        }
+        for method in censored_methods(6, calibre.Law { pool: .Some(calibre.Pool { groups: [0, 0], weights: [1.0] }) }) {
+            assert !accepted(span, levels, .Signed, method)?
+        }
+    }
+}
+
+test "a replay refuses parameters outside their range" {
+    provide { std.tasks.PoolTasks } {
+        let span = calibre.Target.Span { first: 1, last: 3 }
+        let levels: Vec<f64> = [0.6, 0.8]
+        assert !accepted(.Span { first: 1, last: 3, columns: 0 }, levels, .Signed, split(6))?
+        assert !accepted(.Span { first: 0, last: 3 }, levels, .Signed, split(6))?
+        assert !accepted(.Span { first: 3, last: 2 }, levels, .Signed, split(6))?
+        assert !accepted(.Span { first: 1, last: 5 }, levels, .Signed, split(6))?
+        for level in [0.0f64, 1.0, std.f64.NAN] { assert !accepted(span, [0.6, level], .Signed, split(6))? }
+
+        // The methods at the limits of their range.
+        let good: Vec<Listed> = [
+            risk(.Miss, .Some(0.3)),
+            risk(.Exponential { rate: 0.1 }, .None),
+            risk(.Linear { scale: 0.1 }, .None),
+            planner(1, 5, 0.0, 20.0),
+            planner(1, 5, 20.0, 20.0),
+            planner(std.u64.MAX, 5, 1.0, 20.0),
+        ]
+        for method in good { assert accepted(span, levels, .Signed, method)? }
+
+        let bad: Vec<Listed> = [
+            planner(0, 5, 1.0, 20.0),
+            planner(1, 4, 1.0, 20.0),
+            planner(1, 5, -1.0, 20.0),
+            planner(1, 5, 21.0, 20.0),
+            planner(1, 5, 0.0, 0.0),
+            planner(1, 5, 1.0, std.f64.INFINITY),
+            bellman(6, calibre.Law {}, [1.0, 0.0]),
+        ]
+        for gamma in [0.0f64, -0.2, std.f64.INFINITY, std.f64.NAN] {
+            bad.push(on(calibre.Law {}, .Aci(calibre.Aci { gamma, window: 6 })))
+            bad.push(on(calibre.Law {}, .OnlineRiskControl(calibre.OnlineRiskControl { gamma, window: 6 })))
+            bad.push(on(calibre.Law {}, .Bci(calibre.Bci { gamma, window: 6, lookahead: 1, grid: 5 })))
+        }
+        for target in [0.0f64, 1.0, std.f64.NAN] { bad.push(risk(.Miss, .Some(target))) }
+        for x in [0.0f64, -1.0, std.f64.INFINITY] {
+            bad.push(risk(.Exponential { rate: x }, .None))
+            bad.push(risk(.Linear { scale: x }, .None))
+        }
+        for i in 0..bad.len() {
+            if accepted(span, levels, .Signed, bad[i])? { std.test.fail_msg("the bad method $i is accepted") }
+        }
+        // One minus this level rounds to 1, which is no target for a mean loss.
+        assert !accepted(span, [0.6, 1e-17], .Signed, risk(.Miss, .None))?
+        assert accepted(span, [0.6, 1e-17], .Signed, risk(.Miss, .Some(0.3)))?
+    }
+}
+
+test "each method for censored sales refuses a law outside its range" {
+    provide { std.tasks.PoolTasks } {
+        let span = calibre.Target.Span { first: 1, last: 3 }
+        let levels: Vec<f64> = [0.6, 0.8]
+        let good: Vec<calibre.Law> = [
+            calibre.Law { scale: .Forecast { power: 0.0, floor: 0.1 } },
+            calibre.Law { scale: .Residual { window: 1, floor: 0.1 } },
+        ]
+        for law in good {
+            for method in censored_methods(1, law) { assert accepted(span, levels, .Signed, method)? }
+        }
+        let bad: Vec<calibre.Law> = [
+            calibre.Law { scale: .Forecast { power: -1.0, floor: 1.0 } },
+            calibre.Law { scale: .Forecast { power: std.f64.INFINITY, floor: 1.0 } },
+            calibre.Law { scale: .Residual { window: 0, floor: 1.0 } },
+        ]
+        for x in [0.0f64, -1.0, std.f64.INFINITY] {
+            bad.push(calibre.Law { scale: .Forecast { power: 1.0, floor: x } })
+            bad.push(calibre.Law { scale: .Residual { window: 4, floor: x } })
+            bad.push(calibre.Law { pool: .Some(calibre.Pool { groups: [0, 0], weights: [1.0, x] }) })
+        }
+        for i in 0..bad.len() {
+            for method in censored_methods(6, bad[i]) {
+                if accepted(span, levels, .Signed, method)? { std.test.fail_msg("the bad law $i is accepted") }
+            }
+        }
+        for method in censored_methods(0, calibre.Law {}) { assert !accepted(span, levels, .Signed, method)? }
+    }
+}
+
+test "a replay refuses forecasts that do not fit the panel" {
+    provide { std.tasks.PoolTasks } {
+        let truth = pair(40)?
+        assert (try calibre.replay(alike(2, 4, [5, 39])?, calibre.RollingSplit { window: 6 }, truth, target: .Step, level: [0.6])).is_ok()
+        // An origin after the panel, then fewer series and more.
+        for f in [alike(2, 4, [5, 40])?, alike(1, 4, [5, 6])?, alike(3, 4, [5, 6])?] {
+            assert (try calibre.replay(f, calibre.RollingSplit { window: 6 }, truth, target: .Step, level: [0.6])).is_err()
+        }
+    }
+}

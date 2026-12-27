@@ -52,7 +52,7 @@ priv fn each_seeded(seed: calibre.FitErrors) -> Vec<str> needs { std.tasks.Tasks
     let stock = calibre.InventoryState.new([1.0, 1.0], [])?
     [
         reason_of(try calibre.replay(f, split, sales, target: .Step, level: [0.5], seed: .Some(seed.clone())))
-        reason_of(try calibre.rollout_closed_loop(stock, calibre.OrderUpTo { lead_time: 0 }, f, split, [1.0, 1.0, 1.0, 1.0], COSTS, level: [0.5], seed: .Some(seed.clone())))
+        reason_of(try calibre.rollout_closed_loop(stock, calibre.OrderUpTo { lead_time: 0 }, f, split, sales, COSTS, level: [0.5], seed: .Some(seed.clone())))
     ]
 }
 

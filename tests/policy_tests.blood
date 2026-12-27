@@ -131,7 +131,7 @@ priv fn orders_from<P: calibre.Policy>(move policy: P, move again: P, move in_tr
     let open = calibre.rollout(stock, mut orders, sales, costs)?
     out.append_copy(open.orders)
     out.append_copy(open.arrivals)
-    out.append_copy(calibre.rollout_closed_loop(stock, move again, next, calibre.QuantileTracker { lr: 1.0 }, sales.values(line.settled())?, costs, level: [0.7])?.rollout.arrivals)
+    out.append_copy(calibre.rollout_closed_loop(stock, move again, next, calibre.QuantileTracker { lr: 1.0 }, sales, costs, level: [0.7])?.rollout.arrivals)
     out
 }
 

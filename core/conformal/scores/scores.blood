@@ -1,0 +1,356 @@
+namespace calibre
+
+/// The known scores that a method ranks. With a `Law`, each kind but `All` counts the origins without a
+/// score too.
+@derive(Copy)
+pub enum Window {
+    /// All of them. They are sorted at each call of `quantile`, so name a window when speed counts.
+    All,
+    /// The last finite ones.
+    Scores { last: u64 },
+    /// Those of the last origins, also when an origin has no score.
+    Origins { last: u64 },
+}
+
+@inline(always)
+priv fn longest(window: Window) -> u64 {
+    match window {
+        .All => std.u64.MAX
+        .Scores { last } | .Origins { last } => last
+    }
+}
+
+/// Where the scores are in increasing order.
+@derive(Copy, Eq)
+priv enum Ranking {
+    /// In the window of one node, which slides.
+    Window,
+    /// Nowhere: each call sorts all the scores of one node.
+    All,
+    /// In the law of a pool, or of one node.
+    Law,
+}
+
+/// What a method knows at an origin: the scores of one node and one column whose target is complete, or the law of the pool of
+/// the node. Without a score that counts, every quantile is infinite.
+///
+/// The functions that rank take the scores of `Setup.window`. On a law, they give scaled scores.
+pub struct Scores {
+    /// Level of the threshold. With a pair of thresholds, it is the level of each tail.
+    pub level: f64
+    /// Level of the whole bound.
+    pub band: f64
+    /// Position of the node, and how many there are.
+    pub node: u64
+    pub nodes: u64
+    /// Periods from an origin to the end of its target.
+    pub delay: u64
+    /// How many scores were known at the origin of each score of the seed, for a method that learns a score from the ones
+    /// before it.
+    pub seed_known: Vec<u64>
+    priv ranking: Ranking
+    /// The seed, then one score per origin. NaN is no score. Empty with a law.
+    priv history: Vec<f32>
+    /// Scores of the history whose target is complete.
+    priv known: u64
+    priv ranks: Ranks
+    /// No score that counts in `ranks` is before this one.
+    priv oldest: u64
+    /// A score that went through the ranks or the law has changed since.
+    priv stale: bool
+    priv law: Survival
+    /// Scaled scores `[members, width]` of a pool, NaN where there is none, their flags, and what divided them. The history of a
+    /// member is its seed, then one score per origin.
+    priv scaled: Vec<f64>
+    priv censored: Vec<bool>
+    priv kappa: Vec<f64>
+    priv width: u64
+    /// Scores of the history that went through the law.
+    priv seen: u64
+    /// Usable scores before each one of a member.
+    priv sums: Vec<Usable>
+}
+
+/// The conformal quantile of the scores: a new one is at most this with probability `level`. It is infinite when the scores are
+/// too few for the level, and always without a score or at a level of NaN.
+@inline(always)
+pub fn Scores.quantile(s: Scores, level: f64) -> f64 {
+    match s.ranking {
+        .Window => ranked(s.ranks, conformal_rank(s.ranks.count, level))
+        .All => {
+            let all = sorted_scores(s)
+            ranked(all, conformal_rank(all.count, level))
+        }
+        .Law => law_conformal_quantile(s.law, level)
+    }
+}
+
+/// The lower and the upper threshold of a pair, each one a conformal quantile at `level`: a new score is outside of each with
+/// probability `1 - level`. They are infinite when the scores are too few.
+@inline(always)
+pub fn Scores.tails(s: Scores) -> (f64, f64) {
+    match s.ranking {
+        .Window => {
+            let rank = conformal_rank(s.ranks.count, s.level)
+            (ranked_down(s.ranks, rank), ranked(s.ranks, rank))
+        }
+        .All => {
+            let all = sorted_scores(s)
+            let rank = conformal_rank(all.count, s.level)
+            (ranked_down(all, rank), ranked(all, rank))
+        }
+        .Law => (law_lower_quantile(s.law, s.level), law_conformal_quantile(s.law, s.level))
+    }
+}
+
+/// The smallest score that a share `level` of the scores does not exceed. It is one of them, or NaN without one.
+@inline(always)
+pub fn Scores.empirical(s: Scores, level: f64) -> f64 {
+    match s.ranking {
+        .Window => ranks_at(s.ranks, level)
+        .All => ranks_at(sorted_scores(s), level)
+        .Law => law_empirical(s.law, level)
+    }
+}
+
+/// `empirical` at each of these increasing levels. On a law, one pass finds them all.
+pub fn Scores.empiricals(s: Scores, levels: [f64], mut out: [f64]) {
+    if s.ranking is .Law { return law_empiricals(s.law, levels, mut out) }
+    for i in 0..levels.len() { out[i] = s.empirical(levels[i]) }
+}
+
+/// Share of the scores above each of these increasing thresholds, which it would have missed. NaN without a score.
+pub fn Scores.shares_above(s: Scores, thresholds: [f64], mut out: [f64]) {
+    if s.ranking is .Law { return law_shares_above(s.law, thresholds, mut out) }
+    let all = if s.ranking is .All { sorted_scores(s) } else { s.ranks.clone() }
+    let sorted = all.x.view_of()[0..all.count]
+    for i in 0..thresholds.len() {
+        out[i] = 1.0 - std.slice.partition_point(sorted) { score => score.to_f64() <= thresholds[i] }.to_f64() / all.count.to_f64()
+    }
+}
+
+/// The smallest score, NaN without one.
+@inline(always)
+pub fn Scores.smallest(s: Scores) -> f64 { s.empirical(0.0) }
+
+/// The largest score, NaN without one.
+@inline(always)
+pub fn Scores.largest(s: Scores) -> f64 { s.empirical(1.0) }
+
+/// True when there is no score to rank.
+@inline(always)
+pub fn Scores.is_empty(s: Scores) -> bool {
+    match s.ranking {
+        .Window => s.ranks.count == 0
+        .All => !s.history().any({ x => x.is_finite() })
+        .Law => s.law.entries.is_empty()
+    }
+}
+
+/// The finite scores of a node alone in increasing order.
+@cold
+priv fn sorted_scores(s: Scores) -> Ranks {
+    let x = [x for x in s.history() if x.is_finite()]
+    x.sort_by { a, b => a.cmp(b) }
+    Ranks { count: x.len(), x: move x }
+}
+
+/// The scores of every origin whose target is complete, oldest first, NaN where an origin has none. Those of the seed come
+/// first. It is empty on a law, so a method that reads it says so with `Setup.alone`.
+@inline(always)
+pub fn Scores.history(s: Scores) -> [f32] { s.history.view_of()[0..std.num.min(s.known, s.history.len())] }
+
+/// With a pair of thresholds, each tail gets half of the misses.
+@inline(always)
+priv fn tail_level(level: f64, pair: bool) -> f64 { if pair { (1.0 + level) / 2.0 } else { level } }
+
+/// Scores of a node alone, for a history of `width`.
+priv fn new_scores(window: Window, nodes: u64, width: u64) -> Scores {
+    let sorted = window is .All
+    Scores {
+        level: 0.0, band: 0.0, node: 0, nodes, delay: 0, seed_known: [], ranking: if sorted { .All } else { .Window }
+        history: Vec.filled<f32>(width, std.f32.NAN), known: 0, ranks: new_ranks(if sorted { 0 } else { std.num.min(longest(window), width) })
+        oldest: 0, stale: false, law: Survival {}, scaled: [], censored: [], kappa: [], width: 0, seen: 0, sums: []
+    }
+}
+
+/// Answer for a node from here on, at the level of its whole bound.
+@inline(always)
+priv fn aim(mut s: Scores, node: u64, band: f64, pair: bool) {
+    s.level = tail_level(band, pair)
+    s.band = band
+    s.node = node
+}
+
+/// Forget the scores, and start again after those of a `seed`. `delay` and `seed_known` are those of its schedule.
+priv fn restart(mut s: Scores, delay: u64, seed_known: [u64], seed: [f32]) {
+    let _ = std.slice.copy_from(mut s.history.slice_mut(0, seed.len()), seed)
+    s.delay = delay
+    if !seed_known.is_empty() || !s.seed_known.is_empty() { s.seed_known = seed_known.to_vec() }
+    s.known = 0
+    s.ranks.count = 0
+    s.oldest = 0
+    s.stale = false
+}
+
+/// Give the score of a place in the history, also when it is known already.
+priv fn change_score(mut s: Scores, at: u64, score: f32) {
+    s.history[at] = score
+    if at < s.known { s.stale = true }
+}
+
+/// Take in the first `to` scores of the history, and move the ranks to the last ones of the `window`.
+@inline(always)
+priv fn slide(mut s: Scores, window: Window, to: u64) {
+    match window {
+        .All => { s.known = to }
+        .Scores { last } => slide_ranks(mut s, last, true, to)
+        .Origins { last } => slide_ranks(mut s, last, false, to)
+    }
+}
+
+/// The same for the `last` finite scores, or for those of the `last` origins.
+@inline(always)
+priv fn slide_ranks(mut s: Scores, last: u64, finite: bool, to: u64) {
+    if s.stale { refill(mut s, last, finite) }
+    while s.known < to {
+        let score = s.history[s.known]
+        s.known += 1
+        let counts = if finite { score.is_finite() } else { !score.is_nan() }
+        let full = if finite { counts && s.ranks.count == last } else { s.known > last }
+        if !full {
+            if counts { add_score(mut s.ranks, score) }
+            continue
+        }
+        while finite && !s.history[s.oldest].is_finite() { s.oldest += 1 }
+        let old = s.history[s.oldest]
+        s.oldest += 1
+        if counts {
+            if old.is_nan() { add_score(mut s.ranks, score) } else { swap_score(mut s.ranks, old, score) }
+        } else if !old.is_nan() {
+            drop_score(mut s.ranks, old)
+        }
+    }
+}
+
+/// Rank the scores of the window again, with the ones that changed.
+@cold
+priv fn refill(mut s: Scores, last: u64, finite: bool) {
+    s.stale = false
+    s.ranks.count = 0
+    s.oldest = s.known
+    while s.oldest > 0 && (if finite { s.ranks.count } else { s.known - s.oldest }) < last {
+        s.oldest -= 1
+        let score = s.history[s.oldest]
+        if score.is_finite() || (!finite && !score.is_nan()) { add_score(mut s.ranks, score) }
+    }
+}
+
+/// Scores for the law of a pool, or of a node that reads one.
+priv fn new_pooled(law: Law, by_rank: bool, nodes: u64) -> Scores {
+    Scores { ranking: .Law, law: Survival { by_rank: ranks_pool(law, by_rank) }, ..new_scores(.All, nodes, 0) }
+}
+
+/// True when the ranks of the scores decide, so their weights and their scale do not count.
+priv fn ranks_pool(law: Law, by_rank: bool) -> bool { by_rank && law.censoring is .AsObserved }
+
+/// Start the histories of the members of a pool, each one of `width` scores.
+priv fn restart_pooled(mut s: Scores, delay: u64, members: u64, width: u64) {
+    s.delay = delay
+    s.known = 0
+    s.width = width
+    s.stale = true
+    s.scaled = Vec.filled<f64>(members * width, std.f64.NAN)
+    s.censored = Vec.filled<bool>(members * width, false)
+    s.kappa = Vec.filled<f64>(members * width, 1.0)
+}
+
+/// Take the scores of a member, and scale them. `read` gives a score of its history, and true when it is only a lower limit. `size`
+/// gives the size of the forecast of an origin, and `known` counts the scores that it knows. The law starts again when a score
+/// that it holds is not the same any more: a score that comes late also moves the scales after it.
+@inline
+priv fn load_member(mut s: Scores, member: u64, law: Law, seeds: u64, known: [u64], read: u64 -> (f32, bool), size: u64 -> f64) {
+    let sum = Usable { squares: 0.0, count: 0 }
+    s.sums.clear()
+    s.sums.push(sum)
+    for j in 0..s.width {
+        let at = member * s.width + j
+        let (score, flag) = read(j)
+        let x = score.to_f64()
+        s.kappa[at] = match law.scale {
+            .Unit => 1.0
+            .Forecast { power, floor } => scale_for(if j < seeds { 0.0 } else { size(j - seeds) }, power, floor)
+            .Residual { window, floor } => {
+                if x.is_finite() && !flag { sum = Usable { squares: sum.squares + x * x, count: sum.count + 1 } }
+                s.sums.push(sum)
+                // An origin knows the scores before its own, and one of the seed takes all the ones up to itself.
+                let (from, to): (u64, u64) = if j < seeds { (0, j + 1) } else { (std.u64.saturating_sub(known[j - seeds], window), known[j - seeds]) }
+                residual_scale(s.sums[from], s.sums[to], floor)
+            }
+        }
+        let scaled = if x.is_finite() { x / s.kappa[at] } else { std.f64.NAN }
+        // The scale leaves out the censored scores in every mode.
+        let censored = law.censoring is .KaplanMeier && flag
+        if j < s.seen && (censored != s.censored[at] || scaled.to_bits() != s.scaled[at].to_bits()) { s.stale = true }
+        s.scaled[at] = scaled
+        s.censored[at] = censored
+    }
+}
+
+/// Move the law to the last `window` of the first `to` scores of the history. There is one weight per member, which the ranks of a
+/// pool do not count.
+priv fn slide_pooled(mut s: Scores, weights: [f64], window: u64, to: u64) {
+    s.known = to
+    if s.stale {
+        s.stale = false
+        s.seen = 0
+        clear_survival(mut s.law)
+    }
+    if to == s.seen { return }
+    let oldest = oldest_pooled(s, weights.len(), window, to)
+    for i in 0..weights.len() {
+        for j in std.num.max(s.seen, oldest)..to {
+            let at = i * s.width + j
+            if !s.scaled[at].is_nan() { law_insert(mut s.law, s.scaled[at], s.censored[at], if s.law.by_rank { 1.0 } else { weights[i] }, j) }
+        }
+    }
+    law_turn(mut s.law, oldest)
+    s.seen = to
+}
+
+/// First score of the window that ends at the first `to` scores of the history.
+priv fn oldest_pooled(s: Scores, members: u64, window: u64, to: u64) -> u64 {
+    if !s.law.by_rank { return std.u64.saturating_sub(to, window) }
+    // The ranks of a pool count the origins where one of its nodes has a score.
+    let oldest = to
+    let held: u64 = 0
+    while oldest > 0 && held < window {
+        oldest -= 1
+        for i in 0..members {
+            if !s.scaled[i * s.width + oldest].is_nan() {
+                held += 1
+                break
+            }
+        }
+    }
+    oldest
+}
+
+/// The scaled score of a member at a place of its history, NaN without one.
+@inline(always)
+priv fn scaled_at(s: Scores, member: u64, at: u64) -> f64 { s.scaled[member * s.width + at] }
+
+/// What the scores of a member are divided by at a place of its history.
+@inline(always)
+priv fn scale_at(s: Scores, member: u64, at: u64) -> f64 { s.kappa[member * s.width + at] }
+
+/// What the scaled threshold `theta` of a member cost at a place of its history, NaN without a score or a threshold. A censored
+/// score costs what the law expects. The threshold can be the `lower` one of a pair.
+priv fn cost_at(mut s: Scores, loss: Loss, member: u64, at: u64, theta: f64, lower: bool) -> f64 {
+    let (score, kappa) = (scaled_at(s, member, at), scale_at(s, member, at))
+    if score.is_nan() || theta.is_nan() { return std.f64.NAN }
+    if s.censored[member * s.width + at] {
+        return if lower { expected_lower_loss(mut s.law, loss, theta, score, kappa) } else { expected_loss(mut s.law, loss, theta, score, kappa) }
+    }
+    cost_of(loss, if lower { kappa * theta - kappa * score } else { kappa * score - kappa * theta })
+}

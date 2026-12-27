@@ -238,10 +238,11 @@ priv const SHOP_COSTS: calibre.UnitCosts = calibre.UnitCosts { holding: 0.2, sho
 
 /// Orders of a shop that starts with 4 units, and gets each order before the sales of its period.
 priv fn orders_with(move law: Option<calibre.Law>) -> Vec<f32> needs { std.tasks.Tasks } fails { calibre.Invalid } {
-    let demand: [f32] = [8.0, 7.0, 6.0, 13.0, 5.0, 16.0]
-    let forecasts = calibre.Forecasts.new(names_of(1), Vec.filled<f32>(demand.len(), POINT), 1, [o for o in 0..demand.len()])?
+    // The first origin is the period 0, and the first sales are those of the period after it.
+    let sales = calibre.Panel.complete(names_of(1), [0.0, 8.0, 7.0, 6.0, 13.0, 5.0, 16.0])?
+    let forecasts = calibre.Forecasts.new(names_of(1), Vec.filled<f32>(6, POINT), 1, [o for o in 0..6u64])?
     let done = calibre.rollout_closed_loop(
-        calibre.InventoryState.new([4.0], [])?, calibre.OrderUpTo { lead_time: 0 }, forecasts, STEADY, demand, SHOP_COSTS,
+        calibre.InventoryState.new([4.0], [])?, calibre.OrderUpTo { lead_time: 0 }, forecasts, STEADY, sales, SHOP_COSTS,
         level: [0.7], law: move law,
     )?
     done.rollout.orders.clone()
@@ -302,10 +303,10 @@ impl calibre.Calibrator<()> for Fixed {
 
 /// True when a closed loop takes the method.
 priv fn takes_orders(method: Fixed) -> bool needs { std.tasks.Tasks } fails { calibre.Invalid } {
-    let demand: [f32] = [8.0, 7.0, 6.0]
+    let sales = calibre.Panel.complete(names_of(1), [0.0, 8.0, 7.0, 6.0])?
     let forecasts = calibre.Forecasts.new(names_of(1), Vec.filled<f32>(3, POINT), 1, [0, 1, 2])?
     let stock = calibre.InventoryState.new([4.0], [])?
-    (try calibre.rollout_closed_loop(stock, calibre.OrderUpTo { lead_time: 0 }, forecasts, method, demand, SHOP_COSTS, level: [0.7])).is_ok()
+    (try calibre.rollout_closed_loop(stock, calibre.OrderUpTo { lead_time: 0 }, forecasts, method, sales, SHOP_COSTS, level: [0.7])).is_ok()
 }
 
 test "a method that reads the truths runs in a replay, and never one origin at a time" {

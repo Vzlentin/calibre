@@ -128,20 +128,10 @@ pub fn RolloutResult.total_cost(r: RolloutResult) -> f64 { r.cost_from(0) }
 ///
 /// A demand below 0 is valid: it adds stock.
 pub fn rollout<O: OrderStepper>(initial: InventoryState, mut orders: O, sales: Panel, costs: UnitCosts) -> RolloutResult fails { Invalid } {
-    if sales.count() != initial.count() { fail Invalid { reason: "the sales have ${sales.count()} series and the stock has ${initial.count()}: give them the same series in the same order" } }
     let review = orders.review()
     check_review(review)?
     let decisions = orders.decisions()
-    if decisions.cur >= sales.periods() { fail Invalid { reason: "the first order is at the period ${decisions.cur} and the sales have ${sales.periods()} periods: order inside their calendar" } }
-    let state = with_slots(initial, orders.lead_time())?
-    let settled = settled_after(decisions.cur, orders_of(decisions, review), state.lead_time, review)
-    settled.end = std.num.min(settled.end, sales.periods())
-    let demand = sales.values(settled)?
-    if has_nan(demand) && demand.find_index({ x => x.is_nan() }) is .Some(i) {
-        let periods = settled.end - settled.cur
-        fail Invalid { reason: "series ${sales.series()[i / periods]} has no sales at the period ${settled.cur + i % periods}: a rollout needs them from the period ${settled.cur} to ${settled.end - 1}, 0 where nothing sold" }
-    }
-    settle_orders(state, mut orders, demand, sales.series(), costs)?
+    settle_orders(initial, mut orders, sales, costs, settled_after(decisions.cur, orders_of(decisions, review), orders.lead_time(), review).end)?
 }
 
 /// Periods that sell after the first order, up to the last one that an order covers.
@@ -149,15 +139,27 @@ priv fn settled_after(first_order: u64, orders: u64, lead_time: u64, review: u64
     first_order + 1..std.u64.saturating_add(first_order + 1 + lead_time, std.u64.saturating_mul(orders, review))
 }
 
-/// Place an order per review from the first period of `demand [S, T]` on, and settle each period. The state has the slots of the
-/// lead time.
-priv fn settle_orders<O: OrderStepper>(initial: InventoryState, mut orders: O, demand: [f32], series: [str], costs: UnitCosts) -> RolloutResult fails { Invalid } {
+/// Place an order per review from the first origin that orders on, and settle each period after it, up to the one before `end` or
+/// the last one of the calendar.
+priv fn settle_orders<O: OrderStepper>(initial: InventoryState, mut orders: O, sales: Panel, costs: UnitCosts, end: u64) -> RolloutResult fails { Invalid } {
     let n = initial.count()
-    if demand.len() % n != 0 { fail Invalid { reason: "the demand needs one value per series and period" } }
-    if !all_finite(demand) { fail Invalid { reason: "the demand must be finite" } }
+    if sales.count() != n {
+        fail Invalid { reason: "the sales have ${sales.count()} series and the stock has $n: give them the same series in the same order" }
+    }
+    let first_order = orders.decisions().cur
+    if first_order >= sales.periods() {
+        fail Invalid { reason: "the first order is at the period $first_order and the sales have ${sales.periods()} periods: order inside their calendar" }
+    }
+    let state = with_slots(initial, orders.lead_time())?
+    let settled = first_order + 1..std.num.min(end, sales.periods())
+    let demand = sales.values(settled)?
+    let periods = settled.end - settled.cur
+    if has_nan(demand) && demand.find_index({ x => x.is_nan() }) is .Some(i) {
+        let missing = "series ${sales.series()[i / periods]} has no sales at the period ${settled.cur + i % periods}"
+        fail Invalid { reason: "$missing: a rollout needs them from the period ${settled.cur} to ${settled.end - 1}, 0 where nothing sold" }
+    }
     if !all_units([costs.holding.to_f32(), costs.shortage.to_f32()]) { fail Invalid { reason: "the unit costs must be finite and at least 0" } }
     let review = orders.review()
-    let periods = demand.len() / n
     let decisions = std.num.min(orders_of(orders.decisions(), review), orders_in(periods, review))
     let size = n * periods
     let out = RolloutResult {
@@ -172,7 +174,7 @@ priv fn settle_orders<O: OrderStepper>(initial: InventoryState, mut orders: O, d
         end_inventory: Vec.filled<f32>(size, 0.0)
         holding_cost: Vec.filled<f32>(size, 0.0)
         shortage_cost: Vec.filled<f32>(size, 0.0)
-        final_state: initial.clone()
+        final_state: move state
     }
     for t in 0..periods {
         let placed = if t % review == 0 && t / review < decisions {
@@ -180,7 +182,7 @@ priv fn settle_orders<O: OrderStepper>(initial: InventoryState, mut orders: O, d
         } else {
             OrderResult { orders: Vec.filled<f32>(n, 0.0) }
         }
-        settle(mut out, t, checked_orders(move placed, series)?, demand, costs, costs.holding_each is .Period || (t + 1) % review == 0)
+        settle(mut out, t, checked_orders(move placed, sales.series())?, demand, costs, costs.holding_each is .Period || (t + 1) % review == 0)
         orders.record(t, [out.sales[s * periods + t] for s in 0..n], out.final_state)?
     }
     out

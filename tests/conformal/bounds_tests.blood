@@ -1,17 +1,17 @@
-namespace calibre
+namespace tests.conformal
 
 /// Gives these thresholds, one per origin, to every node.
 priv struct Written { lowers: Vec<f64> = [], uppers: Vec<f64> }
 
-impl Calibrator<u64> for Written {
+impl calibre.Calibrator<u64> for Written {
     fn initial_state(m: Self, alpha: f64) -> u64 { 0 }
 
-    fn threshold(m: Self, mut now: u64, known: Scores) -> f64 {
+    fn threshold(m: Self, mut now: u64, known: calibre.Scores) -> f64 {
         now += 1
         m.uppers[now - 1]
     }
 
-    fn interval(m: Self, mut now: u64, known: Scores) -> (f64, f64) {
+    fn interval(m: Self, mut now: u64, known: calibre.Scores) -> (f64, f64) {
         now += 1
         (m.lowers[now - 1], m.uppers[now - 1])
     }
@@ -19,7 +19,7 @@ impl Calibrator<u64> for Written {
 
 /// The bounds of `m` on the next period of each node, at the origins 0, 1 and so on. Every forecast is 10, and `truths` has
 /// a row per node from the period 1 on.
-priv fn bounds_with(m: Written, truths: [f32], level: [f64], score: Score) -> Bounds needs { std.tasks.Tasks } fails { Invalid } {
+priv fn bounds_with(m: Written, truths: [f32], level: [f64], score: calibre.Score) -> calibre.Bounds needs { std.tasks.Tasks } fails { calibre.Invalid } {
     let count = level.len()
     let width = truths.len() / count
     let sales: Vec<f32> = []
@@ -28,8 +28,8 @@ priv fn bounds_with(m: Written, truths: [f32], level: [f64], score: Score) -> Bo
         sales.append_copy(truths[s * width..(s + 1) * width].to_vec())
     }
     let n = m.uppers.len()
-    let f = Forecasts.new(named(count), Vec.filled<f32>(count * n, 10.0), 1, [o for o in 0..n])?
-    replay(f, m, full(sales, count)?, target: .Step, level: level, score: score)?
+    let f = calibre.Forecasts.new(named(count), Vec.filled<f32>(count * n, 10.0), 1, [o for o in 0..n])?
+    calibre.replay(f, m, full(sales, count)?, target: .Step, level: level, score: score)?
 }
 
 priv fn near_to(a: f64, b: f64) -> bool { std.f64.abs(a - b) < 1e-9 }
@@ -48,19 +48,20 @@ test "the loss is at the level of each node, and a target without a bound costs 
         assert b.unbounded() == 0.5
         assert b.levels == [0.75, 0.5]
         // Bounds that a user makes can have no level, or too few.
-        assert Bounds { levels: [], ..b.clone() }.loss().is_nan() && Bounds { levels: [0.75], ..b.clone() }.loss().is_nan()
+        assert calibre.Bounds { levels: [], ..b.clone() }.loss().is_nan() && calibre.Bounds { levels: [0.75], ..b.clone() }.loss().is_nan()
     }
 }
 
 /// The same bounds, without those of some targets of the first node.
-priv fn without(b: Bounds, targets: std.Range) -> Bounds {
+priv fn without(b: calibre.Bounds, targets: std.Range) -> calibre.Bounds {
     let size = b.columns * b.origins.len()
     let cells = b.cells.clone()
+    // The lower and the upper bounds are the fields 3 and 4 of a node.
     for i in targets {
-        cells[place_of(.Lower, size) + i] = std.f32.NEG_INFINITY
-        cells[place_of(.Upper, size) + i] = std.f32.INFINITY
+        cells[3 * size + i] = std.f32.NEG_INFINITY
+        cells[4 * size + i] = std.f32.INFINITY
     }
-    Bounds { cells: move cells, ..b.clone() }
+    calibre.Bounds { cells: move cells, ..b.clone() }
 }
 
 test "a method never gains by giving no bound, with each score and level" {
@@ -78,14 +79,14 @@ test "a method never gains by giving no bound, with each score and level" {
         let origins = [o for o in 0..n]
         let truth = full(sales, 1)?
         let forecasts = [
-            Forecasts.new(named(1), [fans[5 * o + 2] for o in 0..n], 1, origins.clone())?
-            Forecasts.new(named(1), [fans[5 * (k / 2) + 4 * (k % 2)] for k in 0..2 * n], 1, origins.clone(), [0.05, 0.95])?
-            Forecasts.new(named(1), fans, 1, origins, [0.05, 0.25, 0.5, 0.75, 0.95])?
+            calibre.Forecasts.new(named(1), [fans[5 * o + 2] for o in 0..n], 1, origins.clone())?
+            calibre.Forecasts.new(named(1), [fans[5 * (k / 2) + 4 * (k % 2)] for k in 0..2 * n], 1, origins.clone(), [0.05, 0.95])?
+            calibre.Forecasts.new(named(1), fans, 1, origins, [0.05, 0.25, 0.5, 0.75, 0.95])?
         ]
-        for (score, at) in [(Score.Signed, 0u64), (.Absolute, 0), (.Asymmetric, 0), (.Cqr, 1), (.UpperQuantiles, 2), (.NestedQuantiles, 2)] {
+        for (score, at) in [(calibre.Score.Signed, 0u64), (.Absolute, 0), (.Asymmetric, 0), (.Cqr, 1), (.UpperQuantiles, 2), (.NestedQuantiles, 2)] {
             for level in [0.5f64, 0.6, 0.9, 0.95] {
-                let found: Vec<Bounds> = [replay(forecasts[at], RollingSplit {}, truth, target: .Step, level: [level], score: score)?]
-                if !(score is .Asymmetric) { found.push(replay(forecasts[at], Aci {}, truth, target: .Step, level: [level], score: score)?) }
+                let found: Vec<calibre.Bounds> = [calibre.replay(forecasts[at], calibre.RollingSplit {}, truth, target: .Step, level: [level], score: score)?]
+                if !(score is .Asymmetric) { found.push(calibre.replay(forecasts[at], calibre.Aci {}, truth, target: .Step, level: [level], score: score)?) }
                 for b in found {
                     let loss = b.loss()
                     assert loss < without(b, 0..n).loss()
@@ -99,7 +100,7 @@ test "a method never gains by giving no bound, with each score and level" {
 test "without a missing bound, the loss has the bits of pinball_loss" {
     provide { std.tasks.PoolTasks } {
         let b = bounds_with(Written { uppers: [2.0, 2.0, 2.0, 2.0] }, [10.0, 11.0, 30.0, 12.0], [0.9], .Signed)?
-        assert b.unbounded() == 0.0 && b.loss() == pinball_loss(b.all(.Truth), b.all(.Upper), 0.9)?
+        assert b.unbounded() == 0.0 && b.loss() == calibre.pinball_loss(b.all(.Truth), b.all(.Upper), 0.9)?
     }
 }
 
@@ -125,16 +126,16 @@ test "an interval has a loss for each of its bounds, and needs both of them" {
 test "without a bound, quantile forecasts have their worst bounds around the outer quantiles" {
     provide { std.tasks.PoolTasks } {
         let sales = full([0.0, 12.0, 1.0], 1)?
-        let f = Forecasts.new(named(1), [2.0, 5.0, 9.0, 2.0, 5.0, 9.0], 1, [0, 1], [0.1, 0.5, 0.9])?
+        let f = calibre.Forecasts.new(named(1), [2.0, 5.0, 9.0, 2.0, 5.0, 9.0], 1, [0, 1], [0.1, 0.5, 0.9])?
         let silent = Written { uppers: [NONE, NONE] }
         // The truth 1 is 8 below the upper quantile 9. So the worst bounds are 1 and 17: 11 below 12, and 16 above 1.
-        let upper = replay(f, silent, sales, target: .Step, level: [0.5], score: .UpperQuantiles)?
+        let upper = calibre.replay(f, silent, sales, target: .Step, level: [0.5], score: .UpperQuantiles)?
         assert near_to(upper.loss(), (0.5 * 11.0 + 0.5 * 16.0) / 2.0) && upper.unbounded() == 1.0
         // The truth 12 is 10 above the lower quantile 2. So the worst upper bounds are -1 and 19, and the lower ones -8 and 12.
-        let nested = replay(f, silent, sales, target: .Step, level: [0.5], score: .NestedQuantiles)?
+        let nested = calibre.replay(f, silent, sales, target: .Step, level: [0.5], score: .NestedQuantiles)?
         assert near_to(nested.loss(), (0.75 * 13.0 + 0.25 * 18.0 + 0.25 * 20.0 + 0.75 * 11.0) / 4.0) && nested.unbounded() == 1.0
-        let two = Forecasts.new(named(1), [2.0, 9.0, 2.0, 9.0], 1, [0, 1], [0.1, 0.9])?
-        let cqr = replay(two, silent, sales, target: .Step, level: [0.5], score: .Cqr)?
+        let two = calibre.Forecasts.new(named(1), [2.0, 9.0, 2.0, 9.0], 1, [0, 1], [0.1, 0.9])?
+        let cqr = calibre.replay(two, silent, sales, target: .Step, level: [0.5], score: .Cqr)?
         assert cqr.loss() == nested.loss() && cqr.unbounded() == 1.0
     }
 }
@@ -143,30 +144,35 @@ test "bounds without a truth have no loss, and a target without a forecast is no
     provide { std.tasks.PoolTasks } {
         let sales = full([1.0, 2.0, 3.0, 4.0], 2)?
         // The next period is after the panel.
-        let ahead = replay(Forecasts.new(named(2), [5.0, std.f32.NAN], 1, [1])?, RollingSplit {}, sales, target: .Step, level: [0.5])?
+        let ahead = calibre.replay(calibre.Forecasts.new(named(2), [5.0, std.f32.NAN], 1, [1])?, calibre.RollingSplit {}, sales, target: .Step, level: [0.5])?
         assert ahead.loss().is_nan() && ahead.unbounded() == 1.0
-        let none = replay(Forecasts.new(named(2), [std.f32.NAN, std.f32.NAN], 1, [0])?, RollingSplit {}, sales, target: .Step, level: [0.5])?
+        let none = calibre.replay(calibre.Forecasts.new(named(2), [std.f32.NAN, std.f32.NAN], 1, [0])?, calibre.RollingSplit {}, sales, target: .Step, level: [0.5])?
         assert none.loss().is_nan() && none.unbounded().is_nan()
     }
 }
 
 test "the bounds of a closed loop have a loss too" {
     provide { std.tasks.PoolTasks } {
-        let f = Forecasts.new(named(2), Vec.filled<f32>(12, 4.0), 1, [o for o in 0..6u64])?
-        let demand: Vec<f32> = [3.0, 5.0, 4.0, 6.0, 2.0, 4.0, 8.0, 1.0, 4.0, 7.0, 3.0, 5.0]
-        let costs = UnitCosts { holding: 0.2, shortage: 1.0 }
+        let f = calibre.Forecasts.new(named(2), Vec.filled<f32>(12, 4.0), 1, [o for o in 0..6u64])?
+        let sales = full([0.0, 3.0, 5.0, 4.0, 6.0, 2.0, 4.0, 0.0, 8.0, 1.0, 4.0, 7.0, 3.0, 5.0], 2)?
+        let costs = calibre.UnitCosts { holding: 0.2, shortage: 1.0 }
         // This method always has a bound.
-        let b = rollout_closed_loop(InventoryState.new([4.0, 4.0], [])?, OrderUpTo { lead_time: 0 }, f, QuantileTracker { lr: 1.0, start: 1.0 }, demand, costs, level: [0.75])?.bounds
+        let b = calibre.rollout_closed_loop(calibre.InventoryState.new([4.0, 4.0], [])?, calibre.OrderUpTo { lead_time: 0 }, f, calibre.QuantileTracker { lr: 1.0, start: 1.0 }, sales, costs, level: [0.75])?.bounds
         assert b.levels == [0.75, 0.75] && b.unbounded() == 0.0
-        assert b.loss() > 0.0 && b.loss() == pinball_loss(b.all(.Truth), b.all(.Upper), 0.75)?
+        assert b.loss() > 0.0 && b.loss() == calibre.pinball_loss(b.all(.Truth), b.all(.Upper), 0.75)?
     }
 }
 
 /// The bits of all the values, in the order of the fields.
-priv fn cell_bits(b: Bounds) -> Vec<u32> {
-    let out: Vec<u32> = [x.to_bits() for x in b.cells]
-    for x in b.points { out.push(x.to_bits()) }
+priv fn cell_bits(b: calibre.Bounds) -> Vec<u32> {
+    let out = bits_of(b.cells)
+    out.append_move(bits_of(b.points))
     out
+}
+
+/// True when both have the same series, steps, origins and quantiles, and the same bits.
+priv fn alike_forecasts(a: calibre.Forecasts, b: calibre.Forecasts) -> bool {
+    a.series() == b.series() && a.horizon() == b.horizon() && a.origins() == b.origins() && a.quantiles() == b.quantiles() && bits_of(a.points()) == bits_of(b.points())
 }
 
 test "some nodes keep their forecasts, and their bounds are those of a replay of these nodes alone" {
@@ -175,63 +181,63 @@ test "some nodes keep their forecasts, and their bounds are those of a replay of
         let random = std.rand.seeded(3)
         let data: Vec<f32> = [random.below(20).to_f32() for _ in 0..110u64]
         let flags: Vec<bool> = [random.below(6) == 0 for _ in 0..110u64]
-        let truth = Panel.new(named(3), 40, data.clone(), [0, 40, 70, 110], [0, 10, 0])?.with_censored(flags.clone())?
+        let truth = calibre.Panel.new(named(3), 40, data.clone(), [0, 40, 70, 110], [0, 10, 0])?.with_censored(flags.clone())?
         let points: Vec<f32> = [random.below(20).to_f32() for _ in 0..3 * 4 * 30u64]
         points[7] = std.f32.NAN
         // The last node, then the first one.
         let turned_points = points.slice(240, 360)
         turned_points.append_copy(points.slice(0, 120))
-        let f = Forecasts.new(named(3), move points, 4, [o for o in 5..35u64])?
-        let own = Forecasts.new(["s2", "s0"], move turned_points, 4, f.origins.clone())?
+        let f = calibre.Forecasts.new(named(3), move points, 4, [o for o in 5..35u64])?
+        let own = calibre.Forecasts.new(["s2", "s0"], move turned_points, 4, f.origins().to_vec())?
         let turned = data.slice(70, 110)
         turned.append_copy(data.slice(0, 40))
         let marks = flags.slice(70, 110)
         marks.append_copy(flags.slice(0, 40))
-        let part = Panel.new(["s2", "s0"], 40, move turned, [0, 40, 80], [0, 0])?.with_censored(move marks)?
+        let part = calibre.Panel.new(["s2", "s0"], 40, move turned, [0, 40, 80], [0, 0])?.with_censored(move marks)?
 
         let level: Vec<f64> = [0.5, 0.6, 0.8]
-        for (score, target) in [(Score.Signed, Target.Step), (.Asymmetric, .Span { first: 1, last: 2, columns: 3 })] {
-            let all = replay(f, RollingSplit { window: 9 }, truth, target: target, level: level, score: score)?
+        for (score, target) in [(calibre.Score.Signed, calibre.Target.Step), (.Asymmetric, .Span { first: 1, last: 2, columns: 3 })] {
+            let all = calibre.replay(f, calibre.RollingSplit { window: 9 }, truth, target: target, level: level, score: score)?
             let (few, some) = all.only(f, [2, 0])?
-            assert same_bits(few, own)
-            let alone = replay(own, RollingSplit { window: 9 }, part, target: target, level: [0.8, 0.5], score: score)?
+            assert alike_forecasts(few, own)
+            let alone = calibre.replay(own, calibre.RollingSplit { window: 9 }, part, target: target, level: [0.8, 0.5], score: score)?
             assert cell_bits(some) == cell_bits(alone) && some.censored == alone.censored && some.censored.contains(true)
             assert some.count == 2 && some.columns == alone.columns && some.origins == alone.origins && some.levels == alone.levels
             assert some.loss() == alone.loss() && some.loss() != all.loss()
             let (whole, same) = all.only(f, [0, 1, 2])?
-            assert cell_bits(same) == cell_bits(all) && same_bits(whole, f)
+            assert cell_bits(same) == cell_bits(all) && alike_forecasts(whole, f)
         }
-        let fans = Forecasts.new(named(3), [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0], 1, [20, 21], [0.1, 0.9])?
-        let (one, its) = replay(fans, RollingSplit {}, truth, target: .Step, level: [0.5], score: .Cqr)?.only(fans, [1])?
-        assert same_bits(one, Forecasts.new(["s1"], [5.0, 6.0, 7.0, 8.0], 1, [20, 21], [0.1, 0.9])?) && its.points == [5.0, 6.0, 7.0, 8.0]
+        let fans = calibre.Forecasts.new(named(3), [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0], 1, [20, 21], [0.1, 0.9])?
+        let (one, its) = calibre.replay(fans, calibre.RollingSplit {}, truth, target: .Step, level: [0.5], score: .Cqr)?.only(fans, [1])?
+        assert alike_forecasts(one, calibre.Forecasts.new(["s1"], [5.0, 6.0, 7.0, 8.0], 1, [20, 21], [0.1, 0.9])?) && its.points == [5.0, 6.0, 7.0, 8.0]
 
-        let b = replay(f, RollingSplit {}, truth, target: .Step, level: [0.5])?
+        let b = calibre.replay(f, calibre.RollingSplit {}, truth, target: .Step, level: [0.5])?
         assert why(try b.only(f, [])) == "there is no node to keep: give at least one position"
         assert why(try b.only(f, [0, 3])) == "there is no node 3 among the 3 nodes: the positions start at 0"
         assert why(try b.only(f, [1, 0, 1])) == "the node 1 comes twice: give each position once"
         // Forecasts that were cut before, and those of another day.
-        let late = Forecasts.new(named(3), Vec.filled<f32>(360, 1.0), 4, [o for o in 6..36u64])?
+        let late = calibre.Forecasts.new(named(3), Vec.filled<f32>(360, 1.0), 4, [o for o in 6..36u64])?
         for other in [b.only(f, [0, 1])?.0, late] {
             assert why(try b.only(other, [0])) == "the forecasts do not have the nodes and the origins of the bounds: give the forecasts that the bounds come from"
         }
     }
 }
 
-priv fn same_claim(a: Claim, b: Claim) -> bool {
+priv fn same_claim(a: calibre.Claim, b: calibre.Claim) -> bool {
     a.regime == b.regime && a.delay_aware == b.delay_aware && a.holds == b.holds && a.capped == b.capped && a.covers == b.covers && a.metric == b.metric && a.scope == b.scope && a.censoring_aware == b.censoring_aware
 }
 
 test "the bounds of some nodes keep the claim of all the nodes" {
     provide { std.tasks.PoolTasks } {
         // Between them, the two claims differ from the default one in every field but `delay_aware`.
-        let pool = Law { pool: .Some(Pool { groups: [4, 4] }) }
-        let capped = replay(flat(), Aci { window: 6, cap: true }, pair(40)?, target: .Step, level: [0.8], law: .Some(pool))?
+        let pool = calibre.Law { pool: .Some(calibre.Pool { groups: [4, 4] }) }
+        let capped = calibre.replay(flat()?, calibre.Aci { window: 6, cap: true }, pair(40)?, target: .Step, level: [0.8], law: .Some(pool))?
         assert capped.claim.capped > 0.0 && capped.claim.scope is .Pool && capped.claim.censoring_aware
-        let risk = replay(flat(), OnlineRiskControl { window: 6 }, pair(40)?, target: .Step, level: [0.8])?
+        let risk = calibre.replay(flat()?, calibre.OnlineRiskControl { window: 6 }, pair(40)?, target: .Step, level: [0.8])?
         assert risk.claim.holds && risk.claim.metric is .Risk && risk.claim.covers is .Observed
         for b in [capped, risk] {
             assert b.claim.regime is .LongRun
-            assert same_claim(b.only(flat(), [1])?.1.claim, b.claim)
+            assert same_claim(b.only(flat()?, [1])?.1.claim, b.claim)
         }
     }
 }
@@ -241,14 +247,14 @@ test "forecasts as bounds are those of a method whose threshold is 0" {
         let random = std.rand.seeded(8)
         let points: Vec<f32> = [random.below(1000).to_f32() / 7.0 for _ in 0..2 * 4 * 6u64]
         points[3] = std.f32.NAN
-        let f = Forecasts.new(named(2), move points, 4, [o for o in 0..6u64])?
+        let f = calibre.Forecasts.new(named(2), move points, 4, [o for o in 0..6u64])?
         let truth = full(Vec.filled<f32>(24, 1.0), 2)?
-        for target in [Target.Step, .Span { first: 2, last: 3, columns: 2 }, .Spans { first: [1, 2], last: [4, 2] }] {
-            let zero = replay(f, Written { uppers: Vec.filled<f64>(100, 0.0) }, truth, target: target, level: [0.5])?
+        for target in [calibre.Target.Step, .Span { first: 2, last: 3, columns: 2 }, .Spans { first: [1, 2], last: [4, 2] }] {
+            let zero = calibre.replay(f, Written { uppers: Vec.filled<f64>(100, 0.0) }, truth, target: target, level: [0.5])?
             let b = f.to_bounds(target)?
             assert b.count == 2 && b.columns == zero.columns && b.origins == zero.origins
             assert [x.to_bits() for x in b.points] == [x.to_bits() for x in zero.points]
-            for field in [Field.Threshold, .Lower, .Upper] {
+            for field in [calibre.Field.Threshold, .Lower, .Upper] {
                 let (mine, given) = (b.all(field), zero.all(field))
                 for i in 0..mine.len() { assert mine[i] == given[i] || (mine[i].is_nan() && given[i].is_nan()) }
             }
@@ -261,9 +267,9 @@ test "forecasts as bounds are those of a method whose threshold is 0" {
 
 test "forecasts as bounds need points, and the steps of the target" {
     provide { std.tasks.PoolTasks } {
-        let fans = Forecasts.new(named(1), [1.0, 2.0], 1, [0], [0.1, 0.9])?
+        let fans = calibre.Forecasts.new(named(1), [1.0, 2.0], 1, [0], [0.1, 0.9])?
         assert why(try fans.to_bounds(.Step)) == "a bound without a method needs point forecasts, and these have 2 quantiles: only replay and rollout_closed_loop take quantiles"
-        let one = Forecasts.new(named(1), [1.0], 1, [0])?
+        let one = calibre.Forecasts.new(named(1), [1.0], 1, [0])?
         assert why(try one.to_bounds(.Span { first: 1, last: 3 })) == "the target needs 3 steps and the forecasts have 1: forecast at least 3 steps"
     }
 }

@@ -1,0 +1,71 @@
+namespace calibre
+
+/// A law without a score.
+priv fn empty_law() -> Survival {
+    let law = Survival {}
+    clear_survival(mut law)
+    law
+}
+
+priv fn share_above(law: Survival, threshold: f64) -> f64 {
+    let out: Vec<f64> = [0.0]
+    law_shares_above(law, [threshold], mut out)
+    out[0]
+}
+
+test "the Kaplan-Meier window answers from the scores that it holds now" {
+    let law = empty_law()
+    assert law_quantile(law, 0.5) == std.f64.INFINITY
+    for score in [1.0f64, 2.0, 3.0] { law_insert(mut law, score, false, 1.0, 0) }
+    law_turn(mut law, 0)
+    assert law_quantile(law, 0.5) == 2.0
+    law_insert(mut law, 50.0, false, 1.0, 1)
+    law_turn(mut law, 1)
+    // Only 50 is left, with all the mass.
+    assert law.entries.len() == 1
+    assert law_quantile(law, 0.9) == 50.0
+    assert law_conformal_quantile(law, 0.4) == 50.0
+    assert law_empirical(law, 0.5) == 50.0 && share_above(law, 50.0) == 0.0
+    assert expected_loss(mut law, .Miss, 10.0, 5.0, 1.0) == 1.0
+    clear_survival(mut law)
+    assert law.entries.is_empty()
+    assert law_quantile(law, 0.5) == std.f64.INFINITY
+    assert law_empirical(law, 0.5).is_nan() && share_above(law, 0.0).is_nan()
+}
+
+test "the expected loss of a censored score has the bits of calibre" {
+    // KMSurvival.expected_loss gives 0.5. A sum from the largest score down gives 0.5000000000000001.
+    let law = empty_law()
+    for i in 1..=10u64 { law_insert(mut law, i.to_f64(), i == 2 || (i >= 5 && i <= 7), 1.0, 0) }
+    law_turn(mut law, 0)
+    assert expected_loss(mut law, .Miss, 8.0, 2.0, 1.0) == 0.5
+}
+
+test "a sum has the bits of numpy" {
+    // numpy.sum(1.0 / numpy.arange(1, n + 1)), in one block and in several, then with 0 for the first 11 values.
+    assert numpy_sum(0, 7, 0) { i => 1.0 / (i + 1).to_f64() } == 2.5928571428571425
+    assert numpy_sum(0, 24, 0) { i => 1.0 / (i + 1).to_f64() } == 3.775958177753507
+    assert numpy_sum(0, 300, 0) { i => 1.0 / (i + 1).to_f64() } == 6.282663880299504
+    assert numpy_sum(0, 300, 11) { i => 1.0 / (i + 1).to_f64() } == 3.262786535422159
+}
+
+test "a walk over a law and a search for each value give the same candidates" (seed: u64) {
+    let random = std.tape.fresh(seed)
+    for size in [0u64, 1, 7, 60, 400] {
+        let law = empty_law()
+        for _ in 0..size { law_insert(mut law, random.pick(300).to_f64(), random.pick(5) == 0, 1.0 + random.pick(3).to_f64(), 0) }
+        law_turn(mut law, 0)
+        // Few values search a long law, and many walk over it.
+        for count in [3u64, 90] {
+            let levels = [(i + 1).to_f64() / (count + 1).to_f64() for i in 0..count]
+            let thresholds = Vec.filled<f64>(count, 0.0)
+            let above = Vec.filled<f64>(count, 0.0)
+            law_empiricals(law, levels, mut thresholds)
+            law_shares_above(law, thresholds, mut above)
+            for i in 0..count {
+                let (threshold, share) = (law_empirical(law, levels[i]), share_above(law, thresholds[i]))
+                assert thresholds[i].to_bits() == threshold.to_bits() && above[i].to_bits() == share.to_bits()
+            }
+        }
+    }
+}

@@ -17,18 +17,14 @@ impl Calibrator<()> for EnbPi {
 
     @inline(always)
     fn interval(m: Self, mut now: (), known: Scores) -> (f64, f64) {
-        let held = held_scores(known.ranks)
-        if held.is_empty() { return (std.f64.NEG_INFINITY, std.f64.INFINITY) }
-        shortest(known.band, m.grid) { low, high => (held[empirical_rank(held.len(), low) - 1].to_f64(), held[empirical_rank(held.len(), high) - 1].to_f64()) }
+        if known.is_empty() { return (std.f64.NEG_INFINITY, std.f64.INFINITY) }
+        shortest(known.band, m.grid) { low, high => (known.empirical(low), known.empirical(high)) }
     }
 
-    fn check(m: Self, levels: [f64], score: Score, law: Option<Law>) -> () fails { Invalid } {
-        check_alone(law)?
-        check_shortest(m.grid, score)?
-    }
+    fn check(m: Self, levels: [f64], score: Score, law: Option<Law>) -> () fails { Invalid } { check_shortest(m.grid, score)? }
 
     @inline(always)
-    fn setup(m: Self) -> Setup { Setup { window: .Scores { last: m.window }, learns: false, steps: false } }
+    fn setup(m: Self) -> Setup { Setup { window: .Scores { last: m.window }, learns: false, steps: false, alone: true } }
 }
 
 priv fn check_shortest(grid: u64, score: Score) fails { Invalid } {

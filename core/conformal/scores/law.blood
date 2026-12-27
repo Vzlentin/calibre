@@ -21,6 +21,10 @@ pub enum Scale {
     Residual { window: u64, floor: f64 },
 }
 
+/// Who shares something: a pool of nodes, or each node alone.
+@derive(Copy, Eq)
+pub enum Scope { Pool, Node }
+
 /// Nodes with the same label share their scores.
 pub struct Pool {
     /// One label per node.
@@ -66,13 +70,8 @@ priv fn cost_of(l: Loss, shortfall: f64) -> f64 {
     }
 }
 
-/// Refuse the labels of a pool that are not one per node.
-priv fn check_labels(labels: [u32], count: u64) fails { Invalid } {
-    if labels.len() != count { fail Invalid { reason: "a pool needs one label per node" } }
-}
-
-/// Refuse a setting that does not hold one finite value above 0 per node.
-priv fn check_per_node(name: str, values: [f64], count: u64) fails { Invalid } {
+/// Refuse a setting that does not hold one finite value above 0 per node. For the `check` of a method with a setting per node.
+pub fn check_per_node(name: str, values: [f64], count: u64) fails { Invalid } {
     if values.len() != count { fail Invalid { reason: "$name has ${values.len()} values for $count nodes: give one per node" } }
     for node in 0..count {
         if !is_positive(values[node]) { fail Invalid { reason: "$name is ${values[node]} for the node $node: it must be finite and above 0" } }
@@ -82,7 +81,8 @@ priv fn check_per_node(name: str, values: [f64], count: u64) fails { Invalid } {
 /// Refuse a law that does not fit `count` nodes or the score.
 priv fn check_law(law: Law, count: u64, score: Score) fails { Invalid } {
     if law.censoring is .KaplanMeier && !is_monotone(score) {
-        fail Invalid { reason: "a censored truth is no lower limit of the score ${score_name(score)}: use Signed or UpperQuantiles, or set censoring to AsObserved" }
+        let instead = "use Signed or UpperQuantiles, or set censoring to AsObserved"
+        fail Invalid { reason: "a censored truth is no lower limit of the score ${score_name(score)}: $instead" }
     }
     let valid = match law.scale {
         .Unit => true
@@ -91,7 +91,7 @@ priv fn check_law(law: Law, count: u64, score: Score) fails { Invalid } {
     }
     if !valid { fail Invalid { reason: "a scale needs a floor above 0, a power of at least 0 and a window of at least 1" } }
     if law.pool is .Some(pool) {
-        check_labels(pool.groups, count)?
+        if pool.groups.len() != count { fail Invalid { reason: "a pool needs one label per node" } }
         if !pool.weights.is_empty() { check_per_node("weights", pool.weights, count)? }
     }
 }
@@ -105,16 +105,45 @@ priv fn check_loss(loss: Loss) fails { Invalid } {
     if !valid { fail Invalid { reason: "the rate or the scale of a loss must be finite and above 0" } }
 }
 
-priv fn check_risk(risk: f64) fails { Invalid } {
-    if !(risk > 0.0 && risk < 1.0) { fail Invalid { reason: "target_risk is $risk: it must be above 0 and below 1" } }
+/// Scale of a forecast of this size.
+@inline
+priv fn scale_for(size: f64, power: f64, floor: f64) -> f64 { std.f64.pow(std.f64.max(size, floor), power) }
+
+/// Size of a forecast, or of the middle of its outer quantiles. It is 0 without a forecast.
+priv fn forecast_size(cell: [f32]) -> f64 {
+    let first = cell[0].to_f64()
+    let size = if cell.len() == 1 { std.f64.abs(first) } else { 0.5 * std.f64.abs(first + cell[cell.len() - 1].to_f64()) }
+    if size.is_finite() { size } else { 0.0 }
 }
 
-/// The law that a method reads, `.None` when it ranks the scores of each node alone.
-priv fn law_of(setup: Setup, law: Option<Law>) -> Option<Law> {
-    if law is .Some(given) { return .Some(given.clone()) }
-    let needed = setup.on_law || !(setup.loss is .Miss) || setup.target_risk.is_some() || setup.candidates > 0
-    if needed { .Some(Law { censoring: .AsObserved }) } else { .None }
+/// Finite and uncensored scores of a member, up to a score of its history.
+@derive(Copy)
+priv struct Usable { squares: f64, count: u64 }
+
+/// Root mean square of the usable scores between two places of a history, at least `floor`.
+@inline
+priv fn residual_scale(from: Usable, to: Usable, floor: f64) -> f64 {
+    let count = to.count - from.count
+    let mean = if count > 0 { (to.squares - from.squares) / count.to_f64() } else { 0.0 }
+    std.f64.max(mean.sqrt(), floor)
 }
 
-/// How a method finds a quantile on a law.
-priv fn ranking_on(setup: Setup, law: Law) -> Ranking { if setup.by_rank && law.censoring is .AsObserved { .Pool } else { .Law } }
+/// Refuse a `Scale.Forecast` that is infinite or 0 for one of the forecasts `points [N, C, O]`, or for a seed. `names` has
+/// the series, or nothing when they have no name. A cell has `depth` values.
+priv fn check_scale(law: Option<Law>, points: [f32], depth: u64, columns: u64, origins: [u64], names: [str], seeded: bool) fails { Invalid } {
+    let .Some(shared) = law else { return }
+    let .Forecast { power, floor } = shared.scale else { return }
+    let lowest = scale_for(0.0, power, floor)
+    if seeded && !is_positive(lowest) { fail Invalid { reason: "the floor $floor gives the seed a scale of $lowest with a power of $power: lower power" } }
+    for at in 0..points.len() / depth {
+        let cell = points[at * depth..(at + 1) * depth]
+        let scale = scale_for(forecast_size(cell), power, floor)
+        // A cell without a forecast has no score.
+        if is_positive(scale) || has_nan(cell) { continue }
+        let node = at / origins.len() / columns
+        let o = at % origins.len()
+        let whose = if names.is_empty() { "node $node at the origin number $o" } else { "series ${names[node]} at the origin ${origins[o]}" }
+        let shown = if depth == 1 { "${cell[0]}" } else { "${cell[0]} to ${cell[depth - 1]}" }
+        fail Invalid { reason: "the forecast $shown of $whose gives a scale of $scale with a power of $power: lower power" }
+    }
+}

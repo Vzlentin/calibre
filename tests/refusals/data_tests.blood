@@ -137,7 +137,7 @@ priv fn each_door(horizon: u64, origins: [u64], points: [f32]) -> Vec<str> needs
         reason_of(try { calibre.one_step_errors(brought(sales, horizon, origins, points)?, sales, [1])? })
         reason_of(try { calibre.reconcile(brought(sales, horizon, origins, points)?, calibre.BottomUp {}, pair_and_total()?)? })
         reason_of(try { calibre.replay(brought(sales, horizon, origins, points)?, calibre.RollingSplit {}, sales, target: .Step, level: [0.5])? })
-        reason_of(try { calibre.rollout_closed_loop(stock, calibre.OrderUpTo { lead_time: 0 }, brought(sales, horizon, origins, points)?, calibre.RollingSplit {}, [1.0, 1.0, 1.0, 1.0], COSTS, level: [0.5])? })
+        reason_of(try { calibre.rollout_closed_loop(stock, calibre.OrderUpTo { lead_time: 0 }, brought(sales, horizon, origins, points)?, calibre.RollingSplit {}, sales, COSTS, level: [0.5])? })
     ]
 }
 

@@ -44,7 +44,7 @@ impl Calibrator<Experts> for DtAci {
         let score = seen.score.to_f32()
         let held: u32 = 0
         let above: u32 = 0
-        for x in window_at(seen) {
+        for x in seen.window() {
             held += if x.is_finite() { 1 } else { 0 }
             above += if x >= score && x.is_finite() { 1 } else { 0 }
         }
@@ -75,16 +75,16 @@ impl Calibrator<Experts> for DtAci {
         }
     }
 
+    fn name(m: Self) -> str { "DtAci" }
+
     fn check(m: Self, levels: [f64], score: Score, law: Option<Law>) -> () fails { Invalid } {
-        check_alone(law)?
-        check_single("DtAci", score)?
         if m.gammas.is_empty() { fail Invalid { reason: "the experts need at least one gamma" } }
-        for gamma in m.gammas { check_step(gamma)? }
+        for gamma in m.gammas { check_positive("gamma", gamma)? }
         check_least("interval", m.interval, 2)?
     }
 
     @inline(always)
-    fn setup(m: Self) -> Setup { Setup { window: .Origins { last: m.window }, capped: m.cap, claim: Claim { regime: .LongRun, holds: !m.cap } } }
+    fn setup(m: Self) -> Setup { Setup { window: .Origins { last: m.window }, capped: m.cap, claim: Claim { regime: .LongRun, holds: true }, alone: true } }
 }
 
 /// Pinball loss of a miss rate that is `gap` below the best one.

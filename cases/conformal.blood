@@ -142,7 +142,7 @@ priv fn grid_of(s: Settings) -> calibre.Grid {
 priv enum Job {
     Replay { forecasts: calibre.Forecasts, truth: calibre.Panel, target: calibre.Target, seed: Option<calibre.FitErrors> },
     Steps { targets: calibre.TargetForecasts, seed: Option<calibre.SeedScores>, events: Events },
-    ClosedLoop { state: calibre.InventoryState, rule: Rule, forecasts: calibre.Forecasts, demand: Vec<f32>, stock: Stock, seed: Option<calibre.FitErrors> },
+    ClosedLoop { state: calibre.InventoryState, rule: Rule, forecasts: calibre.Forecasts, sales: calibre.Panel, stock: Stock, seed: Option<calibre.FitErrors> },
 }
 
 priv enum Done {
@@ -157,8 +157,8 @@ priv fn run_method<S, M: calibre.Calibrator<S>>(job: Job, move method: M, levels
     match job {
         .Replay { forecasts, truth, target, seed } => .Replay { bounds: calibre.replay(forecasts, method, truth, target: target, level: levels, score: score, law: move law, seed: seed.clone())? }
         .Steps { targets, seed, events } => .Steps { answer: run_steps(calibre.CalibratorStepper.new(targets.clone(), move method, levels, score, seed, law)?, targets.origins.len(), levels.len(), events)? }
-        .ClosedLoop { state, rule, forecasts, demand, stock, seed } => .ClosedLoop { result: calibre.rollout_closed_loop(
-            state, rule.clone(), forecasts, move method, demand, stock.costs,
+        .ClosedLoop { state, rule, forecasts, sales, stock, seed } => .ClosedLoop { result: calibre.rollout_closed_loop(
+            state, rule.clone(), forecasts, move method, sales, stock.costs,
             level: levels, score: score, law: move law, seed: seed.clone(), order_steps: .Some(stock.order_steps),
         )? }
     }

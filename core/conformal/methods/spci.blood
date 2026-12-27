@@ -40,8 +40,7 @@ pub struct Spci {
 
 /// The last interval, and what gave it.
 priv struct Grown {
-    lower: f64
-    upper: f64
+    last: (f64, f64)
     /// Known scores of the last interval.
     known: u64
     /// How many scores were known at the origin of each score of the history.
@@ -49,49 +48,43 @@ priv struct Grown {
 }
 
 impl Calibrator<Grown> for Spci {
-    fn initial_state(m: Self, alpha: f64) -> Grown { Grown { lower: std.f64.NEG_INFINITY, upper: std.f64.INFINITY, known: std.u64.MAX, ready: [] } }
+    fn initial_state(m: Self, alpha: f64) -> Grown { Grown { last: (std.f64.NEG_INFINITY, std.f64.INFINITY), known: std.u64.MAX, ready: [] } }
 
     fn threshold(m: Self, mut now: Grown, known: Scores) -> f64 { m.interval(mut now, known).1 }
 
     fn interval(m: Self, mut now: Grown, known: Scores) -> (f64, f64) {
         if now.ready.is_empty() { now.ready.append_copy(known.seed_known) }
-        now.ready.push(known.known)
+        let count = known.history().len()
+        now.ready.push(count)
         // It grows again only when a new score is known.
-        if now.known != known.known {
-            now.known = known.known
-            let training = training_of(known.history, known.known, m.window, m.lags, now.ready)
-            let (lower, upper) = if training.targets.len() < m.min_train { (std.f64.NEG_INFINITY, std.f64.INFINITY) } else { forest_interval(training, m, known.band) }
-            now.lower = lower
-            now.upper = upper
+        if now.known != count {
+            now.known = count
+            let training = training_of(known.history(), m.window, m.lags, now.ready)
+            now.last = if training.targets.len() < m.min_train { (std.f64.NEG_INFINITY, std.f64.INFINITY) } else { forest_interval(training, m, known.band) }
         }
-        (now.lower, now.upper)
+        now.last
     }
 
     fn check(m: Self, levels: [f64], score: Score, law: Option<Law>) -> () fails { Invalid } {
-        check_alone(law)?
-        check_forest(m, score)?
+        check_shortest(m.grid, score)?
+        if m.lags == 0 || m.min_train == 0 || m.lags >= m.window || m.min_train > m.window - m.lags {
+            fail Invalid { reason: "a forest needs a lag, a training row, and a window that holds both" }
+        }
+        if m.trees == 0 || m.min_leaf == 0 || m.depth == .Some(0) { fail Invalid { reason: "a forest needs a tree, a depth and a leaf of at least 1" } }
+        let .Given { rows } = m.rows else { return }
+        let at: u64 = 0
+        for size in m.min_train..=m.window - m.lags {
+            if size > (rows.len() - at) / m.trees { fail Invalid { reason: "the trees need more rows" } }
+            for row in rows.view_of()[at..at + m.trees * size] {
+                if row.to_u64() >= size { fail Invalid { reason: "a tree has a row outside its training set" } }
+            }
+            at += m.trees * size
+        }
+        if at != rows.len() { fail Invalid { reason: "the trees have too many rows" } }
     }
 
     @inline(always)
-    fn setup(m: Self) -> Setup { Setup { learns: false, steps: false } }
-}
-
-priv fn check_forest(f: Spci, score: Score) fails { Invalid } {
-    check_shortest(f.grid, score)?
-    if f.lags == 0 || f.min_train == 0 || f.lags >= f.window || f.min_train > f.window - f.lags {
-        fail Invalid { reason: "a forest needs a lag, a training row, and a window that holds both" }
-    }
-    if f.trees == 0 || f.min_leaf == 0 || f.depth == .Some(0) { fail Invalid { reason: "a forest needs a tree, a depth and a leaf of at least 1" } }
-    let .Given { rows } = f.rows else { return }
-    let at: u64 = 0
-    for size in f.min_train..=f.window - f.lags {
-        if size > (rows.len() - at) / f.trees { fail Invalid { reason: "the trees need more rows" } }
-        for row in rows.view_of()[at..at + f.trees * size] {
-            if row.to_u64() >= size { fail Invalid { reason: "a tree has a row outside its training set" } }
-        }
-        at += f.trees * size
-    }
-    if at != rows.len() { fail Invalid { reason: "the trees have too many rows" } }
+    fn setup(m: Self) -> Setup { Setup { learns: false, steps: false, alone: true } }
 }
 
 /// Training rows of a node. The features of a row are the `lags` errors before the position `ends[row]`,
@@ -106,11 +99,10 @@ priv struct Training {
 @inline
 priv fn feature_at(t: Training, end: u64, lag: u64) -> f32 { t.errors[end - t.lags + lag] }
 
-/// The rows of a history whose first `known` scores are known: the errors that were known at the origin
-/// of an error forecast it. `ready` counts them.
-priv fn training_of(scores: [f32], known: u64, window: u64, lags: u64, ready: [u64]) -> Training {
+/// The rows of the known scores: the errors that were known at the origin of an error forecast it. `ready` counts them.
+priv fn training_of(scores: [f32], window: u64, lags: u64, ready: [u64]) -> Training {
     let kept: Vec<u64> = []
-    let j = known
+    let j = scores.len()
     while j > 0 && kept.len() < window {
         j -= 1
         if scores[j].is_finite() { kept.push(j) }
@@ -139,7 +131,9 @@ priv fn Moments.add(mut m: Moments, weight: f64, y: f64) {
     m.squares += weight * y * y
 }
 
-priv fn Moments.minus(m: Moments, part: Moments) -> Moments { Moments { weight: m.weight - part.weight, sum: m.sum - part.sum, squares: m.squares - part.squares } }
+priv fn Moments.minus(m: Moments, part: Moments) -> Moments {
+    Moments { weight: m.weight - part.weight, sum: m.sum - part.sum, squares: m.squares - part.squares }
+}
 
 priv fn Moments.impurity(m: Moments) -> f64 { m.squares / m.weight - (m.sum / m.weight) * (m.sum / m.weight) }
 

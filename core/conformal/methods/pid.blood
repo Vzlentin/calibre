@@ -76,20 +76,18 @@ impl Calibrator<Controller> for ConformalPid {
         if !now.started { start_controller(m, mut now, known) }
         let scale = std.f64.NAN
         let threshold = std.f64.INFINITY
-        if known.known > 0 {
-            let forecast = scorecast(m, known, mut now.recent)
-            if now.proportional.is_nan() {
-                let start = if m.empirical_start { empirical_score(known.ranks, known.level).to_f64() } else { known.quantile(known.level) }
-                if start.is_finite() { now.proportional = start - forecast }
-            }
-            if now.proportional.is_finite() {
-                let size = if m.rolling_scale || now.scale.is_nan() { largest_size(known.ranks) } else { now.scale }
-                let gain = m.ki * size
-                // An infinite or a missing scale also gives a gain that is not finite.
-                if gain.is_finite() {
-                    scale = size
-                    threshold = now.proportional + integral(now, m, gain) + forecast
-                }
+        let forecast = scorecast(m, known, mut now.recent)
+        if now.proportional.is_nan() {
+            let start = if m.empirical_start { known.empirical(known.level) } else { known.quantile(known.level) }
+            if start.is_finite() { now.proportional = start - forecast }
+        }
+        if now.proportional.is_finite() {
+            let size = if m.rolling_scale || now.scale.is_nan() { largest_size(known) } else { now.scale }
+            let gain = m.ki * size
+            // An infinite or a missing scale also gives a gain that is not finite.
+            if gain.is_finite() {
+                scale = size
+                threshold = now.proportional + integral(now, m, gain) + forecast
             }
         }
         now.scales.push(scale)
@@ -105,11 +103,11 @@ impl Calibrator<Controller> for ConformalPid {
         now.updates += 1
     }
 
+    fn name(m: Self) -> str { "ConformalPid" }
+
     fn check(m: Self, levels: [f64], score: Score, law: Option<Law>) -> () fails { Invalid } {
-        check_alone(law)?
-        check_single("ConformalPid", score)?
         if !(m.lr.is_finite() && m.lr >= 0.0 && m.ki.is_finite() && m.ki >= 0.0) { fail Invalid { reason: "lr and ki must be finite and at least 0" } }
-        if !is_positive(m.c_sat) { fail Invalid { reason: "c_sat must be finite and above 0" } }
+        check_positive("c_sat", m.c_sat)?
         let .Some(cast) = m.scorecast else { return }
         if cast.window == 0 { fail Invalid { reason: "a scorecaster needs a window of at least 1" } }
         let (valid, least) = match cast.model {
@@ -129,14 +127,17 @@ impl Calibrator<Controller> for ConformalPid {
             lowest = std.f64.min(lowest, level)
             highest = std.f64.max(highest, level)
         }
-        if smallest_count(lowest) is .Some(count) && count <= m.window { return }
-        let longer = if smallest_count(highest) is .Some(count) { "raise window to at least $count," } else { "no window is long enough, so" }
-        fail Invalid { reason: "ConformalPid can never give a finite bound at the level $highest with a window of ${m.window}: $longer set empirical_start, or give a seed that is known at the first origin" }
+        if scores_needed(lowest) is .Some(count) && count <= m.window { return }
+        let never = "ConformalPid can never give a finite bound at the level $highest with a window of ${m.window}"
+        let longer = if scores_needed(highest) is .Some(count) { "raise window to at least $count," } else { "no window is long enough, so" }
+        fail Invalid { reason: "$never: $longer set empirical_start, or give a seed that is known at the first origin" }
     }
 
     // The integral bounds the sum of the errors. Without it, nothing does.
     @inline(always)
-    fn setup(m: Self) -> Setup { Setup { window: .Origins { last: m.window }, claim: Claim { regime: .LongRun, holds: m.ki > 0.0 }, pending: m.pending } }
+    fn setup(m: Self) -> Setup {
+        Setup { window: .Origins { last: m.window }, claim: Claim { regime: .LongRun, holds: m.ki > 0.0 }, pending: m.pending, alone: true }
+    }
 }
 
 /// Least squares line from each score to the next one, `ahead` steps after the last one. The row needs 3
@@ -157,10 +158,12 @@ priv fn ar1(row: [f64], ahead: u64, slope_limit: f64) -> f64 {
 }
 
 /// Forecast of the score that ends `known.delay` periods from now, 0 without a scorecaster or a score.
+@inline(always)
 priv fn scorecast(m: ConformalPid, known: Scores, mut row: Vec<f64>) -> f64 {
     let .Some(cast) = m.scorecast else { return 0.0 }
+    let history = known.history()
     row.clear()
-    for x in recent_scores(known, std.num.min(m.window, cast.window)) {
+    for x in history[std.u64.saturating_sub(history.len(), std.num.min(m.window, cast.window))..] {
         if x.is_finite() { row.push(x.to_f64()) }
     }
     let n = row.len()
@@ -185,19 +188,19 @@ priv fn deviation(row: [f64]) -> f64 {
 /// Start from the last finite scores of the seed: their quantile, and their spread as the scale.
 priv fn start_controller(m: ConformalPid, mut now: Controller, known: Scores) {
     now.started = true
-    let finite = [x for x in recent_scores(known, known.known) if x.is_finite()]
-    if finite.is_empty() { return }
-    let last = finite.view_of()[window_start(finite.len(), m.window)..].to_vec()
-    last.sort_by { a, b => a.cmp(b) }
-    now.scale = deviation([x.to_f64() for x in last])
-    now.proportional = last[empirical_rank(last.len(), known.level) - 1].to_f64() - scorecast(m, known, mut now.recent)
+    let last = [x.to_f64() for x in known.history() if x.is_finite()]
+    if last.is_empty() { return }
+    last = last.slice(std.u64.saturating_sub(last.len(), m.window), last.len())
+    last.sort()
+    now.scale = deviation(last)
+    now.proportional = last[empirical_rank(last.len(), known.level) - 1] - scorecast(m, known, mut now.recent)
 }
 
 /// Largest size of a score, NaN without one.
 @inline
-priv fn largest_size(ranks: Ranks) -> f64 {
-    if ranks.count == 0 { return std.f64.NAN }
-    std.f64.max(std.f32.max(std.f32.abs(ranked(ranks, 1)), std.f32.abs(largest_score(ranks))).to_f64(), LEAST_SCALE)
+priv fn largest_size(known: Scores) -> f64 {
+    if known.is_empty() { return std.f64.NAN }
+    std.f64.max(std.f64.max(std.f64.abs(known.smallest()), std.f64.abs(known.largest())), LEAST_SCALE)
 }
 
 /// The integral of the errors, infinite where the tangent has no value. `gain` is `ki` times the scale.

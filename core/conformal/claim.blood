@@ -22,20 +22,16 @@ pub enum Quantity {
 @derive(Copy, Eq)
 pub enum Metric { Coverage, Risk }
 
-/// Who shares something: a pool of nodes, or each node alone.
-@derive(Copy, Eq)
-pub enum Scope { Pool, Node }
-
 /// The guarantee that a method claims for its bounds. The defaults claim nothing.
 @derive(Copy)
 pub struct Claim {
     pub regime: Regime = .Unproven
     /// A score counts only once its target is complete.
     pub delay_aware: bool = true
-    /// The regime holds with these settings.
+    /// The regime holds with these settings. Never with `Setup.capped`, because a cap lowers some thresholds.
     pub holds: bool = false
     /// Share of the thresholds that a cap made finite. It is a mean over the target columns, where nodes whose target
-    /// ends later count as another column. For `Bci`, the share issued at the largest lambda.
+    /// ends later count as another column. For a method that plans, the share of the thresholds that are the widest it has.
     pub capped: f64 = 0.0
     pub covers: Quantity = .Latent
     pub metric: Metric = .Coverage
@@ -72,13 +68,14 @@ priv fn capped_share(slices: [Tally]) -> f64 {
     if count == 0 { 0.0 } else { sum / count.to_f64() }
 }
 
-/// The claim of a method on these scores. `flagged` tells that a target of the origins is censored.
-priv fn claim_of(setup: Setup, law: Option<Law>, slices: [Tally], flagged: bool) -> Claim {
-    let claim = Claim { capped: capped_share(slices), covers: if flagged { .Observed } else { .Latent }, ..setup.claim }
+/// What a method that proves `proven` claims on these scores. `by_rank` and `capped` are those of its `Setup`, and `flagged` tells
+/// that a target of the origins is censored.
+priv fn claim_of(proven: Claim, by_rank: bool, capped: bool, law: Option<Law>, slices: [Tally], flagged: bool) -> Claim {
+    let claim = Claim { holds: proven.holds && !capped, capped: capped_share(slices), covers: if flagged { .Observed } else { .Latent }, ..proven }
     let .Some(shared) = law else { return claim }
     claim.scope = if shared.pool is .Some(_) { .Pool } else { .Node }
     // Ranks take the scores as they are, so only a flag makes a difference.
-    if ranking_on(setup, shared) is .Pool { return claim }
+    if ranks_pool(shared, by_rank) { return claim }
     claim.censoring_aware = shared.censoring is .KaplanMeier
     claim.covers = if claim.censoring_aware { .Latent } else { .Observed }
     claim

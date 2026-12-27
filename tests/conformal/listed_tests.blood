@@ -1,0 +1,368 @@
+// What the tests of the conformal methods and of the closed loop share: two series, their forecasts, and every method.
+//
+// Blood has no list of methods with different states. The tests that loop over methods keep them in `Listed`, and
+// `use_method` is the only `match` over all of them.
+namespace tests.conformal
+
+/// The names of `n` series.
+pub fn named(n: u64) -> Vec<str> { ["s$i" for i in 0..n] }
+
+/// Series that all span the calendar.
+priv fn full(values: [f32], n: u64) -> calibre.Panel fails { calibre.Invalid } { calibre.Panel.complete(named(n), values.to_vec())? }
+
+/// Two series over 40 periods. After the period `cut`, the second has other sales and other flags.
+priv fn pair(cut: u64) -> calibre.Panel fails { calibre.Invalid } { pair_values(cut)?.with_censored(pair_flags(cut))? }
+
+/// `pair` without its flags.
+priv fn pair_values(cut: u64) -> calibre.Panel fails { calibre.Invalid } {
+    let values: Vec<f32> = [((i * 7) % 11).to_f32() for i in 0..40u64]
+    for i in 0..40u64 { values.push(if i > cut { 900.0 } else { ((i * 5) % 13).to_f32() }) }
+    full(values, 2)?
+}
+
+priv fn pair_flags(cut: u64) -> Vec<bool> { [(i % 40 % 11 == 3) != (i >= 40 && i % 40 > cut) for i in 0..80u64] }
+
+/// The same forecast for both series of `pair` and 4 steps, at the origins 5 to 35.
+priv fn flat() -> calibre.Forecasts fails { calibre.Invalid } { alike(2, 4, [o for o in 5..36u64])? }
+
+/// Forecasts of 4 for each of these series, steps and origins.
+pub fn alike(count: u64, horizon: u64, origins: [u64]) -> calibre.Forecasts fails { calibre.Invalid } {
+    calibre.Forecasts.new(named(count), Vec.filled<f32>(count * horizon * origins.len(), 4.0), horizon, origins.to_vec())?
+}
+
+/// Why a call refuses its input.
+priv fn why<T>(result: Result<T, calibre.Invalid>) -> str {
+    match result {
+        .Ok(_) => "no refusal"
+        .Err(e) => e.reason.clone()
+    }
+}
+
+/// The bits of some values.
+pub fn bits_of(xs: [f32]) -> Vec<u32> { [x.to_bits() for x in xs] }
+
+/// Every score.
+pub const SCORES: [calibre.Score; 6] = [.Signed, .Absolute, .Asymmetric, .Cqr, .UpperQuantiles, .NestedQuantiles]
+
+/// True for a score on quantile forecasts.
+pub fn reads_quantiles(score: calibre.Score) -> bool { score is .Cqr | .UpperQuantiles | .NestedQuantiles }
+
+/// Every method of the library.
+pub enum Method {
+    RollingSplit(calibre.RollingSplit), NexCp(calibre.NexCp), EnbPi(calibre.EnbPi), Spci(calibre.Spci), Aci(calibre.Aci), DtAci(calibre.DtAci)
+    ConformalPid(calibre.ConformalPid), QuantileTracker(calibre.QuantileTracker), RiskControl(calibre.RiskControl)
+    OnlineRiskControl(calibre.OnlineRiskControl), Bci(calibre.Bci),
+}
+
+/// A method and the law of its calls.
+pub struct Listed { method: Method, law: Option<calibre.Law> }
+
+pub fn alone(move method: Method) -> Listed { Listed { method: move method, law: .None } }
+
+pub fn on(law: calibre.Law, move method: Method) -> Listed { Listed { method: move method, law: .Some(law.clone()) } }
+
+pub fn split(window: u64) -> Listed { alone(.RollingSplit(calibre.RollingSplit { window })) }
+
+pub fn tracker(lr: f64, start: f64) -> Listed { alone(.QuantileTracker(calibre.QuantileTracker { lr, start })) }
+
+pub fn pid(settings: calibre.ConformalPid) -> Listed { alone(.ConformalPid(settings.clone())) }
+
+/// Scores and flags that a stepper gets just before its step number `before`.
+priv struct Event { before: u64, j: u64, c: u64, scores: Vec<f32>, flags: Vec<bool> }
+
+/// What a stepper gave: the thresholds of each step, and those of `finish`.
+priv struct Stepped { steps: Vec<Vec<f32>>, thresholds: Vec<f32>, claim: calibre.Claim }
+
+/// The policy of a closed loop.
+pub enum Rule { UpTo(calibre.OrderUpTo), Projected(calibre.ProjectedOrderUpTo) }
+
+/// What a test does with a method.
+pub enum Use {
+    Replay { forecasts: calibre.Forecasts, truth: calibre.Panel, target: calibre.Target, level: Vec<f64>, score: calibre.Score, seed: Option<calibre.FitErrors> },
+    Steps { targets: calibre.TargetForecasts, level: Vec<f64>, score: calibre.Score, seed: Option<calibre.SeedScores>, events: Vec<Event> },
+    /// Calls that a stepper refuses, next to a twin that does not get them.
+    Refusals { targets: calibre.TargetForecasts, level: Vec<f64>, score: calibre.Score },
+    ClosedLoop {
+        state: calibre.InventoryState,
+        rule: Rule,
+        forecasts: calibre.Forecasts,
+        sales: calibre.Panel,
+        level: Vec<f64>,
+        score: calibre.Score,
+        seed: Option<calibre.FitErrors>,
+        order_steps: Option<u64>,
+    },
+}
+
+pub enum Found { Bounds(calibre.Bounds), Stepped(Stepped), ClosedLoop(calibre.ClosedLoopResult), Nothing }
+
+pub fn use_listed(l: Listed, use: Use) -> Found needs { std.tasks.Tasks, std.test.Asserts } fails { calibre.Invalid } {
+    match move l.method.clone() {
+        .RollingSplit(m) => use_method(move m, l.law, use)?
+        .NexCp(m) => use_method(move m, l.law, use)?
+        .EnbPi(m) => use_method(move m, l.law, use)?
+        .Spci(m) => use_method(move m, l.law, use)?
+        .Aci(m) => use_method(move m, l.law, use)?
+        .DtAci(m) => use_method(move m, l.law, use)?
+        .ConformalPid(m) => use_method(move m, l.law, use)?
+        .QuantileTracker(m) => use_method(move m, l.law, use)?
+        .RiskControl(m) => use_method(move m, l.law, use)?
+        .OnlineRiskControl(m) => use_method(move m, l.law, use)?
+        .Bci(m) => use_method(move m, l.law, use)?
+    }
+}
+
+priv fn use_method<S, M: calibre.Calibrator<S> + std.Clone>(move m: M, law: Option<calibre.Law>, use: Use) -> Found needs { std.tasks.Tasks, std.test.Asserts } fails { calibre.Invalid } {
+    match use {
+        .Replay { forecasts, truth, target, level, score, seed } => {
+            .Bounds(calibre.replay(forecasts, m, truth, target: target, level: level, score: score, law: law.clone(), seed: seed.clone())?)
+        }
+        .Steps { targets, level, score, seed, events } => {
+            let stepper = calibre.CalibratorStepper.new(targets.clone(), move m, level, score, seed, law)?
+            let steps: Vec<Vec<f32>> = []
+            for o in 0..targets.origins.len() {
+                for e in events {
+                    if e.before == o { stepper.record(e.j, e.c, e.scores, e.flags)? }
+                }
+                steps.push(stepper.step()?)
+            }
+            let (thresholds, claim) = stepper.finish()
+            .Stepped(Stepped { steps: move steps, thresholds: move thresholds, claim })
+        }
+        .Refusals { targets, level, score } => {
+            let stepper = calibre.CalibratorStepper.new(targets.clone(), move m.clone(), level, score, .None, law)?
+            let twin = calibre.CalibratorStepper.new(targets.clone(), move m, level, score, .None, law)?
+            check_refusals(mut stepper, mut twin, targets.origins.len())?
+            .Nothing
+        }
+        .ClosedLoop { state, rule, forecasts, sales, level, score, seed, order_steps } => {
+            let how = calibre.ClosedLoopOptions { level, score, law: law.clone(), seed: seed.clone(), order_steps }
+            let costs = calibre.UnitCosts { holding: 0.2, shortage: 1.0 }
+            .ClosedLoop(match rule {
+                .UpTo(p) => calibre.rollout_closed_loop(state, p.clone(), forecasts, move m, sales, costs, how)?
+                .Projected(p) => calibre.rollout_closed_loop(state, p.clone(), forecasts, move m, sales, costs, how)?
+            })
+        }
+    }
+}
+
+/// The refused calls change nothing: the twin sees none of them. There are 2 nodes, 2 columns and `n` origins.
+priv fn check_refusals<S, M: calibre.Calibrator<S>>(mut stepper: calibre.CalibratorStepper<S, M>, mut twin: calibre.CalibratorStepper<S, M>, n: u64) needs { std.test.Asserts } fails { calibre.Invalid } {
+    let flags: Vec<bool> = [false, false]
+    for o in 0..n {
+        assert (try stepper.record(n, 0, [90.0, 90.0], flags)).is_err()
+        assert (try stepper.record(0, 2, [90.0, 90.0], flags)).is_err()
+        assert (try stepper.record(0, 0, [90.0], flags)).is_err()
+        assert (try stepper.record(0, 0, [90.0, 90.0, 90.0], flags)).is_err()
+        assert (try stepper.record(0, 0, [90.0, 90.0], [false])).is_err()
+        assert (try stepper.record_truths(n, 0, [90.0, 90.0], flags)).is_err()
+        assert (try stepper.record_truths(0, 2, [90.0, 90.0], flags)).is_err()
+        assert (try stepper.record_truths(0, 0, [90.0], flags)).is_err()
+        assert (try stepper.record_truths(0, 0, [90.0, 90.0], [false])).is_err()
+        // The last target of the last column is inside.
+        for c in 0..2u64 {
+            let score = (o * 7 % 11).to_f32()
+            stepper.record(o, c, [score, -score], flags)?
+            twin.record(o, c, [score, -score], flags)?
+        }
+        assert bits_of(stepper.step()?) == bits_of(twin.step()?)
+    }
+    assert (try stepper.step()).is_err()
+    assert (try stepper.step()).is_err()
+}
+
+/// `replay` with a listed method.
+priv fn replay_listed(f: calibre.Forecasts, l: Listed, truth: calibre.Panel, target: calibre.Target, level: [f64], score: calibre.Score, seed: Option<calibre.FitErrors> = .None) -> calibre.Bounds needs { std.tasks.Tasks, std.test.Asserts } fails { calibre.Invalid } {
+    let use: Use = .Replay { forecasts: f.clone(), truth: truth.clone(), target, level: level.to_vec(), score, seed: seed.clone() }
+    let .Bounds(b) = use_listed(l, use)? else { fail calibre.Invalid { reason: "no bounds" } }
+    b
+}
+
+/// Every step of a stepper with a listed method. The events come in order.
+priv fn step_listed(targets: calibre.TargetForecasts, l: Listed, level: [f64], score: calibre.Score, move events: Vec<Event>, seed: Option<calibre.SeedScores> = .None) -> Stepped needs { std.tasks.Tasks, std.test.Asserts } fails { calibre.Invalid } {
+    let .Stepped(s) = use_listed(l, .Steps { targets: targets.clone(), level: level.to_vec(), score, seed: seed.clone(), events: move events })? else { fail calibre.Invalid { reason: "no steps" } }
+    s
+}
+
+/// True when a stepper takes the method.
+priv fn takes_steps(targets: calibre.TargetForecasts, l: Listed, level: [f64], score: calibre.Score, seed: Option<calibre.SeedScores> = .None) -> bool needs { std.tasks.Tasks, std.test.Asserts } {
+    (try step_listed(targets, l, level, score, [], seed)).is_ok()
+}
+
+// The methods with their usual settings, and the scores that they take.
+
+/// A method and the score that it calibrates.
+pub struct Trial { score: calibre.Score, method: Listed }
+
+/// Forecasts with the shape of `flat`, and these quantiles in each cell.
+priv fn fan(cell: [f32], quantiles: [f64]) -> calibre.Forecasts fails { calibre.Invalid } {
+    let points: Vec<f32> = []
+    for _ in 0..2 * 4 * 31u64 { points.append_copy(cell.to_vec()) }
+    calibre.Forecasts.new(named(2), move points, 4, [o for o in 5..36u64], quantiles.to_vec())?
+}
+
+/// The kind of forecast that a score needs.
+priv fn forecasts_of(score: calibre.Score) -> calibre.Forecasts fails { calibre.Invalid } {
+    if reads_quantiles(score) { fan([3.0, 9.0], [0.25, 0.75])? } else { flat()? }
+}
+
+/// Two columns, on one step for quantiles and on a total of three steps for points.
+priv fn target_of(score: calibre.Score) -> calibre.Target {
+    if reads_quantiles(score) { .Span { first: 2, last: 2, columns: 2 } } else { .Span { first: 1, last: 3, columns: 2 } }
+}
+
+/// Two nodes and two columns, whose targets end 3 and 4 periods after the origins 5 to 35.
+priv fn columns_of(score: calibre.Score) -> calibre.TargetForecasts fails { calibre.Invalid } {
+    let f = forecasts_of(score)?
+    let points = f.points()[0..f.points().len() / 2].to_vec()
+    calibre.TargetForecasts { points: move points, delays: [3, 4, 3, 4], origins: [o for o in 5..36u64], columns: 2, quantiles: f.quantiles().to_vec() }
+}
+
+/// True when `replay` takes this method, score and seed for the two nodes of `pair`.
+priv fn replayed(score: calibre.Score, method: Listed, seed: Option<calibre.FitErrors>) -> bool needs { std.tasks.Tasks, std.test.Asserts } fails { calibre.Invalid } {
+    let truth = pair(40)?
+    (try replay_listed(forecasts_of(score)?, method, truth, target_of(score), [0.6, 0.8], score, seed)).is_ok()
+}
+
+/// A controller that forecasts its scores.
+priv fn controller() -> calibre.ConformalPid { calibre.ConformalPid { lr: 0.3, window: 6, scorecast: .Some(calibre.Scorecast { model: .Ar1 { slope_limit: 0.9 } }) } }
+
+/// The split where the nodes of a label rank their scores together.
+priv fn pooled_split(window: u64, groups: [u32]) -> Listed {
+    on(calibre.Law { pool: .Some(calibre.Pool { groups: groups.to_vec() }), censoring: .AsObserved }, .RollingSplit(calibre.RollingSplit { window }))
+}
+
+priv fn aci(gamma: f64, window: u64) -> Listed { alone(.Aci(calibre.Aci { gamma, window })) }
+
+priv fn nexcp(rho: f64, window: u64) -> Listed { alone(.NexCp(calibre.NexCp { rho, window })) }
+
+priv fn enbpi(window: u64, grid: u64) -> Listed { alone(.EnbPi(calibre.EnbPi { window, grid })) }
+
+priv fn spci(settings: calibre.Spci) -> Listed { alone(.Spci(settings.clone())) }
+
+priv fn grid_control(loss: calibre.Loss, grid: calibre.Grid) -> Listed { alone(.RiskControl(calibre.RiskControl { loss, grid: grid.clone() })) }
+
+priv fn experts(gammas: [f64], interval: u64, window: u64, cap: bool) -> Listed { alone(.DtAci(calibre.DtAci { gammas: gammas.to_vec(), interval, window, cap })) }
+
+/// A small forest, with rows drawn from a seed.
+priv fn forest(seed: u64) -> calibre.Spci { calibre.Spci { window: 9, lags: 2, min_train: 2, grid: 5, trees: 4, min_leaf: 1, rows: .Drawn { seed } } }
+
+/// Risk control over five candidates, for the kind of threshold of the score.
+priv fn risk_grid(score: calibre.Score) -> Listed {
+    let unit: f64 = if score.is_probability() { 0.001 } else { 1.0 }
+    grid_control(.Miss, calibre.Grid {
+        upper: [unit * x for x in [1.0f64, 5.0, 20.0, 400.0, 990.0]]
+        lower: if score is .Asymmetric { [0.0, -5.0, -20.0, -400.0, -990.0] } else { [] }
+    })
+}
+
+/// The methods that have no steps.
+pub fn batch_trials() -> Vec<Trial> {
+    let out: Vec<Trial> = [
+        Trial { score: .Asymmetric, method: enbpi(6, 5) },
+        Trial { score: .Asymmetric, method: spci(forest(3)) },
+    ]
+    for score in SCORES {
+        out.push(Trial { score, method: nexcp(0.95, 6) })
+        out.push(Trial { score, method: risk_grid(score) })
+    }
+    out
+}
+
+priv fn all_trials() -> Vec<Trial> {
+    let out = trials()
+    out.append_move(batch_trials())
+    out
+}
+
+/// True when `replay` takes this method for the score.
+pub fn taken(score: calibre.Score, method: Listed) -> bool needs { std.tasks.Tasks, std.test.Asserts } fails { calibre.Invalid } { replayed(score, method, .None)? }
+
+/// Check that `replay` takes each method of `good`, and none of `bad`.
+priv fn check_limits(score: calibre.Score, good: Vec<Listed>, bad: Vec<Listed>) needs { std.tasks.Tasks, std.test.Asserts } fails { calibre.Invalid } {
+    for i in 0..good.len() {
+        if !taken(score, good[i])? { std.test.fail_msg("the good method $i is refused") }
+    }
+    for i in 0..bad.len() {
+        if taken(score, bad[i])? { std.test.fail_msg("the bad method $i is accepted") }
+    }
+}
+
+/// The methods with steps: those without a law, on each kind of threshold, and those for censored
+/// sales. No method mixes the two nodes.
+priv fn trials() -> Vec<Trial> {
+    let out: Vec<Trial> = []
+    for score in SCORES {
+        out.push(Trial { score, method: split(6) })
+        out.push(Trial { score, method: pooled_split(6, [7, 3]) })
+        out.push(Trial { score, method: tracker(if score.is_probability() { 0.1 } else { 2.0 }, 0.0) })
+        if !(score is .Asymmetric) {
+            out.push(Trial { score, method: aci(0.2, 6) })
+            out.push(Trial { score, method: experts([0.05, 0.3], 10, 6, false) })
+            out.push(Trial { score, method: pid(controller()) })
+        }
+        if score is .Signed | .UpperQuantiles {
+            for method in censored_methods(6, calibre.Law {}) { out.push(Trial { score, method: method.clone() }) }
+        }
+    }
+    out
+}
+
+/// Errors of `flat` at the origins 0 to 4. The changed origins have much lower errors than the others.
+priv fn seed(changed: Vec<u64>) -> calibre.FitErrors fails { calibre.Invalid } {
+    let errors: Vec<f32> = []
+    for node in 0..2u64 {
+        for h in 0..4u64 {
+            for k in 0..5u64 { errors.push(if changed.contains(k) { -300.0 - (k * 50).to_f32() } else { ((node + h + k * 3) % 7).to_f32() - 3.0 }) }
+        }
+    }
+    calibre.FitErrors.new(named(2), move errors, 4, [0, 1, 2, 3, 4])?
+}
+
+/// Lower then upper bounds `[2, C, O]` of a node, as bits.
+priv fn bits(b: calibre.Bounds, node: u64) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for field in [calibre.Field.Lower, calibre.Field.Upper] {
+        for x in b.of(node, field) { out.push(x.to_bits()) }
+    }
+    out
+}
+
+/// Scores of the two nodes for a target that ends at the period `end`. The second node can have another score.
+/// The scores on a curve are probabilities.
+priv fn scores_at(score: calibre.Score, end: u64, other: bool) -> Vec<f32> {
+    let unit: f32 = if score.is_probability() { 0.0625 } else { 1.0 }
+    [unit * (((end * 7) % 11).to_f32() - 4.0), unit * (if other { 900.0 } else { ((end * 5) % 13).to_f32() - 4.0 })]
+}
+
+priv fn flags_at(end: u64, other: bool) -> Vec<bool> { [end % 11 == 3, (end % 11 == 3) != other] }
+
+/// Each method for censored sales, with the same window and law of the scores.
+priv fn censored_methods(window: u64, law: calibre.Law) -> Vec<Listed> {
+    [
+        on(law, .RollingSplit(calibre.RollingSplit { window })),
+        on(law, .Aci(calibre.Aci { gamma: 0.2, window })),
+        on(law, .OnlineRiskControl(calibre.OnlineRiskControl { gamma: 0.2, window })),
+        bellman(window, law, [1.0, 1.0]),
+    ]
+}
+
+priv fn bellman(window: u64, law: calibre.Law, cost_weights: [f64]) -> Listed {
+    on(law, .Bci(calibre.Bci { window, lookahead: 2, grid: 9, cost_weights: cost_weights.to_vec() }))
+}
+
+/// Bellman conformal inference with these settings of the plan.
+priv fn planner(lookahead: u64, grid: u64, lambda_init: f64, lambda_max: f64) -> Listed {
+    on(calibre.Law {}, .Bci(calibre.Bci { window: 6, lookahead, grid, lambda_init, lambda_max }))
+}
+
+/// Online risk control with this loss and this target risk.
+priv fn risk(loss: calibre.Loss, target_risk: Option<f64>) -> Listed {
+    on(calibre.Law {}, .OnlineRiskControl(calibre.OnlineRiskControl { loss, gamma: 0.2, window: 6, target_risk }))
+}
+
+/// True when `replay` takes these settings for the two nodes of `pair`.
+priv fn accepted(target: calibre.Target, levels: [f64], score: calibre.Score, method: Listed) -> bool needs { std.tasks.Tasks, std.test.Asserts } fails { calibre.Invalid } {
+    let truth = pair(40)?
+    (try replay_listed(flat()?, method, truth, target, levels, score)).is_ok()
+}

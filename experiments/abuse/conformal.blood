@@ -33,6 +33,7 @@ priv fn loss_of(d: Dial) -> calibre.Loss needs { std.sys.Stdio } {
 /// The law of a method that takes one. The other ones refuse it.
 priv fn law_of(d: Dial, kind: str, count: u64) -> Option<calibre.Law> needs { std.sys.Stdio } {
     if kind == "RollingSplit-pool" { return .Some(calibre.Law { pool: .Some(calibre.Pool { groups: d.tags("groups", [(i % 2).to_u32() for i in 0..count]) }), censoring: .AsObserved }) }
+    // `Asking-alone` reads the scores of each node alone.
     let takes_one = kind.ends_with("-law") || kind == "OnlineRiskControl" || kind == "Bci" || kind == "Asking"
     if d.flag("law", takes_one) != takes_one { return if takes_one { .None } else { .Some(calibre.Law {}) } }
     if !takes_one { return .None }
@@ -85,17 +86,63 @@ priv fn spci_of(d: Dial) -> calibre.Spci needs { std.sys.Stdio } {
     }
 }
 
-/// A method that a user can write: the quantile at a level of his own, and settings that the library reads.
-@derive(Copy)
-priv struct Asking { level: f64, window: calibre.Window, capped: bool, loss: calibre.Loss, target_risk: Option<f64>, by_rank: bool }
+/// A method that a user can write: the answer of the function `name` at a level of his own, and settings that the library reads.
+priv struct Asking { name: str, level: f64, window: calibre.Window, capped: bool, loss: calibre.Loss, target_risk: Option<f64>, by_rank: bool }
 
 impl calibre.Calibrator<()> for Asking {
     fn initial_state(m: Self, alpha: f64) -> () {}
-    fn threshold(m: Self, mut now: (), known: calibre.Scores) -> f64 { known.quantile(m.level) }
-    fn setup(m: Self) -> calibre.Setup { calibre.Setup { window: m.window, capped: m.capped, loss: m.loss, target_risk: m.target_risk, by_rank: m.by_rank } }
+
+    fn threshold(m: Self, mut now: (), known: calibre.Scores) -> f64 {
+        let out: Vec<f64> = [0.0, 0.0]
+        let found = match m.name {
+            "Scores.tails" => known.tails().1
+            "Scores.empirical" => known.empirical(m.level)
+            "Scores.empiricals" => {
+                known.empiricals([m.level, 1.0], mut out)
+                out[0]
+            }
+            "Scores.shares_above" => {
+                known.shares_above([m.level, 30.0], mut out)
+                out[1]
+            }
+            "Scores.smallest" => known.smallest()
+            "Scores.largest" => known.largest()
+            "Scores.history" => known.history().len().to_f64()
+            "Scores.is_empty" => if known.is_empty() { 1.0 } else { 0.0 }
+            _ => known.quantile(m.level)
+        }
+        // Without a score, some of them have no answer.
+        if found.is_nan() { std.f64.INFINITY } else { found }
+    }
+
+    fn learn(m: Self, mut now: (), seen: calibre.Outcome) {
+        match m.name {
+            "Outcome.window" => { let _ = seen.window().len() }
+            "Outcome.cost_at" => { let _ = seen.cost_at(-m.level, m.level) }
+            _ => {}
+        }
+    }
+
+    fn plan(m: Self, mut now: (), columns: calibre.TargetColumns, mut thresholds: [f64]) -> bool {
+        for c in 0..thresholds.len() {
+            columns.widths(c, [m.level], mut thresholds[c..c + 1])
+            if !(thresholds[c] >= 0.0 && thresholds[c].is_finite()) && !(columns.score is .NestedQuantiles) { thresholds[c] = std.f64.NEG_INFINITY }
+        }
+        false
+    }
+
+    fn setup(m: Self) -> calibre.Setup {
+        calibre.Setup {
+            window: m.window, capped: m.capped, loss: m.loss, target_risk: m.target_risk, by_rank: m.by_rank, plans: m.name == "TargetColumns.widths"
+            reads_truths: m.name == "Outcome.cost_at", alone: is_alone(m.name)
+        }
+    }
 }
 
-priv fn asking_of(d: Dial) -> Asking needs { std.sys.Stdio } {
+/// True for a function that only answers for the scores of a node alone.
+priv fn is_alone(name: str) -> bool { name == "Scores.history" || name.starts_with("Outcome.") }
+
+priv fn asking_of(d: Dial, name: str) -> Asking needs { std.sys.Stdio } {
     let window: calibre.Window = match d.turn("ranked", ["All", "Origins", "Scores-0", "Origins-0", "Scores-max"]) {
         "All" => .All
         "Origins" => .Origins { last: 11 }
@@ -105,7 +152,7 @@ priv fn asking_of(d: Dial) -> Asking needs { std.sys.Stdio } {
         _ => .Scores { last: 11 }
     }
     let target_risk: Option<f64> = if d.flag("own-target", false) { .Some(d.real("target_risk", 0.1)) } else { .None }
-    Asking { level: d.real("asked", 0.7), window, capped: d.flag("cap", false), loss: loss_of(d), target_risk, by_rank: d.flag("by_rank", false) }
+    Asking { name: name.clone(), level: d.real("asked", 0.7), window, capped: d.flag("cap", false), loss: loss_of(d), target_risk, by_rank: d.flag("by_rank", false) }
 }
 
 /// What the checks of the bounds have to know of a method.
@@ -121,7 +168,8 @@ priv struct Nature {
 
 /// Run a method on `count` nodes, with settings that fit them.
 priv fn calibrated(name: str, d: Dial) -> str needs { std.sys.Stdio, std.tasks.Tasks } fails { calibre.Invalid } {
-    let kind = if name == "Scores.quantile" { "Asking" } else if name == "rollout_closed_loop" { d.choose("method", LOOPED) } else { d.choose("method", METHODS) }
+    let asks = name.starts_with("Scores.") || name.starts_with("Outcome.") || name.starts_with("TargetColumns.")
+    let kind = if asks { if is_alone(name) { "Asking-alone" } else { "Asking" } } else if name == "rollout_closed_loop" { d.choose("method", LOOPED) } else { d.choose("method", METHODS) }
     let p = if name == "replay" { panel_of(d, "truth")? } else { plain_panel(d)? }
     let law = law_of(d, kind, p.count())
     let run = Run { name: name.clone(), kind: kind.clone(), panel: move p, law: move law }
@@ -167,7 +215,7 @@ priv fn calibrated(name: str, d: Dial) -> str needs { std.sys.Stdio, std.tasks.T
             }
             calibrate_with(d, move m, run, plain)?
         }
-        _ => calibrate_with(d, asking_of(d), run, plain)?
+        _ => calibrate_with(d, asking_of(d, name), run, plain)?
     }
 }
 
@@ -344,7 +392,9 @@ priv fn stepped<S, M: calibre.Calibrator<S>>(d: Dial, move m: M, run: Run, natur
     let flags = Vec.filled<bool>(if d.flag("flags-short", false) { 2 } else { 3 }, d.flag("flagged", false))
     let tails: u64 = if score is .Asymmetric { 2 } else { 1 }
     let known = Vec.filled<bool>(count, false)
-    let is_record = run.name == "CalibratorStepper.record"
+    let gives_truths = run.name == "CalibratorStepper.record_truths" || run.name == "CalibratorStepper.to_bounds"
+    let is_record = run.name == "CalibratorStepper.record" || run.name == "CalibratorStepper.record_truths"
+    let (node, column): (u64, u64) = if run.name == "CalibratorStepper.bound" { (d.position("node", 3), d.position("column", 2)) } else { (0, 0) }
     let later = if is_record { d.position("j-later", 100) } else { 0 }
     let second = if is_record { d.position("c", 2) } else { 1 }
     for o in 0..steps {
@@ -355,16 +405,67 @@ priv fn stepped<S, M: calibre.Calibrator<S>>(d: Dial, move m: M, run: Run, natur
         for i in 0..now.len() { known[i / (2 * tails)] = known[i / (2 * tails)] || now[i].is_finite() }
         let given = scores.clone()
         if o == infinite_at && !given.is_empty() { given[0] = std.f32.INFINITY }
-        for column in [0u64, second] { s.record(std.u64.saturating_add(o, later), column, given, flags)? }
+        if run.name == "CalibratorStepper.bound" {
+            let (lower, upper) = s.bound(node, column)
+            if finite && (lower.is_nan() || upper.is_nan()) { return "a finite forecast has a bound that is NaN" }
+        }
+        let j = std.u64.saturating_add(o, later)
+        for c in [0u64, second] { if gives_truths { s.record_truths(j, c, given, flags)? } else { s.record(j, c, given, flags)? } }
     }
     if run.name == "CalibratorStepper.step" && d.turn("steps", ["one-more"]) == "one-more" { let _ = s.step()? }
     for node in 0..count {
         if finite && steps == most && !known[node] && never_finite(nature, run, levels[if levels.len() == 1 { 0 } else { node }], score) { return TOO_SHORT }
     }
+    if run.name == "CalibratorStepper.targets" && s.targets().origins.len() != most { return "not the origins of the forecasts" }
+    if run.name == "CalibratorStepper.to_bounds" {
+        let b = s.to_bounds()
+        return if b.all(.Truth).len() == count * 2 * most && b.count == count { "" } else { "not one truth for each node, column and origin" }
+    }
     if run.name != "CalibratorStepper.finish" { return "" }
     let (out, claim) = calibre.CalibratorStepper.finish(move s)
     if out.len() != count * 2 * tails * most { return "not one threshold for each node, column and origin" }
     if claim.capped >= 0.0 && claim.capped <= 1.0 { "" } else { "a share outside of 0 and 1" }
+}
+
+/// The inputs of a stepper, from the forecasts and the errors of a `replay`.
+priv fn stepper_inputs(name: str, d: Dial) -> str needs { std.sys.Stdio, std.tasks.Tasks } fails { calibre.Invalid } {
+    let score = score_of(d, .Signed)
+    let f = inputs_of(d, score, usual_names())?
+    let target = target_of(d.turn("target", ["span", "shifted", "reversed", "first-0", "past", "max", "columns-0", "columns-max", "stride-0", "stride-max"]))
+    let steps = if target is .Step { f.horizon() } else { 1 }
+    if name == "SeedScores.new" {
+        let errors = if seed_of(d, usual_names())? is .Some(given) { given.clone() } else { calibre.FitErrors.new(usual_names(), Vec.filled<f32>(3 * STEPS, 1.0), STEPS, [4])? }
+        let past = calibre.SeedScores.new(errors, f, target, score)?
+        return if past.scores.len() == past.censored.len() && past.scores.len() >= 3 * steps * past.origins.len() { "" } else { "not one score for each target" }
+    }
+    let t = calibre.TargetForecasts.new(f, target)?
+    if t.points.len() != t.delays.len() * t.origins.len() * std.num.max(t.quantiles.len(), 1) { return "not one forecast for each target" }
+    for i in 0..t.delays.len() {
+        let (first, last) = target.steps(i / t.columns, i % t.columns)
+        if first == 0 || first > last || last > f.horizon() || t.delays[i] != last { return "a target outside of the forecasts" }
+    }
+    ""
+}
+
+/// The functions that a method with settings or scores of its own can call.
+priv fn method_tools(name: str, d: Dial) -> str needs { std.sys.Stdio } fails { calibre.Invalid } {
+    match name {
+        "check_per_node" => {
+            let values = d.shares("values", [1.0, 2.0, 3.0])
+            calibre.check_per_node("speed", values, d.count("nodes", 3, 3))?
+            if values.all({ x => x > 0.0 && x.is_finite() }) { "" } else { "a value that is not finite and above 0 is taken" }
+        }
+        "empirical_rank" => {
+            let count = d.count("count", 4, 4)
+            let rank = calibre.empirical_rank(count, d.real("level", 0.5))
+            if count == 0 || (rank >= 1 && rank <= count) { "" } else { "a rank outside of the scores" }
+        }
+        "scores_needed" => {
+            let level = d.real("level", 0.9)
+            if calibre.scores_needed(level) is .Some(count) && (count == 0 || level >= 1.0) { "a level that no number of scores reaches has one" } else { "" }
+        }
+        _ => if score_of(d, .Signed).is_probability() && !on_quantiles(score_of(d, .Signed)) { "a probability without quantiles" } else { "" }
+    }
 }
 
 /// Bounds in a form that a user can give them: every field is public.

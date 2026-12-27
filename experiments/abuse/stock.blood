@@ -85,11 +85,11 @@ impl calibre.OrderStepper for Placing {
 const FIRST_ORDER: u64 = 25
 
 /// Sales of the three series: none up to the first order, then `demand`.
-priv fn sales_after(demand: [f32]) -> calibre.Panel fails { calibre.Invalid } {
+priv fn sales_after(first: u64, demand: [f32]) -> calibre.Panel fails { calibre.Invalid } {
     let data: Vec<f32> = []
     let width = demand.len() / 3
     for s in 0..3u64 {
-        for _ in 0..FIRST_ORDER + 1 { data.push(0.0) }
+        for _ in 0..first + 1 { data.push(0.0) }
         data.append_copy(demand[s * width..(s + 1) * width].to_vec())
     }
     // With values left over, the panel refuses them all.
@@ -131,7 +131,7 @@ priv fn policies(name: str, d: Dial) -> str needs { std.sys.Stdio, std.tasks.Tas
     if name == "Outlook.step" {
         let policy = Reading { node: d.position("node", 3), h: d.count("h", 1, STEPS) }
         let orders = stepper_of(d, policy)?
-        return result_fault(calibre.rollout(calibre.InventoryState.new([5.0, 3.0, 8.0])?, mut orders, sales_after([1.0, 1.0, 1.0])?, calibre.UnitCosts { holding: 0.2, shortage: 1.0 })?)
+        return result_fault(calibre.rollout(calibre.InventoryState.new([5.0, 3.0, 8.0])?, mut orders, sales_after(FIRST_ORDER, [1.0, 1.0, 1.0])?, calibre.UnitCosts { holding: 0.2, shortage: 1.0 })?)
     }
     if d.choose("policy", ["OrderUpTo", "ProjectedOrderUpTo"]) == "OrderUpTo" {
         let _ = stepper_of(d, plain_order(settings_of(d)))?
@@ -154,7 +154,7 @@ priv fn rolled(name: str, d: Dial) -> str needs { std.sys.Stdio, std.tasks.Tasks
     let kind = if name == "rollout" { d.choose("orders", ["Placing", "OrderUpTo", "ProjectedOrderUpTo"]) } else { "Placing" }
     let (state, why) = state_of(d)?
     if !why.is_empty() { return why }
-    let sales = sales_after(d.reals("demand", [(i % 5).to_f32() for i in 0..18u64]))?
+    let sales = sales_after(FIRST_ORDER, d.reals("demand", [(i % 5).to_f32() for i in 0..18u64]))?
     let costs = costs_of(d)
     let r = match kind {
         "Placing" => {
@@ -195,10 +195,10 @@ priv fn loop_with<S, M: calibre.Calibrator<S>, P: calibre.Policy>(d: Dial, move 
     if !why.is_empty() { return why }
     let score = score_of(d, .Signed)
     let f = inputs_of(d, score, run.panel.series())?
-    let demand = d.reals("demand", [(i % 5).to_f32() for i in 0..54u64])
+    let sales = sales_after(FIRST, d.reals("demand", [(i % 5).to_f32() for i in 0..54u64]))?
     let order_steps = d.limit("order_steps", .None)
     let levels = levels_of(d, 3)
-    let out = calibre.rollout_closed_loop(state, move policy, f, move m, demand, costs_of(d), level: levels, score: score, law: run.law.clone(), seed: seed_of(d, run.panel.series())?, order_steps: order_steps)?
+    let out = calibre.rollout_closed_loop(state, move policy, f, move m, sales, costs_of(d), level: levels, score: score, law: run.law.clone(), seed: seed_of(d, run.panel.series())?, order_steps: order_steps)?
     if out.bounds.count != 3 || out.bounds.origins.len() != out.rollout.decisions { return "not a bound for each series and decision" }
     result_fault(out.rollout)
 }

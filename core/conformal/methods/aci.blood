@@ -23,12 +23,12 @@ impl Calibrator<f64> for Aci {
     @inline(always)
     fn learn(m: Self, mut rate: f64, seen: Outcome) { rate -= m.gamma * seen.error }
 
-    fn check(m: Self, levels: [f64], score: Score, law: Option<Law>) -> () fails { Invalid } {
-        check_single("Aci", score, law.is_some())?
-        check_step(m.gamma)?
-        if law is .Some(_) { check_monotone("Aci on a law", score)? }
-    }
+    fn name(m: Self) -> str { "Aci" }
+
+    fn needs_increasing(m: Self, law: Option<Law>) -> bool { law.is_some() }
+
+    fn check(m: Self, levels: [f64], score: Score, law: Option<Law>) -> () fails { Invalid } { check_positive("gamma", m.gamma)? }
 
     @inline(always)
-    fn setup(m: Self) -> Setup { Setup { window: .Origins { last: m.window }, capped: m.cap, claim: Claim { regime: .LongRun, holds: !m.cap } } }
+    fn setup(m: Self) -> Setup { Setup { window: .Origins { last: m.window }, capped: m.cap, claim: Claim { regime: .LongRun, holds: true } } }
 }

@@ -109,6 +109,20 @@ priv fn followed_by(a: calibre.RolloutResult, b: calibre.RolloutResult) -> calib
     }
 }
 
+/// Sales whose `demand [S, T]` starts one period after the first origin.
+priv fn sales_after(first: u64, demand: [f32], series: [str]) -> calibre.Panel fails { calibre.Invalid } {
+    calibre.Panel.complete(series.to_vec(), joined(Vec.filled<f32>(series.len() * (first + 1), 0.0), demand, series.len()))?
+}
+
+/// The rollout from the origin `first` on, up to the end of the calendar: the Python calibre goes on to sell after the last
+/// period that an order covers.
+priv fn sold_out(move r: calibre.RolloutResult, first: u64, sales: calibre.Panel, stock: Stock) -> calibre.RolloutResult fails { calibre.Invalid } {
+    let last = first + r.periods
+    if last + 1 >= sales.periods() { return r }
+    let rest = Nothing { lead_time: stock.lead_time, decisions: last..sales.periods() }
+    followed_by(r, calibre.rollout(r.final_state, mut rest, sales, stock.costs)?)
+}
+
 /// The outcome of a rollout, with the capped flags when `flags` is true.
 priv fn put_outcome(mut all: Vec<f32>, r: calibre.RolloutResult, flags: bool, start_step: u64) {
     all.append_copy(r.orders)
@@ -166,15 +180,9 @@ priv fn run_rollout(mut w: Words, mut out: std.bytes.Bytes) fails { calibre.Inva
     let decisions = 0..std.num.min(stock.order_steps, origins.len())
     let forecasts = calibre.Forecasts.new(["s$i" for i in 0..count], move steps, horizon, move origins)?
     let stepper = calibre.PolicyStepper.new(move rule, forecasts, bounds, decisions)?
-    // The first origin is the period 0, so the demand starts at the period 1.
-    let sales = calibre.Panel.complete(forecasts.series().to_vec(), joined(Vec.filled<f32>(count, 0.0), demand, count))?
+    let sales = sales_after(0, demand, forecasts.series())?
     let result = calibre.rollout(state, mut stepper, sales, stock.costs)?
-    // The Python calibre goes on to sell after the last period that an order covers.
-    if result.periods + 1 < sales.periods() {
-        let rest = Nothing { lead_time: stock.lead_time, decisions: result.periods..sales.periods() }
-        result = followed_by(result, calibre.rollout(result.final_state, mut rest, sales, stock.costs)?)
-    }
-    put_outcome(mut all, result, true, stock.start_step)
+    put_outcome(mut all, sold_out(move result, 0, sales, stock)?, true, stock.start_step)
     put(mut out, all)
 }
 
@@ -196,11 +204,11 @@ priv fn closed_case(mut w: Words) -> Vec<f32> needs { std.tasks.Tasks } fails { 
     let origins = points.len() / (count * horizon * std.num.max(s.quantiles.len(), 1))
     let forecasts = calibre.Forecasts.new(["s$i" for i in 0..count], move points, horizon, [origin + o for o in 0..origins], s.quantiles.clone())?
     let seed = seed_of(forecasts, move errors, move error_origins)?
-    let start_step = stock.start_step
-    let job: Job = .ClosedLoop { state: move state, rule: move rule, forecasts: move forecasts, demand: move demand, stock: move stock, seed: move seed }
+    let sales = sales_after(origin, demand, forecasts.series())?
+    let job: Job = .ClosedLoop { state: move state, rule: move rule, forecasts: move forecasts, sales: sales.clone(), stock: stock.clone(), seed: move seed }
     let .ClosedLoop { result: r } = run_job(job, s, s.levels)? else { return [] }
     let all: Vec<f32> = []
-    put_outcome(mut all, r.rollout, false, start_step)
+    put_outcome(mut all, sold_out(r.rollout.clone(), origin, sales, stock)?, false, stock.start_step)
     put_replay(mut all, r.bounds, score)
     all
 }

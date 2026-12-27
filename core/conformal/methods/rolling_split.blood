@@ -13,29 +13,21 @@ pub struct RollingSplit {
     pub cap: bool = false
 }
 
-impl Calibrator<Rank> for RollingSplit {
-    fn initial_state(m: Self, alpha: f64) -> Rank { new_rank() }
+impl Calibrator<()> for RollingSplit {
+    fn initial_state(m: Self, alpha: f64) -> () {}
 
     @inline(always)
-    fn threshold(m: Self, mut now: Rank, known: Scores) -> f64 {
-        if known.ranking is .Window { ranked(known.ranks, rank_of(mut now, known.ranks, known.level)).to_f64() } else { known.quantile(known.level) }
-    }
+    fn threshold(m: Self, mut now: (), known: Scores) -> f64 { known.quantile(known.level) }
 
     @inline(always)
-    fn interval(m: Self, mut now: Rank, known: Scores) -> (f64, f64) {
-        if known.ranking is .Window {
-            let rank = rank_of(mut now, known.ranks, known.level)
-            return (ranked_down(known.ranks, rank).to_f64(), ranked(known.ranks, rank).to_f64())
-        }
-        let count = law_size(known.law)
-        let rank = conformal_rank(count, known.level)
-        if rank > count { (std.f64.NEG_INFINITY, std.f64.INFINITY) } else { (law_score(known.law, count + 1 - rank), law_score(known.law, rank)) }
-    }
+    fn interval(m: Self, mut now: (), known: Scores) -> (f64, f64) { known.tails() }
 
     fn check(m: Self, levels: [f64], score: Score, law: Option<Law>) -> () fails { Invalid } {
         let models = law is .Some(given) && given.censoring is .KaplanMeier
         if m.cap && !models { fail Invalid { reason: "a rolling split only has a cap on a Kaplan-Meier law" } }
-        if models { check_single("RollingSplit on a Kaplan-Meier law", score, true)? }
+        if models && score is .Asymmetric {
+            fail Invalid { reason: "RollingSplit on a Kaplan-Meier law moves one threshold, and the score Asymmetric has two: use Signed" }
+        }
         if law is .Some(given) && !models {
             let plain = given.pool is .Some(pool) && pool.weights.is_empty() && given.scale is .Unit
             if !plain { fail Invalid { reason: "without a model of the censored scores, a rolling split takes a pool without weights or scale" } }

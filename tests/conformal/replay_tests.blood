@@ -1,0 +1,445 @@
+// What the methods give: bounds that never read a later target, a stepper that gives those of a replay, and claims.
+namespace tests.conformal
+
+/// Bits of both nodes, then the claim.
+priv fn all_bits(b: calibre.Bounds) -> (Vec<u32>, calibre.Quantity, calibre.Scope, bool) {
+    let out = bits(b, 0)
+    out.append_move(bits(b, 1))
+    (move out, b.claim.covers, b.claim.scope, b.claim.censoring_aware)
+}
+
+/// A pair of thresholds that start at -1 and 1. A miss moves its threshold out by 0.75, and a hit moves it in by 0.25.
+@derive(Copy)
+priv struct Fence {}
+
+@derive(Copy)
+priv struct Posts { lower: f64, upper: f64 }
+
+impl calibre.Calibrator<Posts> for Fence {
+    fn initial_state(m: Self, alpha: f64) -> Posts { Posts { lower: -1.0, upper: 1.0 } }
+    fn threshold(m: Self, mut now: Posts, known: calibre.Scores) -> f64 { now.upper }
+    fn interval(m: Self, mut now: Posts, known: calibre.Scores) -> (f64, f64) { (now.lower, now.upper) }
+    fn learn(m: Self, mut now: Posts, seen: calibre.Outcome) {
+        now.lower -= seen.lower_error
+        now.upper += seen.error
+    }
+    fn check(m: Self, levels: [f64], score: calibre.Score, law: Option<calibre.Law>) -> () fails { calibre.Invalid } {}
+}
+
+/// A threshold that moves by the error, from 0 on. The settings are those of the loop.
+@derive(Copy)
+priv struct Plain { loss: calibre.Loss = .Miss, window: calibre.Window = .All, capped: bool = false, start: f64 = 0.0 }
+
+impl calibre.Calibrator<f64> for Plain {
+    fn initial_state(m: Self, alpha: f64) -> f64 { m.start }
+    fn threshold(m: Self, mut now: f64, known: calibre.Scores) -> f64 { now }
+    fn learn(m: Self, mut now: f64, seen: calibre.Outcome) { now += seen.error }
+    fn setup(m: Self) -> calibre.Setup { calibre.Setup { window: m.window, capped: m.capped, loss: m.loss } }
+}
+
+/// The quantile at the level 0, which no score reaches.
+@derive(Copy)
+priv struct Lowest { window: calibre.Window }
+
+impl calibre.Calibrator<()> for Lowest {
+    fn initial_state(m: Self, alpha: f64) -> () {}
+    fn threshold(m: Self, mut now: (), known: calibre.Scores) -> f64 { known.quantile(0.0) }
+    fn setup(m: Self) -> calibre.Setup { calibre.Setup { window: m.window, by_rank: true } }
+}
+
+/// Remembers the score and the threshold of the last target that it learned from.
+@derive(Copy)
+priv struct Echo {}
+
+impl calibre.Calibrator<f64> for Echo {
+    fn initial_state(m: Self, alpha: f64) -> f64 { 0.0 }
+    fn threshold(m: Self, mut last: f64, known: calibre.Scores) -> f64 { last }
+    fn learn(m: Self, mut last: f64, seen: calibre.Outcome) { last = if seen.score.is_nan() && seen.threshold.is_nan() { 100.0 } else { seen.score } }
+}
+
+test "the plain split and the adaptive method use the level of each node" {
+    provide { std.tasks.PoolTasks } {
+        // Both series have the scores 1 to 4 at the origin 4, where the levels 0.5 and 0.75 take the
+        // ranks 3 and 4. The small gamma does not move a rank.
+        let truth = full([0.0, 1.0, 2.0, 3.0, 4.0, 0.0, 1.0, 2.0, 3.0, 4.0], 2)?
+        let f = calibre.Forecasts.new(named(2), Vec.filled<f32>(10, 0.0), 1, [0, 1, 2, 3, 4])?
+        for method in [split(6), aci(0.01, 6)] {
+            let bounds = replay_listed(f, method, truth, .Step, [0.5, 0.75], .Signed)?
+            assert bounds.of(0, .Threshold)[4] == 3.0
+            assert bounds.of(1, .Threshold)[4] == 4.0
+        }
+    }
+}
+
+test "a replay reads the flags of a series that starts after the first period" {
+    provide { std.tasks.PoolTasks } {
+        // s0 sells 1 to 4 in the periods 2 to 5, and the 3 of period 4 is censored. s1 fills the calendar.
+        let values: Vec<f32> = [1.0, 2.0, 3.0, 4.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        let flags: Vec<bool> = [i == 2 for i in 0..10u64]
+        let truth = calibre.Panel.new(named(2), 6, move values, [0, 4, 10], [2, 0])?.with_censored(move flags)?
+        let f = calibre.Forecasts.new(named(2), Vec.filled<f32>(10, 0.0), 1, [1, 2, 3, 4, 5])?
+        let bounds = calibre.replay(f, calibre.RollingSplit { window: 6 }, truth, target: .Step, level: [0.5, 0.5], law: .Some(calibre.Law {}))?
+        // The mass of the censored 3 goes to the 4. Without that flag, the threshold is 3.
+        assert bounds.of(0, .Threshold)[4] == 4.0
+    }
+}
+
+test "the fewest scores for a finite bound are those of the Python calibre" {
+    for (level, count) in [(0.1f64, 1u64), (0.5f64, 1u64), (0.6f64, 2u64), (5.0f64 / 6.0, 5u64), (0.876543211f64, 8u64), (0.9f64, 9u64), (0.99f64, 99u64), (0.9999994f64, 999999u64)] {
+        assert calibre.scores_needed(level) == .Some(count)
+    }
+    // The closest ratio with a denominator up to a million is 1. No number of scores reaches the last ones.
+    for level in [0.9999996f64, 1.0 - std.f64.EPSILON / 2.0, 1.0, 2.0, std.f64.NAN] { assert calibre.scores_needed(level).is_none() }
+}
+
+test "without a decay, the weighted quantile is the split" {
+    provide { std.tasks.PoolTasks } {
+        for score in [calibre.Score.Signed, calibre.Score.Asymmetric] {
+            let x = calibre.replay(flat()?, calibre.NexCp { rho: 1.0, window: 6 }, pair(40)?, target: target_of(score), level: [0.6, 0.8], score: score)?
+            let y = calibre.replay(flat()?, calibre.RollingSplit { window: 6 }, pair(40)?, target: target_of(score), level: [0.6, 0.8], score: score)?
+            assert bits(x, 0) == bits(y, 0) && bits(x, 1) == bits(y, 1)
+        }
+    }
+}
+
+test "the seed of a forest decides its rows" {
+    provide { std.tasks.PoolTasks } {
+        let runs: Vec<Vec<u32>> = []
+        for seed in [3u64, 3, 4] {
+            // A leaf of one row, so that the rows of the trees show in the bounds.
+            let one = calibre.Spci { window: 20, lags: 2, trees: 3, ..forest(seed) }
+            runs.push(bits(calibre.replay(flat()?, one, pair(40)?, target: .Span { first: 1, last: 3 }, level: [0.6, 0.6], score: .Asymmetric)?, 0))
+        }
+        assert runs[0] == runs[1]
+        assert runs[0] != runs[2]
+    }
+}
+
+test "risk control reads the row of the grid of each node" {
+    provide { std.tasks.PoolTasks } {
+        // No score is above the candidates, so each node gets its first one once enough targets are known.
+        let grid = calibre.Grid { upper: [500.0, 600.0, 700.0, 800.0], per_node: true }
+        let b = calibre.replay(flat()?, calibre.RiskControl { grid: move grid }, pair(40)?, target: .Step, level: [0.6, 0.6])?
+        assert b.of(0, .Threshold)[30] == 500.0
+        assert b.of(1, .Threshold)[30] == 700.0
+    }
+}
+
+test "a pending seed must end before the first origin, and joins the history when its target is complete" {
+    provide { std.tasks.PoolTasks } {
+        let pending = pid(calibre.ConformalPid { window: 6, rolling_scale: true, pending: true })
+        let dropped = pid(calibre.ConformalPid { window: 6, rolling_scale: true })
+        for origin in [4u64, 5] {
+            let one = calibre.FitErrors.new(named(2), Vec.filled<f32>(8, 1.0), 4, [origin])?
+            assert replayed(.Signed, pending, .Some(one.clone()))? == (origin < 5)
+            assert replayed(.Signed, dropped, .Some(one.clone()))?
+            let scores = calibre.SeedScores { scores: Vec.filled<f32>(4, 1.0), censored: Vec.filled<bool>(4, false), origins: [origin] }
+            assert takes_steps(columns_of(.Signed)?, pending, [0.6, 0.8], .Signed, .Some(scores.clone())) == (origin < 5)
+            assert takes_steps(columns_of(.Signed)?, dropped, [0.6, 0.8], .Signed, .Some(scores.clone()))
+        }
+        // The targets of the origin 4 end at the periods 7 and 8.
+        let span: calibre.Target = .Span { first: 1, last: 3, columns: 2 }
+        let truth = pair(40)?
+        for waits in [true, false] {
+            let method = pid(calibre.ConformalPid { window: 6, rolling_scale: true, pending: waits })
+            let x = replay_listed(flat()?, method, truth, span, [0.6, 0.6], .Signed, .Some(seed([])?))?
+            let y = replay_listed(flat()?, method, truth, span, [0.6, 0.6], .Signed, .Some(seed([4])?))?
+            let reacts = false
+            for at in 0..62u64 {
+                if x.of(0, .Upper)[at] == y.of(0, .Upper)[at] { continue }
+                assert 5 + at % 31 >= 7 + at / 31
+                reacts = true
+            }
+            assert reacts == waits
+        }
+    }
+}
+
+test "a bound on points or on quantiles never reads a target that is not complete" {
+    provide { std.tasks.PoolTasks } {
+        let trials = all_trials()
+        // The first series never changes, so its bounds react only when it shares the scores of the second one.
+        let first_pooled = trials.len()
+        let pooled = calibre.Law { scale: .Residual { window: 4, floor: 1.0 }, pool: .Some(calibre.Pool { groups: [7, 7], weights: [1.0, 2.0] }) }
+        for method in censored_methods(6, pooled) { trials.push(Trial { score: .Signed, method: method.clone() }) }
+        let whole = pair(40)?
+        for i in 0..trials.len() {
+            let score = trials[i].score
+            let f = forecasts_of(score)?
+            let n = f.origins().len()
+            let x = replay_listed(f, trials[i].method, whole, target_of(score), [0.6, 0.6], score)?
+            let reacts: Vec<bool> = [false, false]
+            for cut in 12..=30u64 {
+                let y = replay_listed(f, trials[i].method, pair(cut)?, target_of(score), [0.6, 0.6], score)?
+                for node in 0..2u64 {
+                    let (before, after) = (bits(x, node), bits(y, node))
+                    for at in 0..before.len() {
+                        if before[at] == after[at] { continue }
+                        if f.origins()[at % n] <= cut { std.test.fail_msg("method $i reads past the period $cut") }
+                        reacts[node] = true
+                    }
+                }
+            }
+            if !reacts[1] { std.test.fail_msg("method $i does not react to the truth") }
+            if reacts[0] != (i >= first_pooled) { std.test.fail_msg("method $i mixes the nodes, or its pool does not") }
+        }
+    }
+}
+
+test "a bound never reads a seed whose target is not complete" {
+    provide { std.tasks.PoolTasks } {
+        let trials = all_trials()
+        // Risk control takes no seed.
+        trials.retain { one => !reads_quantiles(one.score) && !(one.method.method is .RiskControl(_)) }
+        let truth = pair(40)?
+        let span: calibre.Target = .Span { first: 1, last: 3, columns: 2 }
+        for i in 0..trials.len() {
+            let score = trials[i].score
+            // Two or three known scores reach this level in each tail, and the lowest one moves the bounds.
+            let low: Vec<f64> = [0.2, 0.2]
+            let bounds = replay_listed(flat()?, trials[i].method, truth, span, low, score, .Some(seed([])?))?
+            // The first origin is 5. The targets of the origins 3 and 4 end after it, in both columns.
+            let late = replay_listed(flat()?, trials[i].method, truth, span, low, score, .Some(seed([3, 4])?))?
+            let known = replay_listed(flat()?, trials[i].method, truth, span, low, score, .Some(seed([0, 1])?))?
+            for node in 0..2u64 {
+                if bits(bounds, node) != bits(late, node) { std.test.fail_msg("method $i reads a seed too early") }
+                if bits(bounds, node) == bits(known, node) { std.test.fail_msg("method $i does not react to its seed") }
+            }
+        }
+    }
+}
+
+test "a score that comes early waits for the end of its target" {
+    provide { std.tasks.PoolTasks } {
+        let trials = trials()
+        for i in 0..trials.len() {
+            let score = trials[i].score
+            let reacts = false
+            for cut in 12..=30u64 {
+                // The targets that end at each origin, just before its step.
+                let on_time: Vec<Event> = []
+                for origin in 5..36u64 {
+                    for c in 0..2u64 {
+                        if origin >= 5 + 3 + c { on_time.push(Event { before: origin - 5, j: origin - 8 - c, c, scores: scores_at(score, origin, false), flags: flags_at(origin, false) }) }
+                    }
+                }
+                // All the scores come early, and those of the targets that end after the cut are other scores.
+                let early: Vec<Event> = []
+                for j in 0..31u64 {
+                    for c in 0..2u64 {
+                        let end = 5 + j + 3 + c
+                        early.push(Event { before: 0, j, c, scores: scores_at(score, end, end > cut), flags: flags_at(end, end > cut) })
+                    }
+                }
+                let one = step_listed(columns_of(score)?, trials[i].method, [0.6, 0.6], score, move on_time)?
+                let other = step_listed(columns_of(score)?, trials[i].method, [0.6, 0.6], score, move early)?
+                for origin in 5..36u64 {
+                    let x: Vec<u32> = [t.to_bits() for t in one.steps[origin - 5]]
+                    let y: Vec<u32> = [t.to_bits() for t in other.steps[origin - 5]]
+                    let half = x.len() / 2
+                    if x.view_of()[0..half] != y.view_of()[0..half] { std.test.fail_msg("method $i reads an early score, or mixes the nodes") }
+                    if x == y { continue }
+                    if origin <= cut { std.test.fail_msg("method $i reads a score before the end of its target") }
+                    reacts = true
+                }
+            }
+            if !reacts { std.test.fail_msg("method $i does not react to its scores") }
+        }
+    }
+}
+
+test "a stepper with the scores of a replay gives its thresholds and its claim" {
+    provide { std.tasks.PoolTasks } {
+        let trials = trials()
+        for cap in [false, true] {
+            trials.push(Trial { score: .Signed, method: alone(.Aci(calibre.Aci { gamma: 0.2, window: 6, cap })) })
+            trials.push(Trial { score: .Signed, method: experts([0.05, 0.3], 10, 6, cap) })
+            trials.push(Trial { score: .Signed, method: on(calibre.Law {}, .RollingSplit(calibre.RollingSplit { window: 6, cap })) })
+        }
+        for i in 0..trials.len() {
+            let score = trials[i].score
+            let b = replay_listed(forecasts_of(score)?, trials[i].method, pair(40)?, target_of(score), [0.6, 0.95], score)?
+            // The first column ends 2 periods after the origin for quantiles, and 3 for points.
+            let first: u64 = if reads_quantiles(score) { 2 } else { 3 }
+            let columns = calibre.TargetForecasts { points: b.points.clone(), delays: [first, first + 1, first, first + 1], origins: b.origins.clone(), columns: 2, quantiles: forecasts_of(score)?.quantiles().to_vec() }
+            let events: Vec<Event> = []
+            for j in 0..31u64 {
+                for c in 0..2u64 {
+                    let at = c * 31 + j
+                    events.push(Event { before: 0, j, c, scores: [b.of(0, .Score)[at], b.of(1, .Score)[at]], flags: [b.censored[at], b.censored[62 + at]] })
+                }
+            }
+            let Stepped { thresholds, claim, .. } = step_listed(columns, trials[i].method, [0.6, 0.95], score, move events)?
+            let tails = thresholds.len() / 124
+            for at in 0..124u64 {
+                let node = at / 62
+                let same = thresholds[(at + 1) * tails - 1] == b.of(node, .Threshold)[at % 62] && (tails == 1 || thresholds[at * tails] == b.of(node, .LowThreshold)[at % 62])
+                if !same { std.test.fail_msg("method $i steps to another threshold") }
+            }
+            assert claim.capped == b.claim.capped
+            assert claim.covers == b.claim.covers
+            let caps = match trials[i].method.method {
+                .RollingSplit(m) => m.cap
+                .Aci(m) => m.cap
+                .DtAci(m) => m.cap
+                _ => false
+            }
+            assert (claim.capped > 0.0) == caps
+        }
+    }
+}
+
+test "the lower threshold is the shared one, except with a threshold for each tail" {
+    provide { std.tasks.PoolTasks } {
+        for score in SCORES {
+            let b = calibre.replay(forecasts_of(score)?, calibre.RollingSplit { window: 6 }, pair(40)?, target: target_of(score), level: [0.6, 0.8], score: score)?
+            for node in 0..2u64 {
+                let low: Vec<u32> = [x.to_bits() for x in b.of(node, .LowThreshold)]
+                let high: Vec<u32> = [x.to_bits() for x in b.of(node, .Threshold)]
+                assert (low == high) == !(score is .Asymmetric)
+            }
+        }
+    }
+}
+
+test "the columns of a span are one stride apart" {
+    provide { std.tasks.PoolTasks } {
+        let truth = pair(40)?
+        // Another point for each cell, so that no other step gives the same total.
+        let f = calibre.Forecasts.new(named(2), [((i * 5) % 17).to_f32() for i in 0..2 * 7 * 20u64], 7, [o for o in 5..25u64])?
+        let split = calibre.RollingSplit { window: 6 }
+        let wide = calibre.replay(f, split, truth, target: .Span { first: 2, last: 3, columns: 3, stride: 2 }, level: [0.6])?
+        for c in 0..3u64 {
+            let one = calibre.replay(f, split, truth, target: .Span { first: 2 + 2 * c, last: 3 + 2 * c }, level: [0.6])?
+            for field in [calibre.Field.Truth, calibre.Field.Threshold, calibre.Field.Upper] {
+                for s in 0..2u64 { assert bits_of(wide.of(s, field)[c * 20..(c + 1) * 20]) == bits_of(one.of(s, field)) }
+            }
+        }
+        // The last column would end with the step 8, then a stride of 0, then one that no number can count.
+        for (columns, stride) in [(2u64, 5u64), (2, 0), (1, 0), (3, std.u64.MAX)] {
+            assert (try calibre.replay(f, split, truth, target: .Span { first: 2, last: 3, columns, stride }, level: [0.6])).is_err()
+        }
+    }
+}
+
+test "a method on a law reads that of each node alone when the call gives none" {
+    provide { std.tasks.PoolTasks } {
+        let methods: Vec<Method> = [.OnlineRiskControl(calibre.OnlineRiskControl { gamma: 0.2, window: 6 }), .Bci(calibre.Bci { window: 6, lookahead: 2, grid: 9 })]
+        for method in methods {
+            let none = replay_listed(flat()?, alone(move method.clone()), pair(40)?, target_of(.Signed), [0.6, 0.8], .Signed)?
+            let given = replay_listed(flat()?, on(calibre.Law { censoring: .AsObserved }, move method.clone()), pair(40)?, target_of(.Signed), [0.6, 0.8], .Signed)?
+            assert all_bits(none) == all_bits(given)
+        }
+    }
+}
+
+test "a pool without weights is a pool with weights of 1" {
+    provide { std.tasks.PoolTasks } {
+        for censoring in [calibre.Censoring.AsObserved, calibre.Censoring.KaplanMeier] {
+            let plain = calibre.Law { pool: .Some(calibre.Pool { groups: [4, 4] }), censoring }
+            let ones = calibre.Law { pool: .Some(calibre.Pool { groups: [4, 4], weights: [1.0, 1.0] }), censoring }
+            let x = replay_listed(flat()?, on(plain, .Aci(calibre.Aci { gamma: 0.2, window: 6 })), pair(40)?, target_of(.Signed), [0.6, 0.8], .Signed)?
+            let y = replay_listed(flat()?, on(ones, .Aci(calibre.Aci { gamma: 0.2, window: 6 })), pair(40)?, target_of(.Signed), [0.6, 0.8], .Signed)?
+            assert all_bits(x) == all_bits(y)
+        }
+    }
+}
+
+test "a split of a pool covers the true values until one is censored, and a law as observed never does" {
+    provide { std.tasks.PoolTasks } {
+        let ranks = calibre.Law { pool: .Some(calibre.Pool { groups: [4, 4] }), censoring: .AsObserved }
+        for flagged in [false, true] {
+            let truth = if flagged { pair(40)? } else { pair_values(40)? }
+            assert replay_listed(flat()?, on(ranks, .RollingSplit(calibre.RollingSplit {})), truth, .Step, [0.6], .Signed)?.claim.covers == (if flagged { .Observed } else { .Latent })
+            assert replay_listed(flat()?, on(ranks, .Aci(calibre.Aci {})), truth, .Step, [0.6], .Signed)?.claim.covers == .Observed
+            assert replay_listed(flat()?, on(calibre.Law {}, .Aci(calibre.Aci {})), truth, .Step, [0.6], .Signed)?.claim.covers == .Latent
+        }
+    }
+}
+
+test "a pair of thresholds learns on a law, also from a censored score" {
+    provide { std.tasks.PoolTasks } {
+        // The scores of the origins 0 to 3 are 0, 3, -5 and -5, and the last one is only a lower limit. Each tail
+        // allows a quarter of misses. Nothing is known at the origin 0, so its target teaches nothing.
+        let truth = calibre.Panel.complete(named(1), [0.0, 0.0, 3.0, -5.0, -5.0, 0.0])?.with_censored([false, false, false, false, true, false])?
+        let f = calibre.Forecasts.new(named(1), Vec.filled<f32>(5, 0.0), 1, [0, 1, 2, 3, 4])?
+        let inf = std.f32.INFINITY
+        // At the origin 4, the law has 1/4 at -5, and 3/8 at each of 0 and 3. So the last score costs 1/4 of a miss
+        // below -1.5, which is the target, and 3/8 of a miss above 1.5.
+        let b = calibre.replay(f, Fence {}, truth, target: .Step, level: [0.5], score: .Asymmetric, law: .Some(calibre.Law {}))?
+        assert b.of(0, .LowThreshold).to_vec() == [-inf, -1.0, -0.75, -1.5, -1.5]
+        assert b.of(0, .Threshold).to_vec() == [inf, 1.0, 1.75, 1.5, 1.625]
+        // As it is, the last score is a miss below and a hit above.
+        let o = calibre.replay(f, Fence {}, truth, target: .Step, level: [0.5], score: .Asymmetric, law: .Some(calibre.Law { censoring: .AsObserved }))?
+        assert o.of(0, .LowThreshold).to_vec() == [-inf, -1.0, -0.75, -1.5, -2.25]
+        assert o.of(0, .Threshold).to_vec() == [inf, 1.0, 1.75, 1.5, 1.25]
+        // The absolute score of a censored truth has no lower limit, for any method.
+        assert (try calibre.replay(f, Fence {}, truth, target: .Step, level: [0.5], score: .Absolute, law: .Some(calibre.Law {}))).is_err()
+    }
+}
+
+test "the loop applies the settings of any method, also without a law" {
+    provide { std.tasks.PoolTasks } {
+        // The scores of the origins 0 to 3 are 1, 3, -2 and 4.
+        let truth = full([0.0, 1.0, 3.0, -2.0, 4.0, 0.0], 1)?
+        let f = calibre.Forecasts.new(named(1), Vec.filled<f32>(5, 0.0), 1, [0, 1, 2, 3, 4])?
+        let inf = std.f32.INFINITY
+        // The mean cost to aim at is 0.5, and a unit above the threshold costs 0.25. The 3 costs 0.75, the -2
+        // nothing and the 4 is 4.25 above, which costs 1. Nothing is known at the origin 0.
+        let b = calibre.replay(f, Plain { loss: .Linear { scale: 4.0 } }, truth, target: .Step, level: [0.5])?
+        assert b.of(0, .Threshold).to_vec() == [inf, 0.0, 0.25, -0.25, 0.25]
+        // The largest known score replaces infinity, in the window that the method names.
+        for window in [calibre.Window.All, .Scores { last: 9 }, .Origins { last: 9 }] {
+            let c = calibre.replay(f, Plain { window, capped: true, start: std.f64.INFINITY }, truth, target: .Step, level: [0.5])?
+            assert c.of(0, .Threshold).to_vec() == [inf, 1.0, 3.0, 3.0, 4.0]
+            assert c.claim.capped == 1.0
+        }
+        assert (try calibre.replay(f, Plain { window: .Scores { last: 0 } }, truth, target: .Step, level: [0.5])).is_err()
+        assert (try calibre.replay(f, Plain { window: .Origins { last: 0 } }, truth, target: .Step, level: [0.5])).is_err()
+        assert (try calibre.replay(f, Plain { loss: .Linear { scale: 0.0 } }, truth, target: .Step, level: [0.5])).is_err()
+    }
+}
+
+test "without a score, a quantile is infinite at any level, for each window and each law" {
+    provide { std.tasks.PoolTasks } {
+        // The first origin has no forecast, so its target has no score when it is complete at the origin 1.
+        let f = calibre.Forecasts.new(named(1), [std.f32.NAN, 0.0, 0.0, 0.0], 1, [0, 1, 2, 3])?
+        let truth = full([0.0, 1.0, 2.0, 3.0, 4.0], 1)?
+        let inf = std.f32.INFINITY
+        let pool: calibre.Law = calibre.Law { pool: .Some(calibre.Pool { groups: [0] }), censoring: .AsObserved }
+        for window in [calibre.Window.All, .Scores { last: 9 }, .Origins { last: 9 }] {
+            for law in [Option<calibre.Law>.None, .Some(calibre.Law {}), .Some(pool.clone())] {
+                let b = calibre.replay(f, Lowest { window }, truth, target: .Step, level: [0.5], law: law.clone())?
+                assert b.of(0, .Threshold).to_vec() == [inf, inf, -inf, -inf]
+            }
+        }
+    }
+}
+
+test "a state that a pool shares sees no score of one node" {
+    provide { std.tasks.PoolTasks } {
+        let truth = full([0.0, 1.0, 2.0, 3.0, 0.0, 5.0, 6.0, 7.0], 2)?
+        let f = calibre.Forecasts.new(named(2), Vec.filled<f32>(8, 0.0), 1, [0, 1, 2, 3])?
+        for state in [calibre.Scope.Pool, calibre.Scope.Node] {
+            let b = calibre.replay(f, Echo {}, truth, target: .Step, level: [0.5], law: .Some(calibre.Law { pool: .Some(calibre.Pool { groups: [4, 4], state }) }))?
+            // The target of the origin 1 is complete at the origin 2.
+            assert [b.of(node, .Threshold)[2] for node in 0..2u64] == (if state is .Pool { [100.0f32, 100.0] } else { [2.0f32, 6.0] })
+        }
+    }
+}
+
+test "the values of all the nodes, the last ones, and the share of truths inside" {
+    provide { std.tasks.PoolTasks } {
+        // Thresholds of 1: the scores 0, 1 and 2 of the first node have one miss, and 3, 0 and 0 of the second one too.
+        let truth = full([0.0, 0.0, 1.0, 2.0, 0.0, 3.0, 0.0, 0.0], 2)?
+        let f = calibre.Forecasts.new(named(2), Vec.filled<f32>(8, 0.0), 1, [0, 1, 2, 3])?
+        // The step is too small to show in the bounds.
+        let b = calibre.replay(f, calibre.QuantileTracker { lr: 1e-30, start: 1.0 }, truth, target: .Step, level: [0.5])?
+        assert b.origins == [0, 1, 2, 3]
+        assert b.all(.Upper) == Vec.filled<f32>(8, 1.0)
+        assert b.last(1, .Upper) == 1.0
+        assert b.last(1, .Truth).is_nan()
+        // The last target of each node is after the panel. 4 of the other 6 are inside.
+        assert std.f64.abs(b.coverage() - 4.0 / 6.0) < 1e-12
+    }
+}

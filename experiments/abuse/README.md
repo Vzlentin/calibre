@@ -221,7 +221,7 @@ What each public type takes. The fields of a type marked * are public and only c
 | `Law` *, `Pool` *, `Scale`, `Scope`, `Censoring` | Windows from 1, a finite floor above 0, a finite power from 0 that keeps the scale finite and above 0, one label and one weight above 0 for each node |
 | `Loss` | A finite rate or scale above 0 |
 | `Setup` *, `Window` | The same rules, for the method of a user |
-| `Scores`, `Outcome` | Only from the library, for the method of a user |
+| `Scores`, `Outcome`, `TargetColumns` | Only from the library, for the method of a user |
 | `SeedScores` * | One score and one flag per node, column and origin, origins in strict order. It takes infinities |
 | `TargetForecasts` * | One value per node, column, origin and quantile, delays from 1, origins in strict order |
 | `CalibratorStepper` | One step for each origin, scores of any origin at any time |
@@ -258,14 +258,36 @@ and fewer refusals than here give status 1. "Faults" are the numbers above.
 | `Bounds.only` | The same, forecasts of the same nodes and origins, and positions below the count, each one once | 64 | 9 | 7 |
 | `Bounds.unbounded` | The same | 55 | 0 | 7 |
 | `Forecasts.to_bounds` | Point forecasts with the steps of the target | 61 | 7 |  |
-| `Scores.quantile` | Any level. NaN gives no bound | 225 | 97 |  |
+| `Outcome.cost_at` | Any two thresholds, for a method that reads the truths | 164 | 67 |  |
+| `Outcome.window` | Nothing, for a method that is alone | 164 | 64 |  |
+| `TargetColumns.widths` | A column of the target, and as many places as thresholds, for a method that plans | 225 | 98 |  |
 | `pinball` | Any numbers, and a level in (0, 1) | 74 | 9 |  |
 | `pinball_loss` | A bound per truth, a level in (0, 1) | 82 | 17 |  |
 | `replay` | Forecasts and truth of the same nodes, a level in (0, 1), a score and a law that fit the method, maybe a seed | 2636 | 1048 | 3, 5 |
+| `check_per_node` | A finite value above 0 per node | 62 | 17 |  |
+| `empirical_rank` | Any level, and one or more scores | 58 | 0 |  |
+| `scores_needed` | Any level | 52 | 0 |  |
+| `Score.is_probability` | Nothing | 47 | 0 |  |
+| `Scores.empirical` | Any level. Without a score it is NaN | 225 | 97 |  |
+| `Scores.empiricals` | Increasing levels, and as many places | 225 | 97 |  |
+| `Scores.history` | Nothing, for a method that is alone | 164 | 64 |  |
+| `Scores.is_empty` | Nothing | 225 | 97 |  |
+| `Scores.largest` | Nothing | 225 | 97 |  |
+| `Scores.quantile` | Any level. NaN gives no bound | 225 | 97 |  |
+| `Scores.shares_above` | Increasing thresholds, and as many places | 225 | 97 |  |
+| `Scores.smallest` | Nothing | 225 | 97 |  |
+| `Scores.tails` | Nothing | 225 | 97 |  |
+| `CalibratorStepper.bound` | A node and a column of the forecasts, after the first step | 2488 | 1109 | 3, 5 |
 | `CalibratorStepper.finish` | Nothing | 2488 | 1065 | 3, 5 |
 | `CalibratorStepper.new` | See `TargetForecasts`, a level in (0, 1), a method with steps, maybe a seed and a law | 2213 | 1010 | 5 |
 | `CalibratorStepper.record` | An origin and a column inside the forecasts, a score and a flag per node | 2488 | 1120 | 3, 5 |
+| `CalibratorStepper.record_truths` | The same as `record`, with a truth per node | 2488 | 1120 | 3, 5 |
 | `CalibratorStepper.step` | Nothing, but there must be an origin left | 2433 | 1076 | 3, 5 |
+| `CalibratorStepper.targets` | Nothing | 2422 | 1065 | 3, 5 |
+| `CalibratorStepper.to_bounds` | Nothing | 2422 | 1065 | 3, 5 |
+| `SeedScores.new` | See `FitErrors`: errors of the same series and steps as the forecasts, a target that they reach, a score on points | 79 | 17 |  |
+| `Target.steps` | A target of `TargetForecasts.new`, one of its nodes and columns | 71 | 8 |  |
+| `TargetForecasts.new` | Forecasts with the steps of the target | 71 | 8 |  |
 | `FitErrors.errors` | Nothing | 55 | 0 |  |
 | `FitErrors.new` | See `FitErrors` | 77 | 23 |  |
 | `FitErrors.origins` | Nothing | 55 | 0 |  |
@@ -302,23 +324,23 @@ and fewer refusals than here give status 1. "Faults" are the numbers above.
 | `Panel.with_censored` | One flag for each value | 57 | 3 |  |
 | `Forecasts.from_rows` | Columns of one length, each period after its origin, every step up to the last one, a series, an origin and a period only once together | 78 | 22 |  |
 | `Panel.from_rows` | Columns of one length, finite values, one row for each period from the first to the last one of a series | 69 | 19 |  |
-| `Boosted.predict` | A table with the columns of the fit | 594 | 203 | 5 |
-| `Booster.fit` | A row per target, finite targets, from 0 and one above 0 for Poisson and Tweedie | 583 | 196 | 5 |
-| `BootstrapEnsemble.draw` | Origins in strict order, a history limit that holds the lags and 2 more, or none | 174 | 36 | 5 |
-| `BootstrapEnsemble.forecast` | The same, and the rows of `draw` | 182 | 45 | 1, 5 |
+| `forecast` | Origins in strict order inside the calendar, a horizon from 1, a history limit that the model can use, or none | 399 | 78 | 1, 5 |
 | `Calendar.new` | Anything, a `GlobalForecaster` checks it | 9 | 8 |  |
 | `Calendar.with_covariates` | The same | 192 | 48 |  |
 | `Hierarchy.covariates` | A text per series and attribute | 47 | 2 |  |
-| `forecast` | Origins in strict order inside the calendar, a horizon from 1, a history limit that the model can use, or none | 399 | 78 | 1, 5 |
 | `GlobalForecaster.fit_with` | A calendar for the panel, an origin inside it, a callback that returns `models` models | 296 | 113 |  |
 | `GlobalForecaster.forecast` | A calendar for the panel and the horizon, targets that the loss takes, one or more training rows | 429 | 175 |  |
 | `GlobalForecaster.forecast_with` | The same, a callback that returns `models` models, and one that returns a value per row, none infinite | 314 | 123 | 5 |
 | `GlobalForecaster.predict_with` | The series and the features of the fit, origins from its origin on | 364 | 157 |  |
+| `BootstrapEnsemble.draw` | Origins in strict order, a history limit that holds the lags and 2 more, or none | 174 | 36 | 5 |
+| `BootstrapEnsemble.forecast` | The same, and the rows of `draw` | 182 | 45 | 1, 5 |
+| `Boosted.predict` | A table with the columns of the fit | 594 | 203 | 5 |
+| `Booster.fit` | A row per target, finite targets, from 0 and one above 0 for Poisson and Tweedie | 583 | 196 | 5 |
 | `Table.column` | A column below the count | 44 | 2 |  |
 | `Table.columns` | Nothing | 1 | 0 |  |
 | `Table.from_rows` | A column, and whole rows | 62 | 8 |  |
 | `Table.rows` | Nothing | 1 | 0 |  |
-| `rollout_closed_loop` | As `replay`, a state and a demand of the same series, a policy, and a method with steps | 2201 | 1080 | 5, 8 |
+| `rollout_closed_loop` | As `replay`, forecasts from origins that are one review apart, a state and the sales of the same series in each period that it settles, a policy, and a method with steps | 2201 | 1096 | 5, 8 |
 | `InventoryState.count` | Nothing | 72 | 18 |  |
 | `InventoryState.in_transit` | Nothing | 72 | 18 |  |
 | `InventoryState.new` | Finite units from 0, one per series, and as many slots for each one or none | 72 | 18 |  |

@@ -1,0 +1,314 @@
+// Methods and loops from outside of the library: what they can ask of `Scores`, of an `Outcome` and of a stepper, and that the
+// methods of the library have nothing more.
+namespace tests.conformal
+
+/// `calibre.Aci`, as a user writes it.
+@derive(Copy)
+priv struct OwnAci { gamma: f64, window: u64, cap: bool }
+
+impl calibre.Calibrator<f64> for OwnAci {
+    fn initial_state(m: Self, alpha: f64) -> f64 { alpha }
+
+    fn threshold(m: Self, mut rate: f64, known: calibre.Scores) -> f64 { known.quantile(1.0 - rate) }
+
+    fn learn(m: Self, mut rate: f64, seen: calibre.Outcome) { rate -= m.gamma * seen.error }
+
+    fn needs_increasing(m: Self, law: Option<calibre.Law>) -> bool { law.is_some() }
+
+    fn name(m: Self) -> str { "OwnAci" }
+
+    fn setup(m: Self) -> calibre.Setup { calibre.Setup { window: .Origins { last: m.window }, capped: m.cap, claim: calibre.Claim { regime: .LongRun, holds: true } } }
+}
+
+/// `calibre.RollingSplit`, as a user writes it.
+@derive(Copy)
+priv struct OwnSplit { window: u64, cap: bool }
+
+impl calibre.Calibrator<()> for OwnSplit {
+    fn initial_state(m: Self, alpha: f64) -> () {}
+
+    fn threshold(m: Self, mut now: (), known: calibre.Scores) -> f64 { known.quantile(known.level) }
+
+    fn interval(m: Self, mut now: (), known: calibre.Scores) -> (f64, f64) { known.tails() }
+
+    fn setup(m: Self) -> calibre.Setup { calibre.Setup { window: .Scores { last: m.window }, capped: m.cap, learns: false, by_rank: true } }
+}
+
+priv fn same_claims(a: calibre.Claim, b: calibre.Claim) -> bool {
+    (a.regime, a.holds, a.capped, a.covers) == (b.regime, b.holds, b.capped, b.covers) && (a.scope, a.censoring_aware) == (b.scope, b.censoring_aware)
+}
+
+/// Check that two methods give the same bits in a replay with a seed, one origin at a time, and in a closed loop.
+priv fn check_twins<S, T, M: calibre.Calibrator<S>, N: calibre.Calibrator<T>>(ours: M, move ours_again: M, move ours_last: M, own: N, move own_again: N, move own_last: N, score: calibre.Score, law: Option<calibre.Law>) -> f64 needs { std.tasks.Tasks, std.test.Asserts } fails { calibre.Invalid } {
+    let f = forecasts_of(score)?
+    let past: Option<calibre.FitErrors> = if reads_quantiles(score) { .None } else { .Some(seed([])?) }
+    let (level, target): ([f64], calibre.Target) = ([0.6, 0.95], target_of(score))
+    let want = calibre.replay(f, ours, pair(40)?, target: target, level: level, score: score, law: law.clone(), seed: past.clone())?
+    let got = calibre.replay(f, own, pair(40)?, target: target, level: level, score: score, law: law.clone(), seed: past.clone())?
+    assert bits_of(got.cells) == bits_of(want.cells) && same_claims(got.claim, want.claim)
+
+    let stepped = stepped_through(calibre.CalibratorStepper.new(calibre.TargetForecasts.new(f, target)?, move ours_again, level, score, .None, law.clone())?, want)?
+    let own_steps = stepped_through(calibre.CalibratorStepper.new(calibre.TargetForecasts.new(f, target)?, move own_again, level, score, .None, law.clone())?, want)?
+    assert bits_of(own_steps.cells) == bits_of(stepped.cells) && same_claims(own_steps.claim, stepped.claim)
+
+    if !reads_quantiles(score) {
+        let how = calibre.ClosedLoopOptions { level, score, law: law.clone(), seed: past.clone() }
+        let (stock, costs) = (calibre.InventoryState.new([9.0, 4.0])?, calibre.UnitCosts { holding: 0.2, shortage: 1.0 })
+        let sales = pair_values(40)?
+        let a = calibre.rollout_closed_loop(stock, calibre.OrderUpTo { lead_time: 1, lookahead: 2 }, f, move ours_last, sales, costs, how)?
+        let b = calibre.rollout_closed_loop(stock, calibre.OrderUpTo { lead_time: 1, lookahead: 2 }, f, move own_last, sales, costs, how)?
+        assert a.rollout.orders == b.rollout.orders && bits_of(a.bounds.cells) == bits_of(b.bounds.cells)
+    }
+    want.claim.capped
+}
+
+/// Run a stepper on the truths of a replay, each one when its target is over, and give its bounds.
+priv fn stepped_through<S, M: calibre.Calibrator<S>>(move stepper: calibre.CalibratorStepper<S, M>, truths: calibre.Bounds) -> calibre.Bounds needs { std.test.Asserts } fails { calibre.Invalid } {
+    let (n, columns) = (truths.origins.len(), truths.columns)
+    let delays = stepper.targets().delays.clone()
+    let bounds: Vec<(f64, f64)> = []
+    for o in 0..n {
+        for c in 0..columns {
+            for j in 0..n {
+                if truths.origins[j] + delays[c] != truths.origins[o] { continue }
+                let at = c * n + j
+                let flags = if truths.censored.is_empty() { [false, false] } else { [truths.censored[at], truths.censored[columns * n + at]] }
+                stepper.record_truths(j, c, [truths.of(node, .Truth)[at] for node in 0..2u64], flags)?
+            }
+        }
+        let _ = stepper.step()?
+        for node in 0..2u64 { for c in 0..columns { bounds.push(stepper.bound(node, c)) } }
+    }
+    let out = stepper.to_bounds()
+    for i in 0..bounds.len() {
+        let (o, node, c) = (i / (2 * columns), i / columns % 2, i % columns)
+        let (lower, upper) = (out.of(node, .Lower)[c * n + o], out.of(node, .Upper)[c * n + o])
+        assert bounds[i].0.to_f32().to_bits() == lower.to_bits() && bounds[i].1.to_f32().to_bits() == upper.to_bits()
+    }
+    out
+}
+
+test "Aci and RollingSplit, written as a user writes them, have the bits of ours" {
+    provide { std.tasks.PoolTasks } {
+        let ranks = calibre.Law { pool: .Some(calibre.Pool { groups: [4, 4] }), censoring: .AsObserved }
+        let shared = calibre.Law { scale: .Residual { window: 4, floor: 1.0 }, pool: .Some(calibre.Pool { groups: [4, 4], weights: [1.0, 2.0], state: .Node }) }
+        let capped: f64 = 0.0
+        for score in SCORES {
+            for law in [Option<calibre.Law>.None, .Some(ranks.clone()), .Some(calibre.Law {}), .Some(shared.clone())] {
+                let models = law is .Some(given) && given.censoring is .KaplanMeier
+                let grows = score is .Signed | .UpperQuantiles
+                if (models && !grows) || (law is .Some(given) && !(given.scale is .Unit) && score.is_probability()) { continue }
+                for cap in [false, true] {
+                    if !(score is .Asymmetric) && (law.is_none() || grows) {
+                        let (ours, own) = (calibre.Aci { gamma: 0.2, window: 6, cap }, OwnAci { gamma: 0.2, window: 6, cap })
+                        capped += check_twins(ours, ours, ours, own, own, own, score, law)?
+                    }
+                    if cap && !models { continue }
+                    let (ours, own) = (calibre.RollingSplit { window: 6, cap }, OwnSplit { window: 6, cap })
+                    capped += check_twins(ours, ours, ours, own, own, own, score, law)?
+                }
+            }
+        }
+        // Caps that never count prove little.
+        assert capped > 0.0
+        let refused = try calibre.replay(flat()?, OwnAci { gamma: 0.2, window: 6, cap: false }, pair(40)?, target: .Step, level: [0.6], score: .Absolute, law: .Some(ranks))
+        assert why(refused) == "OwnAci on a law needs a score that increases with the truth, and Absolute does not: use Signed or UpperQuantiles"
+    }
+}
+
+test "a loop of one's own on the truths gives the bounds and the claim of a replay" {
+    provide { std.tasks.PoolTasks } {
+        for score in SCORES {
+            let f = forecasts_of(score)?
+            for target in [calibre.Target.Step, target_of(score)] {
+                let want = calibre.replay(f, calibre.QuantileTracker { lr: 0.1 }, pair(40)?, target: target, level: [0.6, 0.8], score: score)?
+                let stepper = calibre.CalibratorStepper.new(calibre.TargetForecasts.new(f, target)?, calibre.QuantileTracker { lr: 0.1 }, [0.6, 0.8], score)?
+                let got = stepped_through(move stepper, want)?
+                assert got.origins == want.origins && got.levels == want.levels && got.columns == want.columns
+                for field in [calibre.Field.Threshold, .LowThreshold, .Lower, .Upper] { assert bits_of(got.all(field)) == bits_of(want.all(field)) }
+                // A target that is not over at the last origin has no truth in the stepper.
+                let (truths, known) = (want.all(.Truth), got.all(.Truth))
+                for i in 0..known.len() { assert known[i].is_nan() || known[i] == truths[i] }
+            }
+        }
+    }
+}
+
+test "the errors of a seed are the scores of a stepper that starts after them" {
+    provide { std.tasks.PoolTasks } {
+        let (f, target, errors) = (flat()?, calibre.Target.Span { first: 1, last: 3, columns: 2 }, seed([])?)
+        assert (target.steps(1, 0), target.steps(1, 1)) == ((1, 3), (2, 4)) && calibre.Target.Step.steps(0, 2) == (3, 3)
+        for score in [calibre.Score.Signed, calibre.Score.Absolute] {
+            let want = calibre.replay(f, calibre.RollingSplit { window: 6 }, pair(40)?, target: target, level: [0.6], score: score, seed: .Some(errors.clone()))?
+            let past = calibre.SeedScores.new(errors, f, target, score)?
+            let stepper = calibre.CalibratorStepper.new(calibre.TargetForecasts.new(f, target)?, calibre.RollingSplit { window: 6 }, [0.6], score, .Some(move past))?
+            let got = stepped_through(move stepper, want)?
+            assert bits_of(got.all(.Threshold)) == bits_of(want.all(.Threshold)) && got.of(0, .Threshold)[0].is_finite()
+        }
+        assert why(try calibre.SeedScores.new(errors, f, target, .Cqr)) == "the errors of a seed need a score on point forecasts"
+        assert (try calibre.SeedScores.new(errors, f, .Span { first: 1, last: 5 }, .Signed)).is_err()
+        assert (try calibre.TargetForecasts.new(f, .Span { first: 1, last: 5 })).is_err()
+    }
+}
+
+/// What a method can ask of its scores.
+@derive(Copy)
+priv enum Question { Smallest, Largest, Lower, Upper, Middle, Above, Count, Node, Nodes, Delay, Band, Empty }
+
+/// The answer to a question, as a threshold.
+@derive(Copy)
+priv struct Asked { question: Question, window: calibre.Window = .All, by_rank: bool = false }
+
+impl calibre.Calibrator<()> for Asked {
+    fn initial_state(m: Self, alpha: f64) -> () {}
+
+    fn threshold(m: Self, mut now: (), known: calibre.Scores) -> f64 {
+        let out: Vec<f64> = [0.0, 0.0]
+        match m.question {
+            .Smallest => known.smallest()
+            .Largest => known.largest()
+            .Lower => known.tails().0
+            .Upper => known.tails().1
+            .Middle => {
+                known.empiricals([0.25, 0.5], mut out)
+                if out[1].to_bits() == known.empirical(0.5).to_bits() { out[1] } else { std.f64.MAX }
+            }
+            .Above => {
+                known.shares_above([2.0, 3.0], mut out)
+                out[0] * 100.0 + out[1]
+            }
+            .Count => known.history().len().to_f64()
+            .Node => known.node.to_f64()
+            .Nodes => known.nodes.to_f64()
+            .Delay => known.delay.to_f64()
+            .Band => known.band
+            .Empty => if known.is_empty() { 1.0 } else { 0.0 }
+        }
+    }
+
+    fn setup(m: Self) -> calibre.Setup { calibre.Setup { window: m.window, by_rank: m.by_rank } }
+}
+
+/// The answers for two nodes at their last origin, where the first one knows the scores 4, 1, 3 and 2, and the second one 8, 5, 7
+/// and 6.
+priv fn answers(m: Asked, law: Option<calibre.Law>) -> (f32, f32) needs { std.tasks.Tasks } fails { calibre.Invalid } {
+    let truth = full([0.0, 4.0, 1.0, 3.0, 2.0, 0.0, 8.0, 5.0, 7.0, 6.0], 2)?
+    let f = calibre.Forecasts.new(named(2), Vec.filled<f32>(10, 0.0), 1, [0, 1, 2, 3, 4])?
+    let b = calibre.replay(f, m, truth, target: .Step, level: [0.75], law: law.clone())?
+    (b.of(0, .Threshold)[4], b.of(1, .Threshold)[4])
+}
+
+test "a method reads the same ranks from its own scores, from a law without censored values, and from the ranks of a pool" {
+    provide { std.tasks.PoolTasks } {
+        let own = calibre.Law { pool: .Some(calibre.Pool { groups: [0, 1] }), censoring: .AsObserved }
+        for window in [calibre.Window.All, .Scores { last: 4 }, .Origins { last: 4 }] {
+            for (law, by_rank) in [(Option<calibre.Law>.None, false), (.Some(calibre.Law {}), false), (.Some(own.clone()), true)] {
+                for (question, first, second) in [
+                    (Question.Smallest, 1.0f32, 5.0f32), (.Largest, 4.0, 8.0)
+                    // Of 4 scores at 0.75, the ranks are 4 from below, and 4 from above.
+                    (.Lower, 1.0, 5.0), (.Upper, 4.0, 8.0), (.Middle, 2.0, 6.0)
+                    // The shares 1/2 and 1/4 are above 2 and 3.
+                    (.Above, 50.25, 101.0), (.Node, 0.0, 1.0), (.Nodes, 2.0, 2.0), (.Delay, 1.0, 1.0), (.Band, 0.75, 0.75), (.Empty, 0.0, 0.0)
+                ] {
+                    assert answers(Asked { question, window, by_rank }, law)? == (first, second)
+                }
+            }
+        }
+        // The last two scores are 3 and 2, then 7 and 6.
+        assert answers(Asked { question: .Largest, window: .Origins { last: 2 } }, .None)? == (3.0, 7.0)
+        assert answers(Asked { question: .Largest, window: .Scores { last: 2 } }, .None)? == (3.0, 7.0)
+        // The history is that of a node alone.
+        assert answers(Asked { question: .Count }, .None)? == (4.0, 4.0) && answers(Asked { question: .Count }, .Some(calibre.Law {}))? == (0.0, 0.0)
+    }
+}
+
+/// Plans with the widths of the bounds: each column takes the lowest of three thresholds whose bound is as wide as `least`.
+@derive(Copy)
+priv struct Wide { least: f64, always: bool = false }
+
+impl calibre.Calibrator<()> for Wide {
+    fn initial_state(m: Self, alpha: f64) -> () {}
+
+    fn threshold(m: Self, mut now: (), known: calibre.Scores) -> f64 { std.f64.NAN }
+
+    fn plan(m: Self, mut now: (), columns: calibre.TargetColumns, mut thresholds: [f64]) -> bool {
+        let choices: [f64; 3] = [0.25, 0.5, 0.875]
+        let widths: Vec<f64> = [0.0, 0.0, 0.0]
+        for c in 0..columns.known.len() {
+            columns.widths(c, choices, mut widths)
+            let best: u64 = 0
+            while best < 2 && widths[best] < m.least { best += 1 }
+            thresholds[c] = choices[best]
+        }
+        m.always
+    }
+
+    fn name(m: Self) -> str { "Wide" }
+
+    fn setup(m: Self) -> calibre.Setup { calibre.Setup { plans: true } }
+}
+
+test "a method that plans reads the width of its bounds, for each score" {
+    provide { std.tasks.PoolTasks } {
+        // The quantiles 0.25 and 0.75 are 3 and 9, so the curve goes up by 6 in a half. The middle is 6.
+        //
+        //     threshold             0.25        0.5        0.875
+        //     Signed                0.25        0.5        0.875
+        //     Absolute              0.5         1          1.75
+        //     Cqr                   6.5         7          7.75
+        //     UpperQuantiles        0           0          4.5
+        //     NestedQuantiles       3           6          10.5
+        for (score, least, want) in [
+            (calibre.Score.Signed, 0.4f64, 0.5f32), (.Signed, 0.6, 0.875), (.Absolute, 0.5, 0.25), (.Absolute, 0.6, 0.5), (.Cqr, 7.0, 0.5), (.Cqr, 7.1, 0.875)
+            (.UpperQuantiles, 0.0, 0.25), (.UpperQuantiles, 0.1, 0.875), (.NestedQuantiles, 3.0, 0.25), (.NestedQuantiles, 5.9, 0.5), (.NestedQuantiles, 6.1, 0.875)
+        ] {
+            let b = calibre.replay(forecasts_of(score)?, Wide { least }, pair_values(40)?, target: target_of(score), level: [0.6], score: score)?
+            for node in 0..2u64 { for c in 0..2u64 { assert b.of(node, .Threshold)[c * 31 + 30] == want } }
+            assert b.claim.capped == 0.0
+        }
+        let always = calibre.replay(flat()?, Wide { least: 0.0, always: true }, pair_values(40)?, target: target_of(.Signed), level: [0.6])?
+        assert always.claim.capped == 1.0
+        let ends: calibre.Target = .Spans { first: [1, 1], last: [3, 2] }
+        assert why(try calibre.replay(flat()?, Wide { least: 0.0 }, pair_values(40)?, target: ends, level: [0.6]))
+            == "the target of the node 1 ends 2 periods after its origin and that of the node 0 ends 3: Wide needs the same last step for every node"
+    }
+}
+
+/// Counts what a threshold of 2 would have cost on the truths, or how many scores the last window held.
+@derive(Copy)
+priv struct Judge { reads_truths: bool, window: u64 = 2 }
+
+impl calibre.Calibrator<f64> for Judge {
+    fn initial_state(m: Self, alpha: f64) -> f64 { 0.0 }
+
+    fn threshold(m: Self, mut sum: f64, known: calibre.Scores) -> f64 { sum }
+
+    fn learn(m: Self, mut sum: f64, seen: calibre.Outcome) { sum += if m.reads_truths { seen.cost_at(0.0, 2.0) } else { seen.window().len().to_f64() } }
+
+    fn setup(m: Self) -> calibre.Setup {
+        calibre.Setup { window: .Origins { last: m.window }, loss: .Linear { scale: 4.0 }, reads_truths: m.reads_truths, alone: true }
+    }
+}
+
+test "an outcome says what other thresholds would have cost, and which scores were known" {
+    provide { std.tasks.PoolTasks } {
+        let truth = full([0.0, 4.0, 1.0, 3.0, 9.0, 0.0], 1)?
+        let f = calibre.Forecasts.new(named(1), Vec.filled<f32>(5, 0.0), 1, [0, 1, 2, 3, 4])?
+        // The scores 4, 1, 3 and 9 are 2, 0, 1 and 7 above the threshold, and 4 units cost 1.
+        let costs = calibre.replay(f, Judge { reads_truths: true }, truth, target: .Step, level: [0.5])?
+        assert costs.of(0, .Threshold).to_vec() == [0.0, 0.5, 0.5, 0.75, 1.75]
+        // The thresholds of the origins 0 to 3 knew 0, 1, 2 and 3 scores, and the window has the last 2.
+        let held = calibre.replay(f, Judge { reads_truths: false }, truth, target: .Step, level: [0.5])?
+        assert held.of(0, .Threshold).to_vec() == [0.0, 0.0, 1.0, 3.0, 5.0]
+        assert why(try calibre.replay(f, Judge { reads_truths: false }, truth, target: .Step, level: [0.5], law: .Some(calibre.Law {})))
+            == "this method reads the scores of each node alone, so it takes no law"
+    }
+}
+
+test "the rank and the checks for a method with scores and settings of its own" {
+    // A share 0.5 of 4 scores is at or below the second one. A rank is never outside of the scores.
+    assert [calibre.empirical_rank(4, level) for level in [0.0f64, 0.25, 0.5, 0.51, 1.0]] == [1, 1, 2, 3, 4]
+    assert (try calibre.check_per_node("speed", [1.0, 2.0], 2)).is_ok()
+    assert why(try calibre.check_per_node("speed", [1.0], 2)) == "speed has 1 values for 2 nodes: give one per node"
+    assert why(try calibre.check_per_node("speed", [1.0, -2.0], 2)) == "speed is -2.0 for the node 1: it must be finite and above 0"
+}

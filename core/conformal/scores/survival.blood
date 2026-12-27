@@ -11,29 +11,25 @@ priv struct Entry {
     censored: bool
 }
 
-/// Weighted Kaplan-Meier law of the scores in a window that slides over the origins.
+/// Weighted Kaplan-Meier law of the scores in a window that slides over the origins. `clear_survival` starts it.
 ///
 /// New scores wait in `fresh`, and `law_turn` sorts and merges them in one pass, so a pool with
 /// millions of scores slides as well as a node with fifty. The law always fits the window.
 priv struct Survival {
+    /// Read the ranks of the scores, without the weights and the flags.
+    by_rank: bool = false
     /// Scores of the window in increasing order.
-    entries: Vec<Entry>
-    fresh: Vec<Entry>
+    entries: Vec<Entry> = []
+    fresh: Vec<Entry> = []
     /// Distinct uncensored scores in decreasing order. The law puts all its mass there and above.
-    jumps: Vec<f64>
+    jumps: Vec<f64> = []
     /// Mass at each jump, from the smallest jump up.
-    masses: Vec<f64>
+    masses: Vec<f64> = []
     /// `above[i]` is the mass above `jumps[i]`. One more value holds the whole mass.
-    above: Vec<f64>
+    above: Vec<f64> = []
     /// Answers of `mass_from` since the last fit, NaN where there is none yet.
-    asked: Vec<f64>
+    asked: Vec<f64> = []
 }
-
-/// The law of a window without a score.
-priv fn new_survival() -> Survival { Survival { entries: [], fresh: [], jumps: [], masses: [], above: [1.0], asked: [std.f64.NAN] } }
-
-/// The law of a node that ranks its own scores.
-priv fn no_survival() -> Survival { Survival { entries: [], fresh: [], jumps: [], masses: [], above: [], asked: [] } }
 
 /// Drop every score.
 priv fn clear_survival(mut s: Survival) {
@@ -41,18 +37,6 @@ priv fn clear_survival(mut s: Survival) {
     s.fresh.clear()
     s.fit()
 }
-
-/// Number of scores in the window.
-@inline(always)
-priv fn law_size(s: Survival) -> u64 { s.entries.len() }
-
-/// The largest score of the window, which holds one.
-@inline(always)
-priv fn law_largest(s: Survival) -> f64 { s.entries[s.entries.len() - 1].score }
-
-/// The score of a 1-based rank, without the weights and the flags.
-@inline(always)
-priv fn law_score(s: Survival, rank: u64) -> f64 { s.entries[rank - 1].score }
 
 /// Give a finite score to the next `law_turn`.
 priv fn law_insert(mut s: Survival, score: f64, censored: bool, weight: f64, origin: u64) {
@@ -146,37 +130,69 @@ priv fn law_quantile(s: Survival, tau: f64) -> f64 {
     if to == 0 { std.f64.INFINITY } else { s.jumps[to - 1] }
 }
 
+/// The score of a 1-based rank, as `ranked`.
+priv fn law_ranked(s: Survival, rank: u64) -> f64 {
+    if s.entries.is_empty() || rank > s.entries.len() { return std.f64.INFINITY }
+    if rank == 0 { std.f64.NEG_INFINITY } else { s.entries[rank - 1].score }
+}
+
 /// Conformal quantile: the law gets one more score at `+inf`. Without censoring and with equal
 /// weights, it is the score of `conformal_rank`. It is `+inf` for a level of NaN too.
 @inline
 priv fn law_conformal_quantile(s: Survival, level: f64) -> f64 {
-    if law_size(s) == 0 || !(level < 1.0) { return std.f64.INFINITY }
+    let count = s.entries.len()
+    if s.by_rank { return law_ranked(s, conformal_rank(count, level)) }
+    if count == 0 || !(level < 1.0) { return std.f64.INFINITY }
     if level <= 0.0 { return std.f64.NEG_INFINITY }
-    law_quantile(s, level * (1.0 + 1.0 / law_size(s).to_f64()))
+    law_quantile(s, level * (1.0 + 1.0 / count.to_f64()))
 }
 
-/// Quantiles at the increasing `probs`, inside the scores of the window, and the mass above each
-/// one. The window must hold a score.
-priv fn law_candidates(s: Survival, probs: [f64], mut theta: [f64], mut tail: [f64]) {
-    let high = law_largest(s)
+/// The same from the other end, where the law gets one more score at `-inf`: the largest jump with a mass of at most
+/// `1 - level * (n + 1) / n` below it.
+priv fn law_lower_quantile(s: Survival, level: f64) -> f64 {
+    let count = s.entries.len()
+    if count == 0 || !(level < 1.0) { return std.f64.NEG_INFINITY }
+    if level <= 0.0 { return std.f64.INFINITY }
+    if s.by_rank { return law_ranked(s, count + 1 - conformal_rank(count, level)) }
+    let least = level * (1.0 + 1.0 / count.to_f64()) - SLACK
+    let to = std.slice.partition_point(s.above.view_of()[1..]) { mass => mass < least }
+    if to == s.jumps.len() { std.f64.NEG_INFINITY } else { s.jumps[to] }
+}
+
+/// The smallest score with a mass of at most `1 - level` above it, or the largest score of the window. NaN without one.
+@inline
+priv fn law_empirical(s: Survival, level: f64) -> f64 {
+    if s.entries.is_empty() { return std.f64.NAN }
+    let score = if level < 1.0 { law_quantile(s, level) } else { std.f64.INFINITY }
+    if score == std.f64.INFINITY { s.entries[s.entries.len() - 1].score } else { score }
+}
+
+/// `law_empirical` at increasing levels. A walk over a short law is faster than a search for each level.
+priv fn law_empiricals(s: Survival, levels: [f64], mut out: [f64]) {
+    let n = levels.len()
+    if s.entries.is_empty() || s.jumps.len() > 16 * n {
+        for i in 0..n { out[i] = law_empirical(s, levels[i]) }
+        return
+    }
+    let largest = s.entries[s.entries.len() - 1].score
     let at = s.jumps.len()
-    let larger = at
-    for g in 0..probs.len() {
-        let limit = 1.0 - probs[g] + SLACK
+    for i in 0..n {
+        let limit = 1.0 - levels[i] + SLACK
         while at > 0 && s.above[at - 1] > limit { at -= 1 }
-        let t = if at == 0 { high } else { s.jumps[at - 1] }
-        while larger > 0 && s.jumps[larger - 1] <= t { larger -= 1 }
-        theta[g] = t
-        tail[g] = std.f64.min(s.above[larger], 1.0)
+        out[i] = if at == 0 { largest } else { s.jumps[at - 1] }
     }
 }
 
-/// The mass above each threshold, for thresholds in increasing order.
-priv fn law_tails(s: Survival, theta: [f64], mut tail: [f64]) {
+/// The mass above each of these increasing thresholds, NaN without a score.
+priv fn law_shares_above(s: Survival, thresholds: [f64], mut out: [f64]) {
+    let n = thresholds.len()
     let larger = s.jumps.len()
-    for g in 0..theta.len() {
-        while larger > 0 && s.jumps[larger - 1] <= theta[g] { larger -= 1 }
-        tail[g] = std.f64.min(s.above[larger], 1.0)
+    let walks = larger <= 16 * n
+    if s.entries.is_empty() { return std.slice.fill(mut out, std.f64.NAN) }
+    for i in 0..n {
+        if !walks { larger = std.slice.partition_point(s.jumps) { jump => jump > thresholds[i] } }
+        while larger > 0 && s.jumps[larger - 1] <= thresholds[i] { larger -= 1 }
+        out[i] = std.f64.min(s.above[larger], 1.0)
     }
 }
 
@@ -222,7 +238,11 @@ priv fn expected_loss(mut s: Survival, loss: Loss, theta: f64, score: f64, kappa
     if mass <= SLACK { return if score > theta { cost_of(loss, kappa * score - upper) } else { 1.0 } }
     // The jumps up to the bound cost nothing.
     let missed = std.num.max(first, n - std.slice.partition_point(s.jumps) { jump => kappa * jump > upper })
-    let cost = if loss is .Miss { s.mass_from(missed) } else { numpy_sum(0, n, missed) { i => s.masses[i] * cost_of(loss, kappa * s.jumps[n - 1 - i] - upper) } }
+    let cost = if loss is .Miss {
+        s.mass_from(missed)
+    } else {
+        numpy_sum(0, n, missed) { i => s.masses[i] * cost_of(loss, kappa * s.jumps[n - 1 - i] - upper) }
+    }
     (cost + tail) / mass
 }
 

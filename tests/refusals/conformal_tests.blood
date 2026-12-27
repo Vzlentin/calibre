@@ -21,7 +21,7 @@ priv fn each_run(pid: calibre.ConformalPid, level: [f64], seed: Option<calibre.F
     [
         reason_of(try calibre.replay(f, pid.clone(), sales, target: .Step, level: level, seed: seed.clone()))
         reason_of(try calibre.CalibratorStepper.new(next_periods(2, [10, 11, 12]), pid.clone(), level, .Signed, scores))
-        reason_of(try calibre.rollout_closed_loop(stock, calibre.OrderUpTo { lead_time: 0 }, f, pid.clone(), Vec.filled<f32>(6, 1.0), COSTS, level: level, seed: seed.clone()))
+        reason_of(try calibre.rollout_closed_loop(stock, calibre.OrderUpTo { lead_time: 0 }, f, pid.clone(), sales, COSTS, level: level, seed: seed.clone()))
     ]
 }
 
@@ -186,10 +186,11 @@ test "a closed loop counts the origin of a bad scale from its first forecast, wi
         let names: Vec<str> = ["shop-a", "shop-b"]
         let f = calibre.Forecasts.new(names.clone(), [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 30.0, 1.0], 1, [100, 101, 102, 103])?
         let stock = calibre.InventoryState.new([1.0, 1.0], [])?
+        let sales = calibre.Panel.complete(names.clone(), Vec.filled<f32>(210, 1.0))?
         let seed = calibre.FitErrors.new(names.clone(), [1.0, 2.0, 1.0, 2.0, 1.0, 2.0], 1, [97, 98, 99])?
         for past in [Option<calibre.FitErrors>.None, .Some(seed)] {
             let law = calibre.Law { scale: .Forecast { power: 400.0, floor: 1.0 } }
-            let run = try calibre.rollout_closed_loop(stock, calibre.OrderUpTo { lead_time: 0 }, f, calibre.RollingSplit { window: 5 }, Vec.filled<f32>(8, 1.0), COSTS, level: [0.5], seed: past.clone(), law: .Some(move law))
+            let run = try calibre.rollout_closed_loop(stock, calibre.OrderUpTo { lead_time: 0 }, f, calibre.RollingSplit { window: 5 }, sales, COSTS, level: [0.5], seed: past.clone(), law: .Some(move law))
             refused(run, "the forecast 30.0 of node 1 at the origin number 2 gives a scale of inf with a power of 400.0: lower power")
         }
     }

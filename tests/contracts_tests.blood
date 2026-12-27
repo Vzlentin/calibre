@@ -440,8 +440,8 @@ test "a closed loop follows a user's policy, on bounds that learn from the sales
             70.0, 70.0, 70.0, 70.0, 3.0, 3.0, 3.0, 8.0
         ], 2, 2, [0, 1, 2, 3])?
         let stock = calibre.InventoryState.new([4.0, 10.0], [2.0, 0.0])?
-        let demand: [f32] = [5.0, 9.0, 4.0, 8.0, 1.0, 2.0, 1.0, 3.0, 3.0, 2.0]
-        let done = calibre.rollout_closed_loop(stock, Refill {}, forecasts, calibre.RollingSplit {}, demand, COSTS, level: [0.5])?
+        let sales = sales_after(0, [5.0, 9.0, 4.0, 8.0, 1.0, 2.0, 1.0, 3.0, 3.0, 2.0], 2)?
+        let done = calibre.rollout_closed_loop(stock, Refill {}, forecasts, calibre.RollingSplit {}, sales, COSTS, level: [0.5])?
         // The target of an origin is the sales of the period after it. At the level 0.5, the threshold is the only
         // score, then the larger one of two. The first two periods know no score, so they order up to the forecast.
         //

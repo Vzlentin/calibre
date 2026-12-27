@@ -19,10 +19,7 @@ priv struct Trajectory {
     stride: u64
     /// True `[N, C, O]` for a score that is only a lower limit, empty when none is.
     censored: [bool]
-    /// Scores of the seed `[N, C, O]` for its own origins, and the same flags.
-    seeds: [f32]
-    seed_censored: [bool]
-    seed_width: u64
+    seed: view SeedScores
     schedules: [Schedule]
     /// Schedule `[N, C]` of each node and column.
     slots: [u32]
@@ -47,9 +44,6 @@ priv struct Members {
     columns: u64
 }
 
-@inline(always)
-priv fn state_of(who: Members, member: u64) -> u64 { if who.shared { 0 } else { member } }
-
 /// Weighted mean of `values` in each state, without the NaN ones. It is NaN where all are.
 priv fn state_means(who: Members, values: [f64], mut out: Vec<f64>) {
     out.clear()
@@ -68,172 +62,9 @@ priv fn state_means(who: Members, values: [f64], mut out: Vec<f64>) {
     if who.shared { out.push(if total > 0.0 { sum / total } else { std.f64.NAN }) }
 }
 
-/// Finite and uncensored scores of a member, up to a score of its history.
-@derive(Copy)
-priv struct Usable { squares: f64, count: u64 }
-
-/// The scores of one target column of some members. The history of a member is `width` long: the seed first, then one
-/// score per origin.
-priv struct Track {
-    /// Scaled scores `[members, width]`, NaN where there is none.
-    scores: Vec<f64>
-    censored: Vec<bool>
-    kappa: Vec<f64>
-    /// Scores of the history that went through the law.
-    seen: u64
-    /// Scores and flags of one member, before the scale.
-    raw: Vec<f32>
-    flags: Vec<bool>
-    /// Usable scores before each one of `raw`.
-    sums: Vec<Usable>
-}
-
-priv fn new_track() -> Track { Track { scores: [], censored: [], kappa: [], seen: 0, raw: [], flags: [], sums: [] } }
-
-/// Start a track of `size` scores.
-priv fn start_track(mut t: Track, size: u64) {
-    t.seen = 0
-    t.scores.clear()
-    t.censored.clear()
-    t.kappa.clear()
-    for _ in 0..size {
-        t.scores.push(std.f64.NAN)
-        t.censored.push(false)
-        t.kappa.push(1.0)
-    }
-}
-
-/// Root mean square of the usable scores among the last `window` known ones, at each origin. A score
-/// of the seed takes all the ones up to itself.
-priv fn residual_scales(when: Schedule, window: u64, floor: f64, scores: [f32], censored: [bool], mut sums: Vec<Usable>, mut kappa: [f64]) {
-    sums.clear()
-    let sum = Usable { squares: 0.0, count: 0 }
-    sums.push(sum)
-    for j in 0..scores.len() {
-        let x = scores[j].to_f64()
-        if x.is_finite() && !censored[j] { sum = Usable { squares: sum.squares + x * x, count: sum.count + 1 } }
-        sums.push(sum)
-    }
-    for j in 0..kappa.len() {
-        let known = if j < when.seeds { j + 1 } else { when.known[j - when.seeds] }
-        let to = sums[known]
-        let from = sums[if j < when.seeds { 0 } else { window_start(known, window) }]
-        let count = to.count - from.count
-        let mean = if count > 0 { (to.squares - from.squares) / count.to_f64() } else { 0.0 }
-        kappa[j] = std.f64.max(mean.sqrt(), floor)
-    }
-}
-
-/// Read the scores of column `c` of the members, and scale them. The law starts again when a score
-/// that it holds is not the same any more: a score that comes late also moves the scales after it.
-priv fn scale_track(mut t: Track, mut survival: Survival, r: Trajectory, law: Law, who: Members, when: Schedule, c: u64) {
-    let n = r.origins
-    let width = when.seeds + n
-    let moved = false
-    for i in 0..who.nodes.len() {
-        let node = who.nodes[i]
-        let from = i * width
-        let row = node * r.columns + c
-        t.raw.clear()
-        for x in r.seeds[row * r.seed_width..row * r.seed_width + when.seeds] { t.raw.push(x) }
-        for x in r.scores[node * r.stride + c * n..node * r.stride + (c + 1) * n] { t.raw.push(x) }
-        t.flags.clear()
-        for x in r.seed_censored[row * r.seed_width..row * r.seed_width + when.seeds] { t.flags.push(x) }
-        for o in 0..n { t.flags.push(!r.censored.is_empty() && r.censored[row * n + o]) }
-        match law.scale {
-            .Unit => {}
-            .Forecast { power, floor } => {
-                for j in 0..width { t.kappa[from + j] = scale_for(if j < when.seeds { 0.0 } else { forecast_size(cell_of(r, node, c, j - when.seeds)) }, power, floor) }
-            }
-            .Residual { window, floor } => residual_scales(when, window, floor, t.raw, t.flags, mut t.sums, mut t.kappa.slice_mut(from, from + width))
-        }
-        for j in 0..width {
-            let at = from + j
-            let x = t.raw[j]
-            let scaled = if x.is_finite() { x.to_f64() / t.kappa[at] } else { std.f64.NAN }
-            // The scale leaves out the censored scores in every mode.
-            let flag = law.censoring is .KaplanMeier && t.flags[j]
-            if j < t.seen && (flag != t.censored[at] || scaled.to_bits() != t.scores[at].to_bits()) { moved = true }
-            t.scores[at] = scaled
-            t.censored[at] = flag
-        }
-    }
-    if moved {
-        clear_survival(mut survival)
-        t.seen = 0
-    }
-}
-
-/// Scale of a forecast of this size.
-@inline
-priv fn scale_for(size: f64, power: f64, floor: f64) -> f64 { std.f64.pow(std.f64.max(size, floor), power) }
-
-/// Refuse a `Scale.Forecast` that is infinite or 0 for one of the forecasts `points [N, C, O]`, or for a seed. `names` has
-/// the series, or nothing when they have no name. A cell has `depth` values.
-priv fn check_scale(law: Option<Law>, points: [f32], depth: u64, columns: u64, origins: [u64], names: [str], seeded: bool) fails { Invalid } {
-    let .Some(shared) = law else { return }
-    let .Forecast { power, floor } = shared.scale else { return }
-    let lowest = scale_for(0.0, power, floor)
-    if seeded && !is_positive(lowest) { fail Invalid { reason: "the floor $floor gives the seed a scale of $lowest with a power of $power: lower power" } }
-    for at in 0..points.len() / depth {
-        let cell = points[at * depth..(at + 1) * depth]
-        let scale = scale_for(forecast_size(cell), power, floor)
-        // A cell without a forecast has no score.
-        if is_positive(scale) || has_nan(cell) { continue }
-        let node = at / origins.len() / columns
-        let o = at % origins.len()
-        // Without names, the origins can be those of a closed loop, which renumbers them.
-        let whose = if names.is_empty() { "node $node at the origin number $o" } else { "series ${names[node]} at the origin ${origins[o]}" }
-        let shown = if depth == 1 { "${cell[0]}" } else { "${cell[0]} to ${cell[depth - 1]}" }
-        fail Invalid { reason: "the forecast $shown of $whose gives a scale of $scale with a power of $power: lower power" }
-    }
-}
-
-/// Size of a forecast, or of the middle of its outer quantiles. It is 0 without a forecast.
-priv fn forecast_size(cell: [f32]) -> f64 {
-    let first = cell[0].to_f64()
-    let size = if cell.len() == 1 { std.f64.abs(first) } else { 0.5 * std.f64.abs(first + cell[cell.len() - 1].to_f64()) }
-    if size.is_finite() { size } else { 0.0 }
-}
-
-/// First score of the window that ends at the first `to` scores of the history.
-priv fn oldest_of(t: Track, ranking: Ranking, members: u64, window: u64, to: u64) -> u64 {
-    if !(ranking is .Pool) { return window_start(to, window) }
-    // The ranks of a pool count the origins where one of its nodes has a score.
-    let width = t.scores.len() / members
-    let oldest = to
-    let held: u64 = 0
-    while oldest > 0 && held < window {
-        oldest -= 1
-        for i in 0..members {
-            if !t.scores[i * width + oldest].is_nan() {
-                held += 1
-                break
-            }
-        }
-    }
-    oldest
-}
-
-/// Move the law to the last `window` of the first `to` scores of the history.
-priv fn slide_law(mut t: Track, mut known: Scores, weights: [f64], window: u64, to: u64) {
-    if to == t.seen { return }
-    let oldest = oldest_of(t, known.ranking, weights.len(), window, to)
-    let width = t.scores.len() / weights.len()
-    for i in 0..weights.len() {
-        for j in std.num.max(t.seen, oldest)..to {
-            let at = i * width + j
-            if !t.scores[at].is_nan() { law_insert(mut known.law, t.scores[at], t.censored[at], weights[i], j) }
-        }
-    }
-    law_turn(mut known.law, oldest)
-    t.seen = to
-}
-
 /// The nodes that share a law, and what the method remembers of them.
 priv struct Team<S> {
-    /// One per column that the team covers, and what the method sees of it.
-    tracks: Vec<Track>
+    /// What the method knows of each column that the team covers.
     known: Vec<Scores>
     /// One state for the pool, or one per member.
     states: Vec<S>
@@ -245,21 +76,20 @@ priv struct Team<S> {
     gaps: Vec<f64>
     errors: Vec<f64>
     lower_errors: Vec<f64>
-    /// Probabilities of the candidates of a plan.
-    probs: Vec<f64>
-    /// Quantiles of a forecast in increasing order.
-    knots: Vec<f64>
-    /// The scores changed since the tracks read them.
+    /// The forecasts `[C, Q]` of a member, their scales and the thresholds of its plan.
+    cells: Vec<f32>
+    scales: Vec<f64>
+    planned: Vec<f64>
+    /// A score has changed since the team read them.
     stale: bool
     tally: Tally
 }
 
 /// A team for a method on a law. `nodes` counts those of all the teams.
 priv fn new_team<S>(setup: Setup, law: Law, nodes: u64, columns: u64) -> Team<S> {
-    let known = [Scores { ranking: ranking_on(setup, law), law: new_survival(), ..new_scores(Setup {}, nodes, 0) } for _ in 0..columns]
     Team {
-        tracks: [new_track() for _ in 0..columns], known: move known, states: [], targets: [], issued: []
-        gaps: [], errors: [], lower_errors: [], probs: candidate_probs(setup.candidates), knots: [], stale: true, tally: Tally {}
+        known: [new_pooled(law, setup.by_rank, nodes) for _ in 0..columns], states: [], targets: [], issued: [], gaps: [], errors: [], lower_errors: []
+        cells: [], scales: [], planned: Vec.filled<f64>(columns, 0.0), stale: true, tally: Tally {}
     }
 }
 
@@ -278,135 +108,132 @@ priv fn start_team<S, M: Calibrator<S>>(mut t: Team<S>, m: M, r: Trajectory, who
     t.tally = Tally {}
     for c in 0..who.columns {
         let when = when_of(r, who, c)
-        start_track(mut t.tracks[c], who.nodes.len() * (when.seeds + r.origins))
-        clear_survival(mut t.known[c].law)
-        t.known[c].known = 0
-        t.known[c].delay = when.delay
+        restart_pooled(mut t.known[c], when.delay, who.nodes.len(), when.seeds + r.origins)
     }
     t.targets.clear()
-    for node in who.nodes { t.targets.push(setup.target_risk ?? 1.0 - tail_level(r.levels[node], tails == 2)) }
+    for node in who.nodes { t.targets.push(risk_of(setup, tail_level(r.levels[node], tails == 2))) }
     state_means(who, t.targets, mut t.errors)
     t.states.clear()
     for alpha in t.errors { t.states.push(m.initial_state(alpha)) }
-    t.issued.clear()
-    for _ in 0..who.nodes.len() * tails * r.origins { t.issued.push(std.f64.NAN) }
+    t.issued = Vec.filled<f64>(who.nodes.len() * tails * r.origins, std.f64.NAN)
+}
+
+/// Read the scores of column `c` of the target of the members.
+priv fn load_scores(mut known: Scores, r: Trajectory, law: Law, who: Members, when: Schedule, c: u64) {
+    let (n, seeds) = (r.origins, when.seeds)
+    for i in 0..who.nodes.len() {
+        let node = who.nodes[i]
+        let row = node * r.columns + c
+        let (past, own) = (row * r.seed.origins.len(), node * r.stride + c * n)
+        load_member(mut known, i, law, seeds, when.known, { j =>
+            if j < seeds { return (r.seed.scores[past + j], r.seed.censored[past + j]) }
+            (r.scores[own + j - seeds], !r.censored.is_empty() && r.censored[row * n + j - seeds])
+        }, { o => forecast_size(cell_of(r, node, c, o)) })
+    }
 }
 
 /// Teach the method the origin `j`, whose target is now complete. A node without a score or a threshold
 /// there teaches nothing.
-priv fn teach_team<S, M: Calibrator<S>>(mut t: Team<S>, m: M, loss: Loss, who: Members, tails: u64, seeds: u64, j: u64) {
-    let size = who.nodes.len()
-    let width = t.tracks[0].scores.len() / size
-    let n = width - seeds
-    let scores = t.tracks[0].scores.view_of()
-    let kappas = t.tracks[0].kappa.view_of()
-    let flags = t.tracks[0].censored.view_of()
+priv fn teach_team<S, M: Calibrator<S>>(mut t: Team<S>, m: M, who: Members, r: Trajectory, seeds: u64, j: u64) {
+    let loss = m.setup().loss
+    let tails = tails_of(r.score)
+    let n = r.origins
     for tail in 0..tails {
         let is_lower = tail + 1 < tails
         t.gaps.clear()
-        for i in 0..size {
-            let at = i * width + seeds + j
-            let score = scores[at]
-            let theta = t.issued[(i * tails + tail) * n + j]
-            if score.is_nan() || theta.is_nan() {
-                t.gaps.push(std.f64.NAN)
-                continue
-            }
-            let kappa = kappas[at]
-            let cost = if is_lower {
-                if flags[at] { expected_lower_loss(mut t.known[0].law, loss, theta, score, kappa) } else { cost_of(loss, kappa * theta - kappa * score) }
-            } else {
-                if flags[at] { expected_loss(mut t.known[0].law, loss, theta, score, kappa) } else { cost_of(loss, kappa * score - kappa * theta) }
-            }
-            t.gaps.push(cost - t.targets[i])
+        for i in 0..who.nodes.len() {
+            t.gaps.push(cost_at(mut t.known[0], loss, i, seeds + j, t.issued[(i * tails + tail) * n + j], is_lower) - t.targets[i])
         }
         if is_lower { state_means(who, t.gaps, mut t.lower_errors) } else { state_means(who, t.gaps, mut t.errors) }
     }
     for k in 0..t.states.len() {
         if t.errors[k].is_nan() { continue }
         let row = k * tails * n + j
+        // A state that the nodes share sees none of their scores.
+        let (score, threshold, lower) = if who.shared {
+            (std.f64.NAN, std.f64.NAN, std.f64.NAN)
+        } else {
+            (scaled_at(t.known[0], k, seeds + j), t.issued[row + (tails - 1) * n], if tails == 2 { t.issued[row] } else { std.f64.NEG_INFINITY })
+        }
         m.learn(mut t.states[k], Outcome {
-            origin: j, error: t.errors[k], lower_error: if tails == 2 { t.lower_errors[k] } else { 0.0 }
-            score: if who.shared { std.f64.NAN } else { scores[k * width + seeds + j] }
-            threshold: if who.shared { std.f64.NAN } else { t.issued[row + (tails - 1) * n] }
-            lower: if who.shared { std.f64.NAN } else if tails == 2 { t.issued[row] } else { std.f64.NEG_INFINITY }
-            history: [], known: [], last: 0, targets: Targets { score: .Signed, quantiles: [], cells: [], truths: [] }, knots: []
+            origin: j, score, threshold, error: t.errors[k], lower, lower_error: if tails == 2 { t.lower_errors[k] } else { 0.0 }
+            history: [], known: [], last: 0, targets: Targets { score: r.score, quantiles: [], cells: [], truths: [] }, knots: [], loss
         })
     }
 }
 
 /// Take in the first `to` scores of column `c`. The method learns from each origin of the first column in turn,
 /// with the window that ends there. It never learns from the seed, which had no threshold.
-priv fn take_in<S, M: Calibrator<S>>(mut t: Team<S>, m: M, who: Members, tails: u64, c: u64, seeds: u64, to: u64) {
+priv fn take_in<S, M: Calibrator<S>>(mut t: Team<S>, m: M, who: Members, r: Trajectory, c: u64, seeds: u64, to: u64) {
     let setup = m.setup()
     let window = longest(setup.window)
-    while t.known[c].known < to {
-        let j = t.known[c].known
-        t.known[c].known += 1
-        if setup.learns && c == 0 && j >= seeds {
-            slide_law(mut t.tracks[0], mut t.known[0], who.weights, window, j + 1)
-            teach_team(mut t, m, setup.loss, who, tails, seeds, j - seeds)
+    if setup.learns && c == 0 {
+        for j in std.num.max(t.known[0].known, seeds)..to {
+            slide_pooled(mut t.known[0], who.weights, window, j + 1)
+            teach_team(mut t, m, who, r, seeds, j - seeds)
         }
     }
-    slide_law(mut t.tracks[c], mut t.known[c], who.weights, window, to)
+    slide_pooled(mut t.known[c], who.weights, window, to)
 }
 
-/// Thresholds `[members, C, tails]` of origin `o`, the lower tail first. The origins come in order.
-priv fn step_team<S, M: Calibrator<S>>(mut t: Team<S>, m: M, law: Law, r: Trajectory, who: Members, o: u64, mut out: [f32]) {
+/// Give each threshold of origin `o` to `write`, with its place in `[members, C, tails]`, the lower tail first. The origins come in
+/// order.
+priv fn step_team<S, M: Calibrator<S>>(mut t: Team<S>, m: M, law: Law, r: Trajectory, who: Members, o: u64, write: (u64, f32) -> ()) {
     let setup = m.setup()
     let tails = tails_of(r.score)
     let pair = tails == 2
     let n = r.origins
     for c in 0..who.columns {
         let when = when_of(r, who, c)
-        if t.stale { scale_track(mut t.tracks[c], mut t.known[c].law, r, law, who, when, who.first + c) }
-        take_in(mut t, m, who, tails, c, when.seeds, when.known[o])
-        if setup.candidates > 0 { load_candidates(mut t.known[c], t.probs, on_curve(r.score)) }
+        if t.stale { load_scores(mut t.known[c], r, law, who, when, who.first + c) }
+        take_in(mut t, m, who, r, c, when.seeds, when.known[o])
     }
     t.stale = false
     for i in 0..who.nodes.len() {
         let node = who.nodes[i]
-        let k = state_of(who, i)
+        let k = if who.shared { 0 } else { i }
+        t.scales.clear()
         for c in 0..who.columns {
             aim(mut t.known[c], node, r.levels[node], pair)
-            if setup.candidates > 0 && law_size(t.known[c].law) > 0 { load_widths(mut t.known[c], r.score, r.quantiles, cell_of(r, node, c, o), scale_at(t.tracks[c], who, n, i, o), mut t.knots) }
+            t.scales.push(scale_at(t.known[c], i, when_of(r, who, c).seeds + o))
         }
+        let is_widest = setup.plans && !pair && plan_member(mut t, m, r, node, k, o, !who.shared || i == 0)
         for c in 0..who.columns {
-            let at = (i * who.columns + c) * tails
-            let kappa = scale_at(t.tracks[c], who, n, i, o)
+            let known = t.known.view_of()[c]
             // Without a known score, there is no bound to learn from. A method can also say so with a NaN.
-            let known = t.known.view_of()[c..]
-            let (lower, upper) = if known[0].known == 0 {
+            let (lower, upper) = if known.known == 0 {
                 (std.f64.NAN, std.f64.NAN)
             } else if pair {
-                m.interval(mut t.states[k], known[0])
+                m.interval(mut t.states[k], known)
             } else {
-                (std.f64.NAN, m.plan(mut t.states[k], known))
+                (std.f64.NAN, if setup.plans { t.planned[c] } else { m.threshold(mut t.states[k], known) })
             }
-            if !pair && !upper.is_nan() && law_size(known[0].law) > 0 {
+            if !pair && !upper.is_nan() && !known.is_empty() {
                 t.tally.issued += 1
-                if m.is_saturated(t.states[k]) {
+                if is_widest {
                     t.tally.capped += 1
                 } else if setup.capped && upper == std.f64.INFINITY {
                     t.tally.capped += 1
-                    upper = law_largest(known[0].law)
+                    upper = known.largest()
                 }
             }
             if c == 0 {
                 if pair { t.issued[i * tails * n + o] = lower }
                 t.issued[(i * tails + tails - 1) * n + o] = upper
             }
-            if pair { out[at] = if lower.is_nan() { std.f32.NEG_INFINITY } else { (kappa * lower).to_f32() } }
-            out[at + tails - 1] = if upper.is_nan() { std.f32.INFINITY } else { (kappa * upper).to_f32() }
+            let at = (i * who.columns + c) * tails
+            if pair { write(at, if lower.is_nan() { std.f32.NEG_INFINITY } else { (t.scales[c] * lower).to_f32() }) }
+            write(at + tails - 1, if upper.is_nan() { std.f32.INFINITY } else { (t.scales[c] * upper).to_f32() })
         }
     }
 }
 
-/// Scale of a member at origin `o` of `n`, after its seed.
-@inline(always)
-priv fn scale_at(t: Track, who: Members, n: u64, i: u64, o: u64) -> f64 {
-    let width = t.kappa.len() / who.nodes.len()
-    t.kappa[(i + 1) * width - n + o]
+/// Plan the thresholds of every column of a node at the origin `o`, from the state `k`. True when they are the widest ones.
+priv fn plan_member<S, M: Calibrator<S>>(mut t: Team<S>, m: M, r: Trajectory, node: u64, k: u64, o: u64, is_new: bool) -> bool {
+    t.cells.clear()
+    for c in 0..t.known.len() { for x in cell_of(r, node, c, o) { t.cells.push(x) } }
+    let columns = TargetColumns { score: r.score, known: t.known, is_new, quantiles: r.quantiles, cells: t.cells, scales: t.scales }
+    m.plan(mut t.states[k], columns, mut t.planned)
 }
 
 /// A range of `order` in `Teams`, and the target columns that it covers.
@@ -467,16 +294,13 @@ priv fn members_of(teams: Teams, post: Post) -> Members {
     }
 }
 
-/// Consecutive teams that one task takes.
-@derive(Copy)
-priv struct Batch { from: u64, to: u64 }
-
-priv fn batches(posts: [Post]) -> Vec<Batch> {
-    let out: Vec<Batch> = []
+/// Consecutive teams for each task.
+priv fn batches(posts: [Post]) -> Vec<std.Range> {
+    let out: Vec<std.Range> = []
     let from: u64 = 0
     for p in 0..posts.len() {
         if posts[p].to - posts[from].from >= BATCH || p + 1 == posts.len() {
-            out.push(Batch { from, to: p + 1 })
+            out.push(from..p + 1)
             from = p + 1
         }
     }
@@ -501,24 +325,20 @@ priv fn run_teams<S, M: Calibrator<S>>(r: Trajectory, m: M, law: Law) -> TeamThr
     let n = r.origins
     let setup = m.setup()
     let tails = tails_of(r.score)
-    let teams = form_teams(law.pool, count, r.columns, setup.candidates > 0, r.slots, r.schedules.len())
+    let teams = form_teams(law.pool, count, r.columns, setup.plans, r.slots, r.schedules.len())
     let rows = teams.columns * tails
     let tasks = batches(teams.posts)
     let parts = std.tasks.par_map_dynamic(tasks, 1) { batch =>
-        let first = teams.posts[batch.from].from
-        let part = Vec.filled<f32>((teams.posts[batch.to - 1].to - first) * rows * n, 0.0)
+        let first = teams.posts[batch.cur].from
+        let part = Vec.filled<f32>((teams.posts[batch.end - 1].to - first) * rows * n, 0.0)
         let tallies: Vec<Tally> = []
-        let now: Vec<f32> = []
         let team: Team<S> = new_team(setup, law, count, teams.columns)
-        for p in batch.from..batch.to {
+        for p in batch {
             let who = members_of(teams, teams.posts[p])
             let from = (teams.posts[p].from - first) * rows
-            let size = who.nodes.len() * rows
-            if now.len() < size { now = Vec.filled<f32>(size, 0.0) }
             start_team(mut team, m, r, who)
             for o in 0..n {
-                step_team(mut team, m, law, r, who, o, mut now.slice_mut(0, size))
-                for k in 0..size { part[(from + k) * n + o] = now[k] }
+                step_team(mut team, m, law, r, who, o) { k, threshold => part[(from + k) * n + o] = threshold }
             }
             tallies.push(team.tally)
         }
@@ -527,13 +347,14 @@ priv fn run_teams<S, M: Calibrator<S>>(r: Trajectory, m: M, law: Law) -> TeamThr
     let places = Vec.filled<(u64, u64)>(count * r.columns, (0, 0))
     let slices = Vec.filled<Tally>(r.columns * r.schedules.len(), Tally {})
     for k in 0..tasks.len() {
-        let first = teams.posts[tasks[k].from].from
-        for p in tasks[k].from..tasks[k].to {
+        let first = teams.posts[tasks[k].cur].from
+        for p in tasks[k] {
             let post = teams.posts[p]
             for i in post.from..post.to {
-                for c in 0..teams.columns { places[teams.order[i] * r.columns + post.first + c] = (k, ((i - first) * teams.columns + c) * tails * n) }
+                let row = teams.order[i] * r.columns + post.first
+                for c in 0..teams.columns { places[row + c] = (k, ((i - first) * teams.columns + c) * tails * n) }
             }
-            add_tally(mut slices[slice_of(r, teams, post)], parts[k].tallies[p - tasks[k].from])
+            add_tally(mut slices[slice_of(r, teams, post)], parts[k].tallies[p - tasks[k].cur])
         }
     }
     TeamThresholds { parts: move parts, places: move places, slices: move slices }

@@ -1,0 +1,37 @@
+namespace calibre
+
+test "the sliding window holds the scores of a fresh sort" (seed: u64) {
+    let random = std.tape.fresh(seed)
+    let held: Vec<f32> = []
+    let ranks = new_ranks(9)
+    let dropped: u64 = 0
+    for _ in 0..200u64 {
+        let x = random.pick(12).to_f32() - 5.0
+        // The oldest score leaves alone, or for the new one.
+        if held.len() > 0 && random.pick(5) == 0 {
+            drop_score(mut ranks, held.remove(0)?)
+            dropped += 1
+        } else if held.len() < 9 {
+            add_score(mut ranks, x)
+            held.push(x)
+        } else {
+            swap_score(mut ranks, held.remove(0)?, x)
+            held.push(x)
+        }
+        let fresh = held.clone()
+        fresh.sort()
+        assert ranks.x.view_of()[0..ranks.count] == fresh
+        assert ranked(ranks, fresh.len() + 1) == std.f64.INFINITY && ranked_down(ranks, fresh.len() + 1) == std.f64.NEG_INFINITY
+        for rank in 1..=fresh.len() {
+            assert ranked(ranks, rank) == fresh[rank - 1].to_f64() && ranked_down(ranks, rank) == fresh[fresh.len() - rank].to_f64()
+        }
+    }
+    assert dropped > 0
+}
+
+test "a rank at a whole number does not move up with float drift" {
+    assert conformal_rank(5, 5.0 / 6.0) == 5
+    assert conformal_rank(28, 0.9) == 27
+    assert conformal_rank(8, 0.9) == 9
+    assert conformal_rank(4, 0.0) == 0
+}

@@ -39,23 +39,35 @@ pub struct Bounds {
 /// `replay` a method of your own whose threshold is 0.
 pub fn Forecasts.to_bounds(f: Forecasts, target: Target) -> Bounds needs { std.tasks.Tasks } fails { Invalid } {
     check_points(f, "a bound without a method")?
-    let columns = check_target(target, f)?
-    let points = target_points(f, target, columns)
-    let n = f.origins.len()
-    let size = columns * n
-    let row = fields_of(.Signed) * size
-    let cells = Vec.filled<f32>(f.count * row, std.f32.NAN)
-    let zeros = Vec.filled<f32>(n, 0.0)
-    for node in 0..f.count {
+    let targets = TargetForecasts.new(f, target)?
+    let size = targets.delays.len() * targets.origins.len()
+    let unknown = Vec.filled<f32>(size, std.f32.NAN)
+    let b = bounds_at_thresholds(targets, .Signed, unknown, unknown, Vec.filled<f32>(size, 0.0))
+    if target is .Step { b.points.clear() }
+    b
+}
+
+/// The bounds that thresholds `[N, C, tails, O]` give, with truths and scores `[N, C, O]`. They claim nothing.
+priv fn bounds_at_thresholds(t: TargetForecasts, score: Score, truths: [f32], scores: [f32], thresholds: [f32]) -> Bounds {
+    let count = t.delays.len() / t.columns
+    let n = t.origins.len()
+    let size = t.columns * n
+    let row = fields_of(score) * size
+    let depth = depth_of(t.quantiles)
+    let limits = thresholds.len() / t.delays.len()
+    let cells = Vec.filled<f32>(count * row, 0.0)
+    for node in 0..count {
         let block = cells.slice_mut(node * row, (node + 1) * row)
-        for c in 0..columns {
-            let at = node * size + c * n
-            write_thresholds(zeros, false, c, size, mut block)
-            write_bounds(.Signed, [], points.view_of()[at..at + n], c, size, mut block)
+        let (truth, own) = (place_of(.Truth, size), place_of(.Score, size))
+        let _ = std.slice.copy_from(mut block[truth..truth + size], truths[node * size..(node + 1) * size])
+        let _ = std.slice.copy_from(mut block[own..own + size], scores[node * size..(node + 1) * size])
+        for c in 0..t.columns {
+            let at = node * t.columns + c
+            write_thresholds(thresholds[at * limits..(at + 1) * limits], score is .Asymmetric, c, size, mut block)
+            write_bounds(score, t.quantiles, t.points.view_of()[at * n * depth..(at + 1) * n * depth], c, size, mut block)
         }
     }
-    if target is .Step { points.clear() }
-    Bounds { cells: move cells, points: move points, censored: [], count: f.count, columns, origins: f.origins.clone(), claim: Claim {} }
+    Bounds { cells: move cells, points: t.points.clone(), censored: [], count, columns: t.columns, origins: t.origins.clone(), claim: Claim {} }
 }
 
 /// The forecasts and the bounds of some nodes, by position and in this order. An order reads both, so one call cuts both.
@@ -64,7 +76,9 @@ pub fn Forecasts.to_bounds(f: Forecasts, target: Target) -> Bounds needs { std.t
 ///
 /// `f` has the forecasts that the bounds come from. The claim stays that of all the nodes.
 pub fn Bounds.only(b: Bounds, f: Forecasts, nodes: [u64]) -> (Forecasts, Bounds) fails { Invalid } {
-    if b.count != f.count || b.origins != f.origins { fail Invalid { reason: "the forecasts do not have the nodes and the origins of the bounds: give the forecasts that the bounds come from" } }
+    if b.count != f.count || b.origins != f.origins {
+        fail Invalid { reason: "the forecasts do not have the nodes and the origins of the bounds: give the forecasts that the bounds come from" }
+    }
     check_positions(nodes, b.count)?
     let forecasts = Forecasts {
         series: [f.series[node].clone() for node in nodes], points: values_of(f.points, f.count, nodes), count: nodes.len()
@@ -149,19 +163,31 @@ pub fn Bounds.last(b: Bounds, node: u64, field: Field) -> f32 requires node < b.
 
 /// Share of the known truths that are inside their bounds, NaN when none is known. An infinite bound counts too.
 pub fn Bounds.coverage(b: Bounds) -> f64 {
-    let inside: u64 = 0
-    let known: u64 = 0
+    share_with(b) { truth, _, lower, upper => if truth.is_nan() || upper.is_nan() { .None } else { .Some(lower <= truth && truth <= upper) } }
+}
+
+/// Share of the targets with a forecast that have no bound, also where the truth is not known yet. An interval needs both of
+/// its bounds. NaN without a forecast.
+pub fn Bounds.unbounded(b: Bounds) -> f64 {
+    share_with(b) { _, score, lower, upper =>
+        // A target without a forecast has neither a lower bound nor a score.
+        if lower.is_nan() && score.is_nan() { .None } else { .Some(!upper.is_finite() || (is_interval(b) && !lower.is_finite())) }
+    }
+}
+
+/// Share of the targets where `holds` is true, among those where it says something of the truth, the score and the two bounds.
+priv fn share_with(b: Bounds, holds: (f32, f32, f32, f32) -> Option<bool>) -> f64 {
+    let held: u64 = 0
+    let count: u64 = 0
     for node in 0..b.count {
-        let truth = b.of(node, .Truth)
-        let lower = b.of(node, .Lower)
-        let upper = b.of(node, .Upper)
+        let (truth, score, lower, upper) = (b.of(node, .Truth), b.of(node, .Score), b.of(node, .Lower), b.of(node, .Upper))
         for i in 0..truth.len() {
-            if truth[i].is_nan() || upper[i].is_nan() { continue }
-            known += 1
-            if lower[i] <= truth[i] && truth[i] <= upper[i] { inside += 1 }
+            let .Some(yes) = holds(truth[i], score[i], lower[i], upper[i]) else { continue }
+            count += 1
+            held += if yes { 1 } else { 0 }
         }
     }
-    inside.to_f64() / known.to_f64()
+    held.to_f64() / count.to_f64()
 }
 
 /// Mean pinball loss of the bounds, each at its own level. Lower is better. NaN when no target has a truth and a forecast.
@@ -229,31 +255,12 @@ priv fn errors_of(b: Bounds, node: u64, sides: u64) -> Vec<f64> {
     out
 }
 
-/// Share of the targets with a forecast that have no bound, also where the truth is not known yet. An interval needs both of
-/// its bounds. NaN without a forecast.
-pub fn Bounds.unbounded(b: Bounds) -> f64 {
-    let open: u64 = 0
-    let count: u64 = 0
-    for node in 0..b.count {
-        let score = b.of(node, .Score)
-        let lower = b.of(node, .Lower)
-        let upper = b.of(node, .Upper)
-        for i in 0..upper.len() {
-            // A target without a forecast has neither.
-            if lower[i].is_nan() && score[i].is_nan() { continue }
-            count += 1
-            if !upper[i].is_finite() || (is_interval(b) && !lower[i].is_finite()) { open += 1 }
-        }
-    }
-    open.to_f64() / count.to_f64()
-}
-
 /// True when each target has a lower bound too.
 priv fn is_interval(b: Bounds) -> bool { b.levels.len() > b.count }
 
 /// The levels of the bounds, from the level of each node.
 priv fn levels_of(score: Score, levels: [f64]) -> Vec<f64> {
-    if !has_lower(score) { return levels.to_vec() }
+    if score is .Signed | .UpperQuantiles { return levels.to_vec() }
     let out = Vec.with_capacity<f64>(2 * levels.len())
     for level in levels {
         let upper = tail_level(level, true)
@@ -310,17 +317,4 @@ priv fn write_bounds(score: Score, quantiles: [f64], cells: [f32], c: u64, size:
             }
         }
     }
-}
-
-/// Upper bound of one target from its forecast and its thresholds. On a curve, it is not rounded to
-/// the `f32` that `write_bounds` writes.
-priv fn upper_bound(score: Score, quantiles: [f64], cell: [f32], thresholds: [f32]) -> f64 {
-    if on_curve(score) {
-        let knots: Vec<f64> = []
-        return if load_knots(cell, mut knots) { curve_bounds(score, knots, quantiles, thresholds[0].to_f64()).1 } else { std.f64.NAN }
-    }
-    let block = Vec.filled<f32>(fields_of(score), 0.0)
-    write_thresholds(thresholds, score is .Asymmetric, 0, 1, mut block)
-    write_bounds(score, quantiles, cell, 0, 1, mut block)
-    block[place_of(.Upper, 1)].to_f64()
 }

@@ -29,63 +29,55 @@ priv struct Fading {
     turn: u64
     lower: f32
     upper: f32
-    /// Without a decay, all the scores have the same weight.
-    rank: Rank
 }
 
 impl Calibrator<Fading> for NexCp {
     fn initial_state(m: Self, alpha: f64) -> Fading {
-        Fading { held: [], powers: [1.0], known: 0, turn: 0, lower: std.f32.NEG_INFINITY, upper: std.f32.INFINITY, rank: new_rank() }
+        Fading { held: [], powers: [1.0], known: 0, turn: 0, lower: std.f32.NEG_INFINITY, upper: std.f32.INFINITY }
     }
 
     @inline(always)
     fn threshold(m: Self, mut now: Fading, known: Scores) -> f64 {
-        if m.rho == 1.0 { return ranked(known.ranks, rank_of(mut now.rank, known.ranks, known.level)).to_f64() }
+        // Without a decay, all the scores have the same weight.
+        if m.rho == 1.0 { return known.quantile(known.level) }
         fade(m, mut now, known, false)
         now.upper.to_f64()
     }
 
     @inline(always)
     fn interval(m: Self, mut now: Fading, known: Scores) -> (f64, f64) {
-        if m.rho == 1.0 {
-            let rank = rank_of(mut now.rank, known.ranks, known.level)
-            return (ranked_down(known.ranks, rank).to_f64(), ranked(known.ranks, rank).to_f64())
-        }
+        if m.rho == 1.0 { return known.tails() }
         fade(m, mut now, known, true)
         (now.lower.to_f64(), now.upper.to_f64())
     }
 
     fn check(m: Self, levels: [f64], score: Score, law: Option<Law>) -> () fails { Invalid } {
-        check_alone(law)?
-        check_window(m.window)?
+        check_least("window", m.window, 1)?
         if !(m.rho > 0.0 && m.rho <= 1.0) { fail Invalid { reason: "rho must be above 0 and at most 1" } }
         for level in levels {
             // The weights of any history add up to less than a share `rho` of the law.
-            if tail_level(level, score is .Asymmetric) >= m.rho { fail Invalid { reason: "the level of each tail must be below rho" } }
+            let tail = if score is .Asymmetric { (1.0 + level) / 2.0 } else { level }
+            if tail >= m.rho { fail Invalid { reason: "the level of each tail must be below rho" } }
         }
     }
 
     @inline(always)
-    fn setup(m: Self) -> Setup { Setup { window: if m.rho == 1.0 { .Scores { last: m.window } } else { .All }, learns: false, steps: false } }
+    fn setup(m: Self) -> Setup {
+        Setup { window: if m.rho == 1.0 { .Scores { last: m.window } } else { .All }, learns: false, steps: false, alone: true }
+    }
 }
 
 /// Take in the new scores. The upper threshold is the smallest score that holds a share `level` of the weights
 /// below it, when one more score at `+inf` has the weight 1. The lower one of a `pair` looks from the other end.
 priv fn fade(m: NexCp, mut now: Fading, known: Scores, pair: bool) {
     let before = now.turn
-    while now.known < known.known {
-        let score = known.history[now.known]
+    let history = known.history()
+    while now.known < history.len() {
+        let score = history[now.known]
         now.known += 1
         if !score.is_finite() { continue }
         let turn = now.turn
-        if now.held.len() == m.window {
-            let oldest = (turn - m.window).to_u32()
-            let gone: u64 = 0
-            while now.held[gone].turn != oldest { gone += 1 }
-            let left = now.held.len() - 1
-            std.slice.copy_within(mut now.held, gone, gone + 1, left - gone)
-            now.held.truncate(left)
-        }
+        if now.held.len() == m.window { drop_turn(mut now.held, turn - m.window) }
         // A later score goes after the ones that it equals.
         let at = std.slice.partition_point(now.held) { x => x.score <= score }
         let count = now.held.len()
@@ -124,4 +116,13 @@ priv fn fade(m: NexCp, mut now: Fading, known: Scores, pair: bool) {
         }
     }
     now.lower = lower
+}
+
+/// Remove the score that came at this turn.
+priv fn drop_turn(mut held: Vec<Aged>, turn: u64) {
+    let gone: u64 = 0
+    while held[gone].turn != turn { gone += 1 }
+    let left = held.len() - 1
+    std.slice.copy_within(mut held, gone, gone + 1, left - gone)
+    held.truncate(left)
 }

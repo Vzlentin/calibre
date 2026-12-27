@@ -12,8 +12,8 @@ pub enum Target {
     Spans { first: [u64], last: [u64], columns: u64 = 1 },
 }
 
-/// First and last step that a column of a node covers.
-priv fn covered(t: Target, node: u64, c: u64) -> (u64, u64) {
+/// First and last step that column `c` of a node covers, from 1.
+pub fn Target.steps(t: Target, node: u64, c: u64) -> (u64, u64) {
     match t {
         .Step => (c + 1, c + 1)
         .Span { first, last, stride, .. } => (first + c * stride, last + c * stride)
@@ -32,9 +32,10 @@ priv fn check_target(t: Target, f: Forecasts) -> u64 fails { Invalid } {
     }
     let stride = if t is .Span { stride, .. } { stride } else { 1 }
     for node in 0..(if t is .Spans { .. } { f.count } else { 1 }) {
-        let (first, last) = covered(t, node, 0)
+        let (first, last) = t.steps(node, 0)
         if first == 0 || first > last || columns == 0 {
-            fail Invalid { reason: "the target has the steps $first to $last and $columns columns: start at step 1 or later, end at the first step or later, and give at least 1 column" }
+            let rule = "start at step 1 or later, end at the first step or later, and give at least 1 column"
+            fail Invalid { reason: "the target has the steps $first to $last and $columns columns: $rule" }
         }
         if stride == 0 { fail Invalid { reason: "the target has a stride of 0: its columns are at least 1 step apart" } }
         if last > f.horizon || columns - 1 > (f.horizon - last) / stride {
@@ -59,28 +60,25 @@ priv fn observe(p: Panel, node: u64, origins: [u64], step: u64, mut out: [f32]) 
     }
 }
 
-/// Sum over `steps` of the rows that `read` writes. NaN in one step makes the total NaN.
+/// Sum over the steps `first..=last` of the rows that `read` writes. NaN in one step makes the total NaN.
 priv fn total(mut out: [f32], first: u64, last: u64, read: (u64, mut [f32]) -> ()) {
     let n = out.len()
     let sum = Vec.filled<f64>(n, 0.0)
     for step in first..=last {
         read(step, mut out[0..n])
+        if first == last { return }
         accumulate(mut sum, out)
     }
     for o in 0..n { out[o] = sum[o].to_f32() }
 }
 
-/// True `[O]` where a target has a censored step, and a truth among `truths`.
+/// True `[O]` where one of the steps `first..=last` of a target is censored, and its truth is among `truths`.
 priv fn flag_censored(p: Panel, node: u64, origins: [u64], first: u64, last: u64, truths: [f32], mut out: [bool]) {
-    for o in 0..out.len() { out[o] = any_censored(p, node, origins[o], first, last) && !truths[o].is_nan() }
-}
-
-/// True when one of the steps `first..=last` after `origin` is censored.
-priv fn any_censored(p: Panel, node: u64, origin: u64, first: u64, last: u64) -> bool {
-    for step in first..=last {
-        if is_censored_at(p, node, origin + step) { return true }
+    for o in 0..out.len() {
+        let step = first
+        while step <= last && !is_censored_at(p, node, origins[o] + step) { step += 1 }
+        out[o] = step <= last && !truths[o].is_nan()
     }
-    false
 }
 
 /// Forecasts of the targets: totals of points `[N, C, O]`, or quantiles `[N, C, O, Q]` in increasing
@@ -92,7 +90,7 @@ priv fn target_points(f: Forecasts, target: Target, columns: u64) -> Vec<f32> ne
     let points = Vec.filled<f32>(f.count * columns * row, 0.0)
     std.tasks.par_for_chunks_mut(mut points, columns * row) { node, mut out =>
         for c in 0..columns {
-            let (first, last) = covered(target, node, c)
+            let (first, last) = target.steps(node, c)
             if depth == 1 {
                 total(mut out[c * n..(c + 1) * n], first, last) { step, mut sums =>
                     let _ = std.slice.copy_from(mut sums, block_of(f, node)[(step - 1) * n..step * n])
@@ -112,9 +110,65 @@ priv fn target_points(f: Forecasts, target: Target, columns: u64) -> Vec<f32> ne
 
 /// Periods from an origin to the end of each column: a row per node, or one row when every node has the same.
 priv fn delays_of(target: Target, count: u64, columns: u64) -> Vec<u64> {
-    let out: Vec<u64> = []
-    for node in 0..(if target is .Spans { .. } { count } else { 1 }) {
-        for c in 0..columns { out.push(covered(target, node, c).1) }
-    }
-    out
+    [target.steps(i / columns, i % columns).1 for i in 0..(if target is .Spans { .. } { count } else { 1 }) * columns]
 }
+
+/// Forecasts of the targets of a stepper: `N` nodes, `C` columns and `O` origins.
+pub struct TargetForecasts {
+    /// Forecasts `[N, C, O]`, or `[N, C, O, Q]` with `quantiles`. NaN is no forecast.
+    pub points: Vec<f32>
+    /// Periods `[N, C]` from an origin to the end of its target, at least 1.
+    pub delays: Vec<u64>
+    pub origins: Vec<u64>
+    /// Number of target columns `C`.
+    pub columns: u64 = 1
+    /// Levels `[Q]` in increasing order, empty for point forecasts.
+    pub quantiles: Vec<f64> = []
+}
+
+/// The forecasts of a target, as `replay` reads them: totals of points, or the quantiles of a step.
+pub fn TargetForecasts.new(forecasts: Forecasts, target: Target) -> TargetForecasts needs { std.tasks.Tasks } fails { Invalid } {
+    let columns = check_target(target, forecasts)?
+    let delays = delays_of(target, forecasts.count, columns)
+    TargetForecasts {
+        points: target_points(forecasts, target, columns), delays: [delays[i % delays.len()] for i in 0..forecasts.count * columns]
+        origins: forecasts.origins.clone(), columns, quantiles: forecasts.quantiles.clone()
+    }
+}
+
+/// Scores `[N, C, O]` from before the first origin of a stepper, for the `origins` of the seed.
+pub struct SeedScores {
+    pub scores: Vec<f32>
+    /// True `[N, C, O]` for a score that is only a lower limit.
+    pub censored: Vec<bool>
+    pub origins: Vec<u64>
+}
+
+/// The scores of the errors of these forecasts, for the same series and target.
+pub fn SeedScores.new(errors: FitErrors, forecasts: Forecasts, target: Target, score: Score) -> SeedScores fails { Invalid } {
+    if reads_quantiles(score) { fail Invalid { reason: "the errors of a seed need a score on point forecasts" } }
+    check_series(forecasts, errors.series, "seed")?
+    if errors.horizon != forecasts.horizon {
+        fail Invalid { reason: "the seed has ${errors.horizon} steps and the forecasts have ${forecasts.horizon}: give them the same steps" }
+    }
+    let columns = check_target(target, forecasts)?
+    let k = errors.origins.len()
+    let scores = Vec.filled<f32>(errors.count * columns * k, 0.0)
+    let sums = Vec.filled<f32>(k, 0.0)
+    // An error is the truth of a forecast of 0.
+    let zeros = Vec.filled<f32>(k, 0.0)
+    for node in 0..errors.count {
+        for c in 0..columns {
+            let (first, last) = target.steps(node, c)
+            total(mut sums, first, last) { step, mut row =>
+                let at = (node * errors.horizon + step - 1) * k
+                let _ = std.slice.copy_from(mut row, errors.errors.view_of()[at..at + k])
+            }
+            let at = (node * columns + c) * k
+            score_row(score, [], zeros, sums, mut scores.slice_mut(at, at + k))
+        }
+    }
+    SeedScores { censored: Vec.filled<bool>(scores.len(), false), scores: move scores, origins: errors.origins.clone() }
+}
+
+priv fn no_seed() -> SeedScores { SeedScores { scores: [], censored: [], origins: [] } }

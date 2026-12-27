@@ -72,8 +72,14 @@ priv fn check_least(name: str, value: u64, least: u64) fails { Invalid } {
     if value < least { fail Invalid { reason: "$name is $value: it must be at least $least" } }
 }
 
-priv fn check_level(level: f64) fails { Invalid } {
-    if !(level > 0.0 && level < 1.0) { fail Invalid { reason: "the level is $level: it must be above 0 and below 1" } }
+/// Refuse a setting that is not finite and above 0.
+priv fn check_positive(name: str, value: f64) fails { Invalid } {
+    if !is_positive(value) { fail Invalid { reason: "$name is $value: it must be finite and above 0" } }
+}
+
+/// Refuse a level or a risk that is not strictly between 0 and 1.
+priv fn check_share(name: str, value: f64) fails { Invalid } {
+    if !(value > 0.0 && value < 1.0) { fail Invalid { reason: "$name is $value: it must be above 0 and below 1" } }
 }
 
 /// Refuse a name that comes twice, for series or for nodes: `one` and `many` are the words for them.

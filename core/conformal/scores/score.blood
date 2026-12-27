@@ -40,11 +40,8 @@ priv fn score_name(score: Score) -> str {
 /// True for a score on quantile forecasts.
 priv fn reads_quantiles(score: Score) -> bool { score is .Cqr | .UpperQuantiles | .NestedQuantiles }
 
-/// True for a score whose threshold is a probability on the quantile curve.
-priv fn on_curve(score: Score) -> bool { score is .UpperQuantiles | .NestedQuantiles }
-
-/// True for a score whose bounds have a lower one.
-priv fn has_lower(score: Score) -> bool { !(score is .Signed | .UpperQuantiles) }
+/// True for a score whose threshold is a probability on the quantile curve, and not a number of units of the truth.
+pub fn Score.is_probability(score: Score) -> bool { score is .UpperQuantiles | .NestedQuantiles }
 
 /// True for a score that never decreases when the truth increases. A censored truth is then a lower
 /// limit of the score too.
@@ -148,4 +145,24 @@ priv fn bounds_at(score: Score, quantiles: [f64], knots: [f64], lower: f64, uppe
         .Cqr => (knots[0] - upper, knots[1] + upper)
         .UpperQuantiles | .NestedQuantiles => curve_bounds(score, knots, quantiles, upper)
     }
+}
+
+/// Width of the bounds of a forecast at a threshold times `scale`, 0 without a forecast or when it is infinite. A bound on one side
+/// counts from the forecast, or from the middle of the outer quantiles. The `ends` are the point twice, or these two quantiles, and
+/// the `knots` are for a curve.
+@inline(always)
+priv fn width_at(score: Score, quantiles: [f64], knots: [f64], ends: (f64, f64), threshold: f64, scale: f64) -> f64 {
+    let (first, last) = ends
+    let limit = scale * threshold
+    let width = match score {
+        .Signed | .Asymmetric => std.f64.max(first + limit - first, 0.0)
+        .Absolute => first + limit - (first - limit)
+        .Cqr => last + limit - (first - limit)
+        .UpperQuantiles => std.f64.max(curve_at(knots, quantiles, threshold) - 0.5 * (first + last), 0.0)
+        .NestedQuantiles => {
+            let (lower, upper) = curve_bounds(score, knots, quantiles, threshold)
+            upper - lower
+        }
+    }
+    if width.is_finite() && first.is_finite() { width } else { 0.0 }
 }
