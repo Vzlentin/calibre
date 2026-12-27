@@ -25,11 +25,33 @@ pub struct Forecasts {
 ///
 /// An origin is the last period that a forecast has seen, as a position on the calendar of the truth. So that calendar
 /// starts at the first origin or before it.
-pub fn Forecasts.new(move series: Vec<str>, move points: Vec<f32>, horizon: u64, move origins: Vec<u64>, move quantiles: Vec<f64> = []) -> Forecasts fails { Invalid } {
-    let f = Forecasts { count: series.len(), series: move series, points: move points, horizon, origins: move origins, quantiles: move quantiles }
-    check_shape(f)?
-    check_unique(f.series, "series", "series")?
-    f
+pub fn Forecasts.new(
+    move series: Vec<str>,
+    move points: Vec<f32>,
+    horizon: u64,
+    move origins: Vec<u64>,
+    move quantiles: Vec<f64> = [],
+) -> Forecasts fails { Invalid } {
+    let sizes: Vec<u64> = [series.len(), horizon, origins.len()]
+    for (size, what) in [(sizes[0], "series"), (horizon, "step"), (sizes[2], "origin")] {
+        if size == 0 { fail Invalid { reason: "the forecasts have no $what: give at least 1" } }
+    }
+    let axes = "series x steps x origins"
+    if !quantiles.is_empty() {
+        sizes.push(quantiles.len())
+        axes.push(" x quantiles")
+    }
+    check_size("forecasts", points.len(), sizes, axes)?
+    check_increasing(origins, "forecasts", "points")?
+    for q in 0..quantiles.len() {
+        let level = quantiles[q]
+        check_share("the quantile $q of the forecasts", level)?
+        if q > 0 && level <= quantiles[q - 1] {
+            fail Invalid { reason: "the quantiles of the forecasts must increase, and $level comes after ${quantiles[q - 1]}: sort them with their points" }
+        }
+    }
+    check_unique(series, "series", "series")?
+    Forecasts { count: series.len(), series: move series, points: move points, horizon, origins: move origins, quantiles: move quantiles }
 }
 
 /// Name of each series, or of each node after `reconcile`.
@@ -50,49 +72,46 @@ pub fn Forecasts.origins(f: Forecasts) -> [u64] { f.origins }
 /// Levels `[Q]`, empty for point forecasts.
 pub fn Forecasts.quantiles(f: Forecasts) -> [f64] { f.quantiles }
 
-/// Refuse `values` that are not one for each cell of an array with these sizes.
-priv fn check_size(whose: str, values: u64, sizes: [u64], axes: str) fails { Invalid } {
-    if product_of(sizes) != .Some(values) { fail Invalid { reason: "the $whose have $values values and need ${std.text.join(["$size" for size in sizes], " x ")}, for $axes" } }
-}
-
 /// Add the forecasts of later origins. A live run adds one origin at a time.
 ///
 /// The series are then those of `later`, in its order. One that is new there has no forecast at the first origins, NaN, and
 /// one that is not there any more goes with all its forecasts. A new series with a history gets past forecasts when you
 /// call `forecast` again from the past origins, with the series of now.
 pub fn Forecasts.append(mut f: Forecasts, later: Forecasts) fails { Invalid } {
-    let is_same = later.series == f.series
-    let places: Vec<Option<u64>> = if is_same { [.Some(s) for s in 0..f.count] } else { find_series(f, later.series) }
-    if later.horizon != f.horizon { fail Invalid { reason: "the later forecasts have ${later.horizon} steps and the first ones have ${f.horizon}: give them the same steps" } }
-    if later.quantiles != f.quantiles { fail Invalid { reason: "the later forecasts have the quantiles ${later.quantiles} and the first ones have ${f.quantiles}: give them the same quantiles" } }
+    if later.horizon != f.horizon {
+        fail Invalid { reason: "the later forecasts have ${later.horizon} steps and the first ones have ${f.horizon}: give them the same steps" }
+    }
+    if later.quantiles != f.quantiles {
+        let both = "the later forecasts have the quantiles ${later.quantiles} and the first ones have ${f.quantiles}"
+        fail Invalid { reason: "$both: give them the same quantiles" }
+    }
     let last = f.origins[f.origins.len() - 1]
-    if later.origins[0] <= last { fail Invalid { reason: "the origin ${later.origins[0]} is not after the origin $last, which already has forecasts: append later origins only" } }
-    let old = f.origins.len() * depth_of(f.quantiles)
-    let new = later.origins.len() * depth_of(f.quantiles)
+    if later.origins[0] <= last {
+        fail Invalid { reason: "the origin ${later.origins[0]} is not after the origin $last, which already has forecasts: append later origins only" }
+    }
+    // Values of a series and a step.
+    let old = f.points.len() / (f.count * f.horizon)
+    let new = later.points.len() / (later.count * f.horizon)
+    let places: Map<str, u64> = Map.new()
+    for s in 0..f.count { places.insert(f.series[s].clone(), s) }
     let points = Vec.with_capacity<f32>(later.count * f.horizon * (old + new))
     for s in 0..later.count {
+        let place = places.lookup(later.series[s])
         for h in 0..f.horizon {
-            if places[s] is .Some(k) {
+            if place is .Some(k) {
                 let at = (k * f.horizon + h) * old
-                for x in f.points.view_of()[at..at + old] { points.push(x) }
+                points.append_move(f.points.slice(at, at + old))
             } else {
-                for _ in 0..old { points.push(std.f32.NAN) }
+                points.append_move(Vec.filled<f32>(old, std.f32.NAN))
             }
             let at = (s * f.horizon + h) * new
-            for x in later.points.view_of()[at..at + new] { points.push(x) }
+            points.append_move(later.points.slice(at, at + new))
         }
     }
     f.points = move points
-    if !is_same { f.series = later.series.clone() }
+    f.series = later.series.clone()
     f.count = later.count
     f.origins.append_copy(later.origins)
-}
-
-/// Position of each name among the series of the forecasts, `.None` when it is not there.
-priv fn find_series(f: Forecasts, names: [str]) -> Vec<Option<u64>> {
-    let places: Map<str, u64> = Map.new()
-    for s in 0..f.count { places.insert(f.series[s].clone(), s) }
-    [places.lookup(name) for name in names]
 }
 
 /// What `to_bytes` writes. `Forecasts` has no `bind.Pack` of its own: any package could then unpack one unchecked.
@@ -107,7 +126,8 @@ priv const VERSION: u8 = 2
 pub fn Forecasts.to_bytes(f: Forecasts) -> Vec<u8> {
     let out = MAGIC.to_vec()
     out.push(VERSION)
-    let saved = SavedForecasts { series: f.series.clone(), points: f.points.clone(), horizon: f.horizon, origins: f.origins.clone(), quantiles: f.quantiles.clone() }
+    let Forecasts { series, points, horizon, origins, quantiles, .. } = f.clone()
+    let saved = SavedForecasts { series: move series, points: move points, horizon, origins: move origins, quantiles: move quantiles }
     saved.pack(mut out.items)
     out
 }
@@ -116,7 +136,8 @@ pub fn Forecasts.to_bytes(f: Forecasts) -> Vec<u8> {
 /// together.
 pub fn Forecasts.from_bytes(bytes: [u8]) -> Forecasts fails { Invalid } {
     if bytes.len() > MAGIC.len() && bytes[0..MAGIC.len()] == MAGIC && bytes[MAGIC.len()] != VERSION {
-        fail Invalid { reason: "another version of calibre wrote these forecasts, in the layout ${bytes[MAGIC.len()]}, and this one reads the layout $VERSION: make the forecasts again" }
+        let layouts = "in the layout ${bytes[MAGIC.len()]}, and this one reads the layout $VERSION"
+        fail Invalid { reason: "another version of calibre wrote these forecasts, $layouts: make the forecasts again" }
     }
     let SavedForecasts { series, points, horizon, origins, quantiles } = try {
         let r = bind.reader_with_limit(bytes, std.u64.MAX)?
@@ -125,117 +146,9 @@ pub fn Forecasts.from_bytes(bytes: [u8]) -> Forecasts fails { Invalid } {
         bind.finished(bytes, r)?
         read
     } catch {
-        bind.TooLarge { .. } | std.Malformed { .. } => fail Invalid { reason: "these bytes are not saved forecasts, or a part of them is missing: read the whole file, or make the forecasts again" }
+        bind.TooLarge { .. } | std.Malformed { .. } => {
+            fail Invalid { reason: "these bytes are not saved forecasts, or a part of them is missing: read the whole file, or make the forecasts again" }
+        }
     }
     Forecasts.new(move series, move points, horizon, move origins, move quantiles)?
-}
-
-/// Errors `truth - forecast` `[S, H, O]` of forecasts that their fit has not seen, NaN when unknown.
-///
-/// `FitErrors.new` is the only way in, so every other function trusts the shape.
-pub struct FitErrors {
-    /// Name of each series, or of each node.
-    priv series: Vec<str>
-    priv errors: Vec<f32>
-    priv count: u64
-    priv horizon: u64
-    priv origins: Vec<u64>
-}
-
-/// Errors `[S, H, O]` of these series, or nodes, all of the first one first. They go with forecasts of the same series in
-/// the same order.
-pub fn FitErrors.new(move series: Vec<str>, move errors: Vec<f32>, horizon: u64, move origins: Vec<u64>) -> FitErrors fails { Invalid } {
-    if errors.is_empty() { fail Invalid { reason: "there are no errors: give at least one series, step and origin" } }
-    check_size("errors", errors.len(), [series.len(), horizon, origins.len()], "series x steps x origins")?
-    check_increasing(origins, "errors", "values")?
-    check_unique(series, "series", "series")?
-    for x in errors {
-        if x.is_infinite() { fail Invalid { reason: "an error is finite, or NaN when it is unknown" } }
-    }
-    FitErrors { count: series.len(), series: move series, errors: move errors, horizon, origins: move origins }
-}
-
-/// The errors `[S, H, O]`, NaN when unknown.
-pub fn FitErrors.errors(e: FitErrors) -> [f32] { e.errors }
-
-/// The periods `[O]` that the forecasts of these errors start from.
-pub fn FitErrors.origins(e: FitErrors) -> [u64] { e.origins }
-
-/// Errors of the first step at `origins`. They are the history of `WlsVar` and `MinTShrink`.
-///
-/// Give origins from before the first decision: the error of an origin reads the next period. A series
-/// counts as 0 outside its history, as in `Hierarchy.aggregate`.
-pub fn one_step_errors(f: Forecasts, truth: Panel, origins: [u64]) -> FitErrors needs { std.tasks.Tasks } fails { Invalid } {
-    check_points(f, "one_step_errors")?
-    check_origins(truth, origins)?
-    check_series(f, truth.series, "truth")?
-    let columns = find_origins(f, origins)?
-    for origin in origins {
-        if origin + 1 >= truth.periods { fail Invalid { reason: "the error at the origin $origin needs the truth of the period ${origin + 1}, and the truth ends at the period ${truth.periods - 1}: leave out that origin" } }
-    }
-    let t = origins.len()
-    let out = Vec.filled<f32>(f.count * t, 0.0)
-    std.tasks.par_for_chunks_mut(mut out, t) { s, mut row =>
-        let points = block_of(f, s)
-        for i in 0..t {
-            let value = value_at(truth, s, origins[i] + 1)
-            row[i] = (if value.is_nan() { 0.0 } else { value }) - points[columns[i]]
-        }
-    }
-    keep_finite(mut out)
-    FitErrors { series: f.series.clone(), errors: move out, count: f.count, horizon: 1, origins: origins.to_vec() }
-}
-
-/// Errors `[S, H, O]` of the model that each series takes, on the origins of all these models. `selected` has the model of each
-/// series. A `FrozenBestPerStratum` has one for all of its `H * O` forecasts:
-///
-///     let chosen = choose(models, frozen, truth, strata)?
-///     selected_errors(errors, [chosen[k * horizon * origins.len()] for k in stratum_rows(strata)])?
-///
-/// `errors` has one entry per model, for the same series and steps. A series without a model has no known error. The result is `.None` when
-/// a selected model has no errors.
-pub fn selected_errors(errors: [Option<FitErrors>], selected: [Option<u64>]) -> Option<FitErrors> fails { Invalid } {
-    let used = Vec.filled<bool>(errors.len(), false)
-    for choice in selected {
-        if choice is .Some(m) {
-            if m >= errors.len() { fail Invalid { reason: "each model needs an entry in the errors" } }
-            used[m] = true
-        }
-    }
-    let first: Option<u64> = .None
-    let origins: Vec<u64> = []
-    for m in 0..errors.len() {
-        if !used[m] { continue }
-        let .Some(e) = errors[m] else { return .None }
-        if e.count != selected.len() { fail Invalid { reason: "the errors of model $m have ${e.count} series and selected has ${selected.len()} entries: give one entry per series" } }
-        if first is .Some(k) && errors[k] is .Some(other) { check_same_rows(e, m, other, k)? } else { first = .Some(m) }
-        origins.append_copy(e.origins)
-    }
-    let .Some(m) = first else { return .None }
-    let .Some(FitErrors { series, horizon, .. }) = errors[m] else { return .None }
-    origins.sort()
-    origins.dedup()
-    let k = origins.len()
-    let out = Vec.filled<f32>(selected.len() * horizon * k, std.f32.NAN)
-    for m in 0..errors.len() {
-        if !used[m] { continue }
-        let .Some(e) = errors[m] else { continue }
-        let places = [std.slice.partition_point(origins) { x => x < origin } for origin in e.origins]
-        for s in 0..selected.len() {
-            if selected[s] != .Some(m) { continue }
-            for h in 0..horizon {
-                for i in 0..places.len() { out[(s * horizon + h) * k + places[i]] = e.errors[(s * horizon + h) * places.len() + i] }
-            }
-        }
-    }
-    .Some(FitErrors { series: series.clone(), errors: move out, count: selected.len(), horizon, origins: move origins })
-}
-
-/// Refuse errors of the model `m` whose series or steps are not those of the errors `first` of the model `k`.
-priv fn check_same_rows(e: FitErrors, m: u64, first: FitErrors, k: u64) fails { Invalid } {
-    if e.horizon != first.horizon { fail Invalid { reason: "the errors of model $m have ${e.horizon} steps and those of model $k have ${first.horizon}: give each model the same steps" } }
-    if e.series != first.series {
-        let s = first_difference(e.series, first.series)
-        fail Invalid { reason: "series $s is ${e.series[s]} in the errors of model $m and ${first.series[s]} in those of model $k: give each model the same series in the same order" }
-    }
 }

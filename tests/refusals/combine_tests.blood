@@ -71,12 +71,12 @@ test "a combination says which model, truth or label does not fit, and why" {
         let three = calibre.Panel.complete(["s0", "s1", "s2"], Vec.filled<f32>(18, 5.0))?
         let set = calibre.ExpWeights {}
         let first = fives(2, 2, [0, 1])?
-        refused(try { calibre.combine([first.clone(), fives(3, 2, [0, 1])?], set, truth, [0, 0])? }, "model 1 has 3 series and model 0 has 2: give each model the same series")
+        refused(try { calibre.combine([first.clone(), fives(3, 2, [0, 1])?], set, truth, [0, 0])? }, "there are 3 series in model 1 and 2 in model 0: give them the same series in the same order")
         refused(try { calibre.combine([first.clone(), fives(2, 3, [0, 1])?], set, truth, [0, 0])? }, "model 1 has 3 steps and model 0 has 2: give each model the same steps")
         refused(try { calibre.combine([first.clone(), fives(2, 2, [0, 1, 2])?], set, truth, [0, 0])? }, "model 1 has 3 origins and model 0 has 2: give each model the same origins")
         refused(try { calibre.combine([first.clone(), first.clone(), fives(2, 2, [0, 3])?], set, truth, [0, 0])? }, "model 2 has the origin 3 where model 0 has 1: give each model the same origins")
         refused(try calibre.combine([first.clone()], set, truth, [0, 0, 0]), "strata has 3 labels for 2 series: give one label per series")
-        refused(try calibre.combine([first.clone()], set, three, [0, 0]), "the truth has 3 series and the forecasts have 2: give them the same series in the same order")
+        refused(try calibre.combine([first.clone()], set, three, [0, 0]), "there are 2 series in the forecasts and 3 in the truth: give them the same series in the same order")
     }
 }
 

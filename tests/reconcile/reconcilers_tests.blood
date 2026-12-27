@@ -1,0 +1,206 @@
+namespace tests.reconcile
+
+/// `bottoms` series, and a group for each of these sums.
+priv fn tree(members: [Vec<u32>], bottoms: u64) -> calibre.Hierarchy fails { calibre.Invalid } {
+    let groups = [calibre.Group { name: "s${bottoms + g}", level: 1, series: members[g].clone() } for g in 0..members.len()]
+    calibre.Hierarchy.new(tests.conformal.named(bottoms), groups)?
+}
+
+/// Two series, a node equal to the first, and their total.
+priv fn only_child() -> calibre.Hierarchy fails { calibre.Invalid } { tree([[0], [0, 1]], 2)? }
+
+/// Three series, two aggregates that share the second, and their total.
+priv fn crossed() -> calibre.Hierarchy fails { calibre.Invalid } { tree([[0, 1], [1, 2], [0, 1, 2]], 3)? }
+
+/// One-step errors of `nodes` nodes, at the origins from 0.
+priv fn one_step(errors: [f32], nodes: u64) -> calibre.FitErrors fails { calibre.Invalid } {
+    calibre.FitErrors.new(tests.conformal.named(nodes), errors.to_vec(), 1, [o for o in 0..errors.len() / nodes])?
+}
+
+/// Errors `[N, columns]` where node `n` has the row of the node `source(n)`, times `scale(n)`.
+priv fn errors(nodes: u64, columns: u64, source: u64 -> u64, scale: u64 -> f32) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for n in 0..nodes {
+        for t in 0..columns { out.push(scale(n) * (((source(n) * 7 + t * 5 + source(n) * t * 3) % 11).to_f32() - 4.0)) }
+    }
+    out
+}
+
+priv fn histories(nodes: u64) -> Vec<Vec<f32>> {
+    [
+        errors(nodes, 8, { n => n }, { _ => 1.0 }),
+        errors(nodes, 2, { n => n }, { _ => 1.0 }),
+        // Equal rows.
+        errors(nodes, 8, { _ => 0 }, { _ => 1.0 }),
+        errors(nodes, 2, { _ => 0 }, { _ => 1.0 }),
+        // The first series, then the total, has no error.
+        errors(nodes, 8, { n => n }, { n => if n == 0 { 0.0 } else { 1.0 } }),
+        errors(nodes, 8, { n => n }, { n => if n + 1 == nodes { 0.0 } else { 1.0 } }),
+        errors(nodes, 8, { n => n }, { _ => 0.0 }),
+        // The variances go from 1e-6 to 1e6 and more, so the covariance is close to singular.
+        errors(nodes, 8, { n => n }, { n => if n % 2 == 0 { 0.001 } else { 1000.0 } }),
+    ]
+}
+
+/// The forecasts of the nodes from every reconciler, with every history for those that read one. Bottom-up reads
+/// the series alone.
+priv fn reconciled(f: calibre.Forecasts, h: calibre.Hierarchy) -> Vec<calibre.Forecasts> needs { std.tasks.Tasks } fails { calibre.Invalid } {
+    let bottoms = [level for level in h.level() if level == 0].len()
+    let series = tests.data.numbered(f.points()[0..bottoms * f.horizon() * f.origins().len()], bottoms, f.horizon(), f.origins())?
+    let out: Vec<calibre.Forecasts> = [calibre.reconcile(series, calibre.BottomUp {}, h)?, calibre.reconcile(f, calibre.Ols {}, h)?, calibre.reconcile(f, calibre.WlsStruct {}, h)?]
+    for history in histories(h.count()) {
+        out.push(calibre.reconcile(f, calibre.WlsVar { errors: one_step(history, h.count())? }, h)?)
+        out.push(calibre.reconcile(f, calibre.MinTShrink { errors: one_step(history, h.count())? }, h)?)
+    }
+    out
+}
+
+/// True when both have the same shape, and values within 1e-6 of the largest one.
+priv fn close(x: calibre.Forecasts, y: calibre.Forecasts) -> bool {
+    if x.count() != y.count() || x.horizon() != y.horizon() || x.origins() != y.origins() || x.points().len() != y.points().len() { return false }
+    let largest: f32 = 0.0
+    for v in y.points() { largest = std.f32.max(largest, std.f32.abs(v)) }
+    for i in 0..y.points().len() {
+        if !(std.f32.abs(x.points()[i] - y.points()[i]) <= 1e-6 * largest) { return false }
+    }
+    true
+}
+
+/// Whole forecasts of 2 steps and 3 origins, where each aggregate is the sum of its series.
+priv fn coherent(h: calibre.Hierarchy) -> calibre.Forecasts fails { calibre.Invalid } {
+    let points = Vec.filled<f32>(h.count() * 6, 0.0)
+    for node in 0..h.count() {
+        for s in h.children(node) {
+            for i in 0..6u64 { points[node * 6 + i] += ((s.to_u64() * 17 + i * 5) % 23 + 1).to_f32() }
+        }
+    }
+    tests.data.numbered(points, h.count(), 2, [3, 4, 6])?
+}
+
+test "a hierarchy with one series gives back its forecasts" {
+    provide { std.tasks.PoolTasks } {
+        let h = calibre.Hierarchy.from_attributes(tests.conformal.named(1), [])?
+        let f = tests.data.numbered([0.1, 7.3, -2.6, 1234.5, 0.0, 3.3], 1, 2, [3, 4, 6])?
+        let all = reconciled(f, h)?
+        for i in 0..all.len() {
+            if !close(all[i], f) { std.test.fail_msg("the result $i is not the forecast") }
+        }
+    }
+}
+
+test "a node has the forecast of its only child, and an aggregate is the sum of its series" {
+    provide { std.tasks.PoolTasks } {
+        let h = only_child()?
+        // The node and its child do not agree, and neither do the total and its series.
+        let f = tests.data.numbered([1.3, 8.1, 2.7, 4.4, 3.9, 2.2, 6.6, 20.7], 4, 1, [3, 4])?
+        let all = reconciled(f, h)?
+        for i in 0..all.len() {
+            let nodes = all[i]
+            for o in 0..2u64 {
+                let first = tests.data.block_of(nodes, 0)[o]
+                let second = tests.data.block_of(nodes, 1)[o]
+                let sum = (first.to_f64() + second.to_f64()).to_f32()
+                if !(first.is_finite() && tests.data.block_of(nodes, 2)[o] == first && tests.data.block_of(nodes, 3)[o] == sum) { std.test.fail_msg("the result $i is not coherent") }
+            }
+        }
+    }
+}
+
+test "coherent forecasts come back unchanged" {
+    provide { std.tasks.PoolTasks } {
+        for h in [only_child()?, crossed()?] {
+            let f = coherent(h)?
+            let all = reconciled(f, h)?
+            for i in 0..all.len() {
+                if !close(all[i], f) { std.test.fail_msg("the result $i for ${h.count()} nodes is not the forecast") }
+            }
+        }
+    }
+}
+
+/// Two rows and two columns of series, and their total: the total is the sum of the rows, and of the columns.
+priv fn square() -> calibre.Hierarchy fails { calibre.Invalid } { tree([[0, 1], [2, 3], [0, 2], [1, 3], [0, 1, 2, 3]], 4)? }
+
+test "WlsVar gives the exact answer for variances of any size" {
+    provide { std.tasks.PoolTasks } {
+        let f = tests.data.numbered([3.0, 1.0, 7.0, 6.0, 2.0, 8.0, 11.0, 4.0, 30.0], 9, 1, [3])?
+        let known: Vec<f32> = [5.8125, 1.8125, 8.3125, 5.3125, 7.625, 13.625, 14.125, 7.125, 21.25]
+        // One error per node, and the answer from exact fractions.
+        let cases: Vec<(Vec<f32>, Vec<f32>)> = [
+            // The aggregates are far better known than the series.
+            ([1e3, 1e3, 1e3, 1e3, 1e-3, 1e-3, 1e-3, 1e-3, 1e-3], known.clone()),
+            ([1e4, 1e4, 1e4, 1e4, 1e-3, 1e-3, 1e-3, 1e-3, 1e-3], known.clone()),
+            ([1e6, 1e6, 1e6, 1e6, 0.0, 0.0, 0.0, 0.0, 0.0], known.clone()),
+            // The errors of two series cancel in their row and in the total.
+            ([20.0, -20.0, 0.0, 0.0, 0.0, 0.0, 20.0, -20.0, 0.0], [6.4375, 2.4375, 7.625, 6.625, 8.875, 14.25, 14.0625, 9.0625, 23.125]),
+            // Every aggregate has another variance.
+            ([1e4, 1e4, 1e4, 1e4, 0.0, 1e-2, 0.0, 1.0, 1e-4], [-0.7495, 2.7495001, 11.7495, 16.2485, 2.0, 27.998, 11.0, 18.998, 29.998]),
+        ]
+        for i in 0..cases.len() {
+            let nodes = calibre.reconcile(f, calibre.WlsVar { errors: one_step(cases[i].0, 9)? }, square()?)?
+            for node in 0..9u64 {
+                if !(std.f32.abs(nodes.points()[node] - cases[i].1[node]) <= 1e-5) { std.test.fail_msg("the case $i gives ${nodes.points()[node]} for the node $node") }
+            }
+        }
+    }
+}
+
+test "MinTShrink refuses errors that are all one error" {
+    provide { std.tasks.PoolTasks } {
+        let f = tests.data.numbered(Vec.filled<f32>(9, 1.0), 9, 1, [3])?
+        // Errors of one size have no shrinkage, so the covariance has rank 1.
+        let flat: Vec<f32> = [if i % 2 == 0 { 1.0 } else { -1.0 } for i in 0..9 * 8u64]
+        assert (try calibre.reconcile(f, calibre.MinTShrink { errors: one_step(flat, 9)? }, square()?)).is_err()
+        // The aggregates have the errors of their series, so the gaps have no variance at all.
+        let coherent: Vec<f32> = []
+        for node in 0..9u64 {
+            for i in 0..8u64 { coherent.push(square()?.children(node).len().to_f32() * (if i % 2 == 0 { 1.0 } else { -1.0 })) }
+        }
+        assert (try calibre.reconcile(f, calibre.MinTShrink { errors: one_step(coherent, 9)? }, square()?)).is_err()
+        // With one aggregate, the gap of the first errors is only the rounding of float32, and that of the second ones is 0.5.
+        for sizes in [[0.1f32, 0.2, 0.3], [1.0f32, 2.0, 3.5]] {
+            for t in [2u64, 5, 28] {
+                let history: Vec<f32> = [sizes[i / t] for i in 0..3 * t]
+                assert !reconciles([10.0, 20.0, 31.0], calibre.MinTShrink { errors: one_step(history, 3)? })?
+            }
+        }
+    }
+}
+
+test "MinTShrink takes errors with little or no shrinkage when they are not all one error" {
+    provide { std.tasks.PoolTasks } {
+        let histories: Vec<Vec<f32>> = [
+            // Two nodes whose errors have a constant product, so the shrinkage is 0.
+            [1.0, 2.0, 2.0, 1.0, 0.0, 0.0],
+            // The floor of the variance holds for two of the nodes.
+            [1.0, 1.0, 1e-8, 1e-8, 1e-8, 1e-8],
+            [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            // A shrinkage near 1e-11.
+            [1.0, 1.00001, 2.0, 2.0, 3.0, 3.0],
+        ]
+        for i in 0..histories.len() {
+            if !reconciles([10.0, 20.0, 31.0], calibre.MinTShrink { errors: one_step(histories[i], 3)? })? { std.test.fail_msg("the history $i is refused") }
+        }
+    }
+}
+
+test "MinTShrink gives the exact answer for a covariance close to singular" {
+    provide { std.tasks.PoolTasks } {
+        // Each node has errors of one size and of both signs, with a relative noise of a few 2^-17. They are exact in float32.
+        let history: Vec<f32> = []
+        for node in 0..9u64 {
+            let size = (1 + node * 3 % 7).to_f32()
+            for t in 0..8u64 {
+                let noise = ((node * 5 + t * 7 + node * t * 3) % 11).to_f32() - 5.0
+                history.push((if t % 2 == 0 { size } else { -size }) * (1.0 + noise / 131072.0))
+            }
+        }
+        let f = tests.data.numbered([3.0, 1.0, 7.0, 6.0, 2.0, 8.0, 11.0, 4.0, 30.0], 9, 1, [3])?
+        // From exact fractions. The error is near 1e-6, and near 1.5e-4 with one pass of the projection.
+        let known: Vec<f32> = [2.873027, -0.2705353, 5.5895090, 3.3188152, 2.6024919, 8.9083242, 8.4625359, 3.0482800, 11.5108156]
+        let nodes = calibre.reconcile(f, calibre.MinTShrink { errors: one_step(history, 9)? }, square()?)?
+        for node in 0..9u64 {
+            if !(std.f32.abs(nodes.points()[node] - known[node]) <= 1e-5) { std.test.fail_msg("the node $node gets ${nodes.points()[node]}") }
+        }
+    }
+}

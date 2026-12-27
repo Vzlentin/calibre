@@ -32,13 +32,7 @@ priv fn is_increasing<T: std.Ord>(xs: [T]) -> bool {
 }
 
 /// True when no value of `xs` comes twice.
-priv fn is_unique<T: std.Eq + std.Hash + std.Clone>(xs: [T]) -> bool {
-    let seen = Set.new<T>()
-    for x in xs {
-        if !seen.insert(x.clone()) { return false }
-    }
-    true
-}
+priv fn is_unique<T: std.Eq + std.Hash + std.Clone>(xs: [T]) -> bool { first_repeat(xs).is_none() }
 
 /// The product of some sizes, `.None` when it is above `u64`.
 priv fn product_of(sizes: [u64]) -> Option<u64> {
@@ -50,19 +44,12 @@ priv fn product_of(sizes: [u64]) -> Option<u64> {
     .Some(product)
 }
 
-/// First position where two lists of one length differ.
-priv fn first_difference(a: [str], b: [str]) -> u64 {
-    let at: u64 = 0
-    while at < a.len() && a[at] == b[at] { at += 1 }
-    at
-}
-
-/// The first two positions with the same name.
-priv fn first_repeat(names: [str]) -> Option<(u64, u64)> {
-    let places: Map<str, u64> = Map.new()
-    for i in 0..names.len() {
-        if places.lookup(names[i]) is .Some(first) { return .Some((first, i)) }
-        places.insert(names[i].clone(), i)
+/// The first two positions with the same value.
+priv fn first_repeat<T: std.Eq + std.Hash + std.Clone>(xs: [T]) -> Option<(u64, u64)> {
+    let places: Map<T, u64> = Map.new()
+    for i in 0..xs.len() {
+        if places.lookup(xs[i]) is .Some(first) { return .Some((first, i)) }
+        places.insert(xs[i].clone(), i)
     }
     .None
 }
@@ -82,7 +69,44 @@ priv fn check_share(name: str, value: f64) fails { Invalid } {
     if !(value > 0.0 && value < 1.0) { fail Invalid { reason: "$name is $value: it must be above 0 and below 1" } }
 }
 
-/// Refuse a name that comes twice, for series or for nodes: `one` and `many` are the words for them.
+/// Refuse `values` that are not one for each cell of an array with these sizes.
+priv fn check_size(whose: str, values: u64, sizes: [u64], axes: str) fails { Invalid } {
+    if product_of(sizes) == .Some(values) { return }
+    fail Invalid { reason: "the $whose have $values values and need ${std.text.join(["$size" for size in sizes], " x ")}, for $axes" }
+}
+
+/// Refuse origins that do not increase. Each one has some `values`.
+priv fn check_increasing(origins: [u64], whose: str, values: str) fails { Invalid } {
+    for o in 1..origins.len() {
+        if origins[o] > origins[o - 1] { continue }
+        fail Invalid { reason: "the origins of the $whose must increase, and ${origins[o]} comes after ${origins[o - 1]}: sort them with their $values" }
+    }
+}
+
+// The next three are for the names or the positions of series, or of nodes. `one` and `many` are the words for them.
+
+/// Refuse positions that are not those of some of `count` things, each one once.
+priv fn check_positions(positions: [u64], count: u64, one: str, many: str) fails { Invalid } {
+    if positions.is_empty() { fail Invalid { reason: "there is no $one to keep: give at least one position" } }
+    let seen = Vec.filled<bool>(count, false)
+    for at in positions {
+        if at >= count { fail Invalid { reason: "there is no $one $at among the $count $many: the positions start at 0" } }
+        if seen[at] { fail Invalid { reason: "the $one $at comes twice: give each position once" } }
+        seen[at] = true
+    }
+}
+
+/// Refuse the names `a` and `b`, of the places `here` and `there`, when they are not the same ones in the same order.
+priv fn check_same_names(a: [str], here: str, b: [str], there: str, one: str, many: str) fails { Invalid } {
+    if a == b { return }
+    let same = "give them the same $many in the same order"
+    if a.len() != b.len() { fail Invalid { reason: "there are ${a.len()} $many in $here and ${b.len()} in $there: $same" } }
+    let at: u64 = 0
+    while a[at] == b[at] { at += 1 }
+    fail Invalid { reason: "$one $at is ${a[at]} in $here and ${b[at]} in $there: $same" }
+}
+
+/// Refuse a name that comes twice.
 priv fn check_unique(names: [str], one: str, many: str) fails { Invalid } {
     if first_repeat(names) is .Some((a, b)) { fail Invalid { reason: "the $many $a and $b are both named ${names[a]}: give each $one its own name" } }
 }

@@ -37,7 +37,7 @@ pub trait Policy {
     /// and the error names it.
     fn order(p: Self, now: Outlook, state: InventoryState) -> OrderResult fails { Invalid } {
         let stock = with_slots(state, p.lead_time())?
-        check_state(stock, p.lead_time(), now)?
+        if stock.count() > now.points.len() { fail Invalid { reason: "each series of the state needs a forecast" } }
         checked_orders(p.act(now, stock)?, now.series[0..stock.count()])?
     }
 }
@@ -73,8 +73,9 @@ pub struct Outlook {
 /// The outlook at `origin`, the last period that is over. The forecasts and the bounds can have other origins too.
 pub fn Outlook.new(forecasts: Forecasts, bounds: Bounds, origin: u64) -> Outlook fails { Invalid } {
     check_plan(forecasts, bounds)?
-    let at = find_origins(forecasts, [origin])?[0]
-    let (points, width) = first_points(forecasts, bounds)
+    let at = find_origin(forecasts, origin)?
+    // Bounds on each step keep no points: their columns are the steps.
+    let (points, width) = if bounds.points.is_empty() { (forecasts.points.view_of(), forecasts.horizon) } else { (bounds.points.view_of(), bounds.columns) }
     let origins = forecasts.origins.len()
     Outlook {
         series: forecasts.series
@@ -112,75 +113,30 @@ priv fn checked_orders(move placed: OrderResult, series: [str]) -> OrderResult f
         let bad = [s for s in 0..count if !all_units(placed.orders.view_of()[s..s + 1])]
         let named = std.text.join(["${series[s]} (${placed.orders[s]})" for s in bad.view_of()[0..std.num.min(bad.len(), NAMED)]], ", ")
         let more = if bad.len() > NAMED { " and ${bad.len() - NAMED} more" } else { "" }
-        fail Invalid { reason: "no order for $named$more: an order must be finite and at least 0. It is NaN when its series has no forecast: give it one, or leave the series out" }
+        let change = "It is NaN when its series has no forecast: give it one, or leave the series out"
+        fail Invalid { reason: "no order for $named$more: an order must be finite and at least 0. $change" }
     }
     if placed.capped.is_empty() { placed.capped = Vec.filled<bool>(count, false) }
     if placed.capped.len() != count { fail Invalid { reason: "there are ${placed.capped.len()} capped flags for $count orders: give one per order, or none" } }
-    if placed.projected_stock is .Some(stock) && stock.len() != count { fail Invalid { reason: "there are ${stock.len()} projected stocks for $count orders: give one per order, or none" } }
+    if placed.projected_stock is .Some(stock) && stock.len() != count {
+        fail Invalid { reason: "there are ${stock.len()} projected stocks for $count orders: give one per order, or none" }
+    }
     placed
 }
 
 /// Most series that an error names.
 priv const NAMED: u64 = 10
 
-/// Refuse a review that no order can follow.
-priv fn check_review(review: u64) fails { Invalid } {
-    if review == 0 { fail Invalid { reason: "the review must be at least 1 period" } }
-}
-
 /// Number of orders in so many periods: one per review, from the first period on.
 priv fn orders_in(periods: u64, review: u64) -> u64 { periods / review + (if periods % review > 0 { 1 } else { 0 }) }
-
-/// What a policy reads at the origins that order.
-priv struct Plan {
-    forecasts: Forecasts
-    /// Point forecast and upper bound `[N, O]` of the first column of the target.
-    points: Vec<f32>
-    bounds: Vec<f32>
-}
 
 /// Refuse forecasts and bounds that do not fit together, or that have quantiles.
 priv fn check_plan(f: Forecasts, b: Bounds) fails { Invalid } {
     check_points(f)?
-    check_shape(f)?
     if b.count != f.count || b.origins != f.origins { fail Invalid { reason: "the forecasts and the bounds must have the same nodes and origins" } }
-    if !b.points.is_empty() && b.points.len() != b.count * b.columns * b.origins.len() { fail Invalid { reason: "the bounds of an order need point forecasts" } }
-}
-
-/// Point forecasts of the target `[N, C, O]`, and `C`. Bounds on each step keep none: their columns are the steps.
-priv fn first_points(f: Forecasts, b: Bounds) -> ([f32], u64) { if b.points.is_empty() { (f.points, f.horizon) } else { (b.points, b.columns) } }
-
-/// The plan of the origins `decisions`.
-priv fn plan_of(f: Forecasts, b: Bounds, decisions: [u64]) -> Plan fails { Invalid } {
-    check_plan(f, b)?
-    let places = find_origins(f, decisions)?
-    let n = f.origins.len()
-    let (points, width) = first_points(f, b)
-    let kept = places.len()
-    let out = Plan { forecasts: origins_of(f, places), points: Vec.filled<f32>(f.count * kept, 0.0), bounds: Vec.filled<f32>(f.count * kept, 0.0) }
-    for s in 0..f.count {
-        let row = s * width * n
-        copy_places(mut out.points.slice_mut(s * kept, (s + 1) * kept), points[row..row + n], places, 1)
-        copy_places(mut out.bounds.slice_mut(s * kept, (s + 1) * kept), b.of(s, .Upper), places, 1)
+    if !b.points.is_empty() && b.points.len() != b.count * b.columns * b.origins.len() {
+        fail Invalid { reason: "the bounds of an order need point forecasts" }
     }
-    out
-}
-
-/// The outlook at origin number `at` of a plan.
-priv fn outlook_at(p: Plan, at: u64) -> Outlook {
-    let origins = p.forecasts.origins.len()
-    Outlook {
-        series: p.forecasts.series
-        points: [p.points[node * origins + at].to_f64() for node in 0..p.forecasts.count]
-        bounds: [p.bounds[node * origins + at].to_f64() for node in 0..p.forecasts.count]
-        horizon: p.forecasts.horizon, steps: p.forecasts.points, origins, at
-    }
-}
-
-/// Refuse a state that does not fit the lead time of a policy, or that has a series outside the outlook.
-priv fn check_state(state: InventoryState, lead_time: u64, now: Outlook) fails { Invalid } {
-    check_lead_time(state, lead_time)?
-    if state.count() > now.points.len() { fail Invalid { reason: "each series of the state needs a forecast" } }
 }
 
 /// Order the bound on the demand up to the next arrival, minus the stock and all the units in transit. It also orders for
@@ -241,7 +197,8 @@ impl Policy for ProjectedOrderUpTo {
 
 /// Refuse the settings that no order can follow, for `count` series.
 priv fn check_settings(review: u64, lookahead: u64, max_order: Option<Vec<f32>>, count: u64) fails { Invalid } {
-    if review == 0 || lookahead == 0 { fail Invalid { reason: "a policy needs a review and a lookahead of at least 1" } }
+    check_least("review", review, 1)?
+    check_least("lookahead", lookahead, 1)?
     if max_order is .Some(most) {
         if most.len() != 1 && most.len() != count { fail Invalid { reason: "a maximum order needs one value, or one per series" } }
         if !all_units(most) { fail Invalid { reason: "a maximum order must be finite and at least 0" } }
@@ -270,7 +227,8 @@ priv fn top_up(count: u64, max_order: Option<Vec<f32>>, round: bool, read: u64 -
         let wanted = if open { std.f64.INFINITY } else { std.f64.maximum(bound - stock, 0.0) }
         let (units, capped) = if max_order is .Some(most) {
             let limit = most[if most.len() == 1 { 0 } else { s }].to_f64()
-            if wanted > limit || (round && std.f64.round_ties_even(wanted) > limit) { (if round { limit.floor() } else { limit }, true) } else { (wanted, false) }
+            let above = wanted > limit || (round && std.f64.round_ties_even(wanted) > limit)
+            if above { (if round { limit.floor() } else { limit }, true) } else { (wanted, false) }
         } else if open {
             (std.f64.maximum(point - stock, 0.0), true)
         } else {

@@ -58,7 +58,7 @@ FAULTS: dict[str, list[tuple[str, ...]]] = {
     "A long history for MinTShrink": [("fit_reconciler", "origins=year-of-hours", OVER)],
     "A count that is too large": [
         ("*", "horizon=1e9 models=1e9 models=1e15 max_estimators=1e9 max_estimators=1e15 n_boot=1e9 n_boot=1e15 n_boot=max"
-         " grid=1e9 grid=1e15 grid=max trees=1e9 trees=1e15 trees=max decisions=1e9 decisions=max", OVER),
+         " grid=1e9 grid=1e15 grid=max trees=1e9 trees=1e15 trees=max", OVER),
         ("forecast", "horizon=1e15", "arena_out_of_memory in forecast"),
         ("PolicyStepper.new rollout rollout_closed_loop", "lead_time=max review=max",
          "integer_overflow in Policy_for_OrderUpTo", "integer_overflow in Policy_for_ProjectedOrderUpTo"),
@@ -68,7 +68,7 @@ FAULTS: dict[str, list[tuple[str, ...]]] = {
          *(f"{trap} in {place}" for trap in ("bounds_check", "integer_overflow") for place in ("Outlook.step", "steps_at"))),
     ],
     "Bounds that a user fills himself": [
-        ("Bounds.* Outlook.* PolicyStepper.new rollout", "bounds=cells-empty", "bounds_check in Bounds.of"),
+        ("Bounds.* Outlook.* rollout", "bounds=cells-empty", "bounds_check in Bounds.of"),
         ("Bounds.*", "bounds=cells-short", "wrong: bounds with too few cells give the values of other cells"),
         ("Bounds.last", "bounds=no-origins", "integer_overflow in Bounds.last"),
     ],

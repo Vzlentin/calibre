@@ -232,7 +232,7 @@ priv fn frozen(name: str, d: Dial) -> str needs { std.sys.Stdio, std.tasks.Tasks
         _ => .None
     }
     let set = calibre.FrozenBestPerStratum { validation_end: d.count("validation_end", 30, PERIODS - 1), window: d.count("window", 6, 30), eligible: move eligible }
-    if name == "FrozenBestPerStratum.fit_origins" {
+    if d.flag("origins-alone", false) {
         let (first, decision) = (d.count("first", 10, 24), d.count("decision", 32, PERIODS))
         let origins = set.fit_origins(d.places("origins", [o for o in 5..PERIODS], PERIODS), first..decision)?
         if origins.len() != set.window || !increasing<u64>(origins) { return "not as many origins as the window" }

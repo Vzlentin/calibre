@@ -1,0 +1,22 @@
+namespace tests.data
+
+test "errors have one finite or unknown value for each series, step and origin" {
+    let none = std.f32.NAN
+    assert (try calibre.FitErrors.new(tests.conformal.named(2), [1.0, none, 3.0, 4.0], 1, [3, 5])).is_ok()
+    assert (try calibre.FitErrors.new(tests.conformal.named(2), [], 1, [])).is_err()
+    assert (try calibre.FitErrors.new(tests.conformal.named(2), [1.0, 2.0, 3.0], 1, [3, 5])).is_err()
+    assert (try calibre.FitErrors.new(tests.conformal.named(2), [1.0, 2.0], 2, [3])).is_err()
+    for origins in [[3u64, 3u64], [5u64, 3u64]] { assert (try calibre.FitErrors.new(tests.conformal.named(1), [1.0, 2.0], 1, origins.to_vec())).is_err() }
+    for bad in [std.f32.INFINITY, -std.f32.INFINITY] { assert (try calibre.FitErrors.new(tests.conformal.named(2), [1.0, bad], 1, [3])).is_err() }
+}
+
+test "a residual that is not finite is unknown" {
+    provide { std.tasks.PoolTasks } {
+        // The forecasts of the origin 0 for the sales of the period 1.
+        let truth = tests.conformal.full([0.0, 2.0, 0.0, 2.0, 0.0, 2.0, 0.0, 2.0], 4)?
+        let f = tests.data.numbered([1.5, std.f32.INFINITY, -std.f32.INFINITY, std.f32.NAN], 4, 1, [0])?
+        let e = calibre.one_step_errors(f, truth, [0])?.errors()
+        assert e[0] == 0.5
+        for s in 1..4u64 { assert e[s].is_nan() }
+    }
+}

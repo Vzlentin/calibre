@@ -1,8 +1,8 @@
-// How the arrays of `Panel` and `Forecasts` lie in memory, and what they must share, for the other features.
+// How the other features read the arrays of `Panel` and `Forecasts`, and what the two must share.
 namespace calibre
 
 /// The history of series `s`.
-priv fn row_of(p: Panel, s: u64) -> [f32] { p.data.view_of()[p.indptr[s]..p.indptr[s + 1]] }
+priv fn row_of(p: Panel, s: u64) -> [f32] { p.of(s) }
 
 /// Value of a series at a period, NaN outside its history.
 @inline
@@ -37,92 +37,39 @@ priv fn block_of(f: Forecasts, s: u64) -> [f32] {
 /// Values of a cell: one per quantile, or the point.
 priv fn depth_of(quantiles: [f64]) -> u64 { std.num.max(quantiles.len(), 1) }
 
-/// Position of each origin in those of the forecasts.
-priv fn find_origins(f: Forecasts, origins: [u64]) -> Vec<u64> fails { Invalid } {
-    let out: Vec<u64> = []
-    for origin in origins {
-        let at = std.slice.partition_point(f.origins) { x => x < origin }
-        if at == f.origins.len() || f.origins[at] != origin { fail Invalid { reason: "the forecasts have no origin $origin: forecast from it too" } }
-        out.push(at)
-    }
-    out
-}
-
-/// The forecasts of the origins at these increasing `places`.
-priv fn origins_of(f: Forecasts, places: [u64]) -> Forecasts {
-    let depth = depth_of(f.quantiles)
-    let row = f.origins.len() * depth
-    let kept = places.len() * depth
-    let points = Vec.filled<f32>(f.count * f.horizon * kept, 0.0)
-    for i in 0..f.count * f.horizon {
-        copy_places(mut points.slice_mut(i * kept, (i + 1) * kept), f.points.view_of()[i * row..(i + 1) * row], places, depth)
-    }
-    Forecasts { series: f.series.clone(), points: move points, count: f.count, horizon: f.horizon, origins: [f.origins[o] for o in places], quantiles: f.quantiles.clone() }
-}
-
-/// Copy the `depth` values of each origin at these increasing `places` of a row.
-priv fn copy_places(mut out: [f32], row: [f32], places: [u64], depth: u64) {
-    let n = places.len()
-    if n > 0 && places[n - 1] - places[0] == n - 1 {
-        // The places follow each other, so one copy takes them all.
-        let _ = std.slice.copy_from(mut out, row[places[0] * depth..(places[n - 1] + 1) * depth])
-        return
-    }
-    for k in 0..n {
-        for q in 0..depth { out[k * depth + q] = row[places[k] * depth + q] }
-    }
+/// Position of an origin in those of the forecasts.
+priv fn find_origin(f: Forecasts, origin: u64) -> u64 fails { Invalid } {
+    let at = std.slice.partition_point(f.origins) { x => x < origin }
+    if at == f.origins.len() || f.origins[at] != origin { fail Invalid { reason: "the forecasts have no origin $origin: forecast from it too" } }
+    at
 }
 
 /// Refuse quantile forecasts: a sum or a mean of quantiles is no quantile of the sum. `step` takes the forecasts, and
 /// `whose` says which ones they are. The default is the step of the orders.
 priv fn check_points(f: Forecasts, step: str = "an order", whose: str = "these have") fails { Invalid } {
-    if !f.quantiles.is_empty() { fail Invalid { reason: "$step needs point forecasts, and $whose ${f.quantiles.len()} quantiles: only replay and rollout_closed_loop take quantiles" } }
-}
-
-/// Refuse forecasts whose sizes, origins or quantiles do not fit together.
-priv fn check_shape(f: Forecasts) fails { Invalid } {
-    for (size, what) in [(f.count, "series"), (f.horizon, "step"), (f.origins.len(), "origin")] {
-        if size == 0 { fail Invalid { reason: "the forecasts have no $what: give at least 1" } }
-    }
-    if f.quantiles.is_empty() {
-        check_size("forecasts", f.points.len(), [f.count, f.horizon, f.origins.len()], "series x steps x origins")?
-    } else {
-        check_size("forecasts", f.points.len(), [f.count, f.horizon, f.origins.len(), f.quantiles.len()], "series x steps x origins x quantiles")?
-    }
-    check_increasing(f.origins, "forecasts", "points")?
-    for q in 0..f.quantiles.len() {
-        let level = f.quantiles[q]
-        if !(level > 0.0 && level < 1.0) { fail Invalid { reason: "the quantile $q of the forecasts is $level: it must be above 0 and below 1" } }
-        if q > 0 && level <= f.quantiles[q - 1] { fail Invalid { reason: "the quantiles of the forecasts must increase, and $level comes after ${f.quantiles[q - 1]}: sort them with their points" } }
-    }
+    if f.quantiles.is_empty() { return }
+    let taken = "only replay and rollout_closed_loop take quantiles"
+    fail Invalid { reason: "$step needs point forecasts, and $whose ${f.quantiles.len()} quantiles: $taken" }
 }
 
 /// Refuse a truth or a seed whose series are not those of the forecasts, in the same order. `whose` says which of the two it is.
 priv fn check_series(f: Forecasts, series: [str], whose: str) fails { Invalid } {
-    if f.series == series { return }
-    let same = "give them the same series in the same order"
-    if series.len() != f.count { fail Invalid { reason: "the $whose has ${series.len()} series and the forecasts have ${f.count}: $same" } }
-    let s = first_difference(f.series, series)
-    fail Invalid { reason: "series $s is ${f.series[s]} in the forecasts and ${series[s]} in the $whose: $same" }
+    check_same_names(f.series, "the forecasts", series, "the $whose", "series", "series")?
 }
 
 /// Origins must be strictly increasing periods of the calendar.
 priv fn check_origins(p: Panel, origins: [u64]) fails { Invalid } {
     if origins.is_empty() { fail Invalid { reason: "at least one origin is needed" } }
-    if !is_increasing(origins) || origins[origins.len() - 1] >= p.periods { fail Invalid { reason: "origins must be strictly increasing periods of the panel" } }
-}
-
-/// Refuse origins that do not increase. Each one has some `values`.
-priv fn check_increasing(origins: [u64], whose: str, values: str) fails { Invalid } {
-    for o in 1..origins.len() {
-        if origins[o] <= origins[o - 1] { fail Invalid { reason: "the origins of the $whose must increase, and ${origins[o]} comes after ${origins[o - 1]}: sort them with their $values" } }
+    if !is_increasing(origins) || origins[origins.len() - 1] >= p.periods {
+        fail Invalid { reason: "origins must be strictly increasing periods of the panel" }
     }
 }
 
 /// Refuse forecasts whose last target is past the last period that a `u64` can count.
 priv fn check_last_target(f: Forecasts) fails { Invalid } {
     let last = f.origins[f.origins.len() - 1]
-    if f.horizon > std.u64.MAX - last { fail Invalid { reason: "the origin $last is too large for a horizon of ${f.horizon}: count the periods from a later start" } }
+    if f.horizon <= std.u64.MAX - last { return }
+    fail Invalid { reason: "the origin $last is too large for a horizon of ${f.horizon}: count the periods from a later start" }
 }
 
 /// Why a forecast above float32 is refused.
@@ -135,27 +82,29 @@ priv fn keep_finite(mut errors: Vec<f32>) {
     for x in mut errors { x = if x.is_finite() { x } else { std.f32.NAN } }
 }
 
-/// Distinct values of an attribute in increasing order, and the rank of each series' value.
-priv struct Factor {
-    names: Vec<str>
+/// The distinct values of a column in increasing order, and the position of each row among them.
+priv struct Factor<T> {
+    names: Vec<T>
     codes: Vec<u32>
 }
 
-priv fn factorize(values: [str]) -> Factor {
-    let found: Map<str, u32> = Map.new()
-    let codes: Vec<u32> = Vec.with_capacity(values.len())
-    for value in values {
-        let next = found.len().to_u32()
-        let code = found.lookup(value) ?? next
-        if code == next { found.insert(value.clone(), next) }
-        codes.push(code)
+priv fn factorize<T: std.Eq + std.Hash + std.Ord + std.Clone>(column: [T]) -> Factor<T> {
+    let found: Map<T, ()> = Map.new()
+    let codes = Vec.with_capacity<u32>(column.len())
+    for i in 0..column.len() {
+        // Rows that come series by series need no search.
+        if i > 0 && column[i] == column[i - 1] {
+            codes.push(codes[i - 1])
+        } else {
+            codes.push((found.index_of_opt(column[i]) ?? found.put(column[i].clone(), ())).to_u32())
+        }
     }
-    let names: Vec<str> = found.keys_view().to_vec()
+    let names = found.keys()
     names.sort()
-    let rank = Vec.filled<u32>(names.len(), 0)
-    for i in 0..names.len() {
-        let code = found.lookup(names[i]) ?? 0
-        rank[code.to_u64()] = i.to_u32()
+    let ranks = Vec.filled<u32>(names.len(), 0)
+    for r in 0..names.len() {
+        if found.index_of_opt(names[r]) is .Some(k) { ranks[k] = r.to_u32() }
     }
-    Factor { names: move names, codes: [rank[c.to_u64()] for c in codes] }
+    for code in mut codes { code = ranks[code.to_u64()] }
+    Factor { names: move names, codes: move codes }
 }

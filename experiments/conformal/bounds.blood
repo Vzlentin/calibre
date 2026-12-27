@@ -41,20 +41,8 @@ priv fn Bench.cost(b: Bench, trade: Trade, bounds: calibre.Bounds) -> Vec<f32> f
     let (forecasts, own) = bounds.only(b.forecasts, trade.series)?
     let orders = calibre.PolicyStepper.new(policy_of(bounds.columns), forecasts, own, first..first + trade.orders)?
     let state = calibre.InventoryState.new(trade.on_hand.clone(), trade.in_transit.clone())?
-    // The rollout reads the sales of these weeks only.
-    let (n, weeks) = (trade.series.len(), trade.orders + LEAD_TIME)
-    let known = b.study.truth.values(first + 1..first + 1 + weeks)?
-    let demand: Vec<f32> = []
-    for s in trade.series { demand.append_copy(known[s * weeks..(s + 1) * weeks].to_vec()) }
-    let sales = calibre.Panel.new(forecasts.series().to_vec(), first + 1 + weeks, move demand, [s * weeks for s in 0..=n], Vec.filled<u64>(n, first + 1))?
-    let r = calibre.rollout(state, mut orders, sales, COSTS)?
-    let out: Vec<f32> = []
-    for s in 0..r.count {
-        let sum: f64 = 0.0
-        for i in s * r.periods + LEAD_TIME..(s + 1) * r.periods { sum += r.holding_cost[i].to_f64() + r.shortage_cost[i].to_f64() }
-        out.push(sum.to_f32())
-    }
-    out
+    let done = calibre.rollout(state, mut orders, b.study.truth.only(trade.series)?, COSTS)?
+    [cost.to_f32() for cost in done.cost_by_series(LEAD_TIME)]
 }
 
 /// What a command does with the methods.

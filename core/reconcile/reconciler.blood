@@ -15,6 +15,8 @@ pub enum Spread {
     SeriesOnly,
     /// Each node has its own error, with this variance `[N]`.
     Variances { of: Vec<f64> },
+    /// Each node has its own error, with the mean square of its known errors in this history as its variance.
+    MeanSquares { history: FitErrors },
     /// The errors move together, with the covariance of this history shrunk to its diagonal.
     Shrunk { history: FitErrors },
 }
@@ -23,7 +25,9 @@ pub enum Spread {
 /// whose sum is above float32 are refused.
 ///
 ///     reconcile(mixed, calibre.MinTShrink { errors }, tree)?
-pub fn reconcile<R: Reconciler>(f: Forecasts, reconciler: R, tree: Hierarchy) -> Forecasts needs { std.tasks.Tasks } fails { Invalid } { fit_reconciler(reconciler, tree)?.reconcile(f)? }
+pub fn reconcile<R: Reconciler>(f: Forecasts, reconciler: R, tree: Hierarchy) -> Forecasts needs { std.tasks.Tasks } fails { Invalid } {
+    fit_reconciler(reconciler, tree)?.reconcile(f)?
+}
 
 /// A reconciler that is fitted on a tree, for repeated use.
 pub struct Projection {
@@ -32,46 +36,44 @@ pub struct Projection {
     priv factored: Option<Factored>
 }
 
-/// Fit once, then call `reconcile` on the result many times.
+/// Fit once, then call `reconcile` on the result many times. A history needs the errors of every node, from `one_step_errors`.
 pub fn fit_reconciler<R: Reconciler>(reconciler: R, tree: Hierarchy) -> Projection from { tree } needs { std.tasks.Tasks } fails { Invalid } {
-    let covariance: Option<Covariance> = match move reconciler.spread(tree)? {
+    let found: Option<Factored> = match move reconciler.spread(tree)? {
         .SeriesOnly => .None
         .Variances { of } => {
-            if of.len() != tree.count() || !of.view_of().all({ v => is_positive(v) }) { fail Invalid { reason: "each node needs a variance that is finite and above 0" } }
-            .Some(diagonal_covariance(move of))
+            if of.len() != tree.count() || !of.view_of().all({ v => is_positive(v) }) {
+                fail Invalid { reason: "each node needs a variance that is finite and above 0" }
+            }
+            .Some(factored(tree, diagonal_covariance(move of))?)
+        }
+        .MeanSquares { history } => {
+            check_history(history, tree)?
+            .Some(factored(tree, diagonal_covariance(mean_squares(history)?))?)
         }
         .Shrunk { history } => {
             check_history(history, tree)?
-            .Some(shrunk_covariance(history)?)
+            .Some(factored(tree, shrunk_covariance(history)?)?)
         }
     }
-    let found: Option<Factored> = match move covariance {
-        .None => .None
-        .Some(w) => .Some(factored(tree, move w)?)
-    }
     Projection { tree, factored: move found }
+}
+
+/// Refuse a history that does not have the one-step errors of every node, in the order of the tree.
+priv fn check_history(history: FitErrors, tree: Hierarchy) fails { Invalid } {
+    check_same_names(history.series, "the errors", tree.nodes, "the tree", "node", "nodes")?
+    if history.horizon != 1 {
+        fail Invalid { reason: "the history has errors of ${history.horizon} steps, and a reconciler reads those of 1: use one_step_errors" }
+    }
 }
 
 /// The forecasts that the verb `reconcile` gives.
 pub fn Projection.reconcile(p: Projection, f: Forecasts) -> Forecasts needs { std.tasks.Tasks } fails { Invalid } {
     check_points(f, "reconcile")?
-    let size = f.horizon * f.origins.len()
-    let points = match p.factored {
-        .None => {
-            check_nodes(f.series, p.tree, f.count == p.tree.bottoms, "forecasts")?
-            let bottoms = f.points.view_of()[0..p.tree.bottoms * size]
-            sum_bottoms(bottoms, size, p.tree, has_nan(bottoms))
-        }
-        .Some(found) => {
-            check_nodes(f.series, p.tree, false, "forecasts")?
-            if !all_finite(f.points) {
-                let at: u64 = 0
-                while f.points[at].is_finite() { at += 1 }
-                fail Invalid { reason: "the forecast of ${place_in(p.tree, f, at)} is ${f.points[at]}: give every node a finite forecast, or use BottomUp" }
-            }
-            project(p.tree, found, f.points, size)
-        }
+    p.check_nodes(f.series, "the forecasts")?
+    if p.factored.is_some() && !all_finite(f.points) && f.points.find_index({ x => !x.is_finite() }) is .Some(at) {
+        fail Invalid { reason: "the forecast of ${place_in(p.tree, f, at)} is ${f.points[at]}: give every node a finite forecast, or use BottomUp" }
     }
+    let points = p.add_up(f.points, f.horizon * f.origins.len(), true)
     check_sums(p.tree, f, points, p.factored.is_none())?
     Forecasts { series: p.tree.nodes.clone(), points: move points, count: p.tree.count(), horizon: f.horizon, origins: f.origins.clone() }
 }
@@ -82,28 +84,30 @@ pub fn Projection.reconcile(p: Projection, f: Forecasts) -> Forecasts needs { st
 /// A missing error is not a zero. With `BottomUp`, a node has an error when all of its series have one. With
 /// the others, a step and origin where a node has no error has none for any node.
 pub fn Projection.reconcile_errors(p: Projection, e: FitErrors) -> FitErrors needs { std.tasks.Tasks } fails { Invalid } {
+    p.check_nodes(e.series, "the errors")?
     let size = e.horizon * e.origins.len()
-    let errors = match p.factored {
-        .None => {
-            check_nodes(e.series, p.tree, e.count == p.tree.bottoms, "errors")?
-            sum_bottoms(e.errors.view_of()[0..p.tree.bottoms * size], size, p.tree, false)
-        }
-        .Some(found) => {
-            check_nodes(e.series, p.tree, false, "errors")?
-            // The truth adds up already, so the errors move as the forecasts do.
-            let out = project(p.tree, found, e.errors, size)
-            let known = Vec.filled<bool>(size, true)
-            for node in 0..e.count {
-                for i in 0..size { known[i] = known[i] && e.errors[node * size + i].is_finite() }
-            }
-            for i in 0..out.len() {
-                if !known[i % size] { out[i] = std.f32.NAN }
-            }
-            out
-        }
+    // The truth adds up already, so the errors move as the forecasts do.
+    let errors = p.add_up(e.errors, size, false)
+    if p.factored.is_some() {
+        let known = Vec.filled<bool>(size, true)
+        for i in 0..e.errors.len() { known[i % size] = known[i % size] && e.errors[i].is_finite() }
+        for i in 0..errors.len() { if !known[i % size] { errors[i] = std.f32.NAN } }
     }
     keep_finite(mut errors)
     FitErrors { series: p.tree.nodes.clone(), errors: move errors, count: p.tree.count(), horizon: e.horizon, origins: e.origins.clone() }
+}
+
+/// Values `[N, size]` that add up, from those of the nodes. Only those of the series count without a factorization, and with
+/// `skip` a sum then leaves out the ones that are NaN.
+priv fn Projection.add_up(p: Projection, values: [f32], size: u64, skip: bool) -> Vec<f32> needs { std.tasks.Tasks } {
+    if p.factored is .Some(found) { project(p.tree, found, values, size) } else { sum_bottoms(p.tree, values, size, skip) }
+}
+
+/// Refuse names that are not those of the nodes, in their order. The series can come alone when only they count.
+priv fn Projection.check_nodes(p: Projection, names: [str], whose: str) fails { Invalid } {
+    let alone = p.factored.is_none() && names.len() == p.tree.bottoms
+    let wanted = p.tree.nodes.view_of()[0..if alone { p.tree.bottoms } else { p.tree.count() }]
+    check_same_names(names, whose, wanted, "the tree", "node", "nodes")?
 }
 
 /// The node, the origin and the step of the value number `at` of some nodes, in words.
@@ -122,17 +126,7 @@ priv fn check_sums(tree: Hierarchy, f: Forecasts, nodes: [f32], given: bool) fai
         if nodes[at].is_finite() || (given && nodes[at].is_nan()) { continue }
         let node = at / size
         if given && std.slice.any(tree.children(node), { s => nodes[s.to_u64() * size + at % size].is_infinite() }) { continue }
-        fail Invalid { reason: "the ${if node < tree.bottoms { "forecast" } else { "sum" }} of ${place_in(tree, f, at)} is too large for float32: give the values in a larger unit" }
+        let what = if node < tree.bottoms { "forecast" } else { "sum" }
+        fail Invalid { reason: "the $what of ${place_in(tree, f, at)} is too large for float32: give the values in a larger unit" }
     }
-}
-
-/// Refuse forecasts or errors that are not those of the nodes of the tree, in their order, or of its series `alone`.
-/// `what` says which of the two they are.
-priv fn check_nodes(names: [str], tree: Hierarchy, alone: bool, what: str) fails { Invalid } {
-    let wanted = if alone { tree.nodes.view_of()[0..tree.bottoms] } else { tree.nodes.view_of() }
-    if names == wanted { return }
-    let same = "give the $what of the nodes in the order of the tree"
-    if names.len() != wanted.len() { fail Invalid { reason: "the $what have ${names.len()} nodes and the tree has ${wanted.len()}: $same" } }
-    let node = first_difference(names, wanted)
-    fail Invalid { reason: "node $node is ${names[node]} in the $what and ${wanted[node]} in the tree: $same" }
 }

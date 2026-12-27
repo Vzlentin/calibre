@@ -1,0 +1,143 @@
+namespace tests.data
+
+/// Forecasts of `count` series named `s0`, `s1` and so on.
+pub fn numbered(points: [f32], count: u64, horizon: u64, origins: [u64]) -> calibre.Forecasts fails { calibre.Invalid } {
+    calibre.Forecasts.new(tests.conformal.named(count), points.to_vec(), horizon, origins.to_vec())?
+}
+
+/// Point forecasts `[H, O]` of series `s`.
+pub fn block_of(f: calibre.Forecasts, s: u64) -> [f32] {
+    let size = f.points().len() / f.count()
+    f.points()[s * size..(s + 1) * size]
+}
+
+/// Forecasts of 2 series and 2 steps. Each value says its series, its step, its origin and its quantile.
+priv fn traced(origins: [u64], quantiles: [f64]) -> calibre.Forecasts fails { calibre.Invalid } {
+    let points: Vec<f32> = []
+    for s in 0..2u64 {
+        for h in 0..2u64 {
+            for origin in origins {
+                for q in 0..std.num.max(quantiles.len(), 1) { points.push((1000 * s + 100 * h + 10 * origin + q).to_f32()) }
+            }
+        }
+    }
+    calibre.Forecasts.new(tests.conformal.named(2), move points, 2, origins.to_vec(), quantiles.to_vec())?
+}
+
+test "forecasts that grow origin by origin are those of one call" {
+    provide { std.tasks.PoolTasks } {
+        let p = tests.conformal.full([1.0, 4.0, 2.0, 8.0, 5.0, 7.0, 3.0, 9.0, 6.0, 2.0, 1.0, 8.0], 2)?
+        let m = calibre.WindowAverage { window: 2, min_samples: .Some(1) }
+        let made = calibre.forecast(p, m, [1], 3)?
+        made.append(calibre.forecast(p, m, [2, 4], 3)?)?
+        made.append(calibre.forecast(p, m, [5], 3)?)?
+        assert tests.conformal.alike_forecasts(made, calibre.forecast(p, m, [1, 2, 4, 5], 3)?)
+    }
+}
+
+test "quantile forecasts grow with their quantiles" {
+    let levels: Vec<f64> = [0.1, 0.5, 0.9]
+    let made = traced([3], levels)?
+    made.append(traced([5, 6], levels)?)?
+    made.append(traced([9], levels)?)?
+    assert tests.conformal.alike_forecasts(made, traced([3, 5, 6, 9], levels)?)
+}
+
+test "append refuses an origin that is not later, or other forecasts, and changes nothing" {
+    let made = traced([3, 5], [0.1, 0.9])?
+    let next = traced([6], [0.1, 0.9])?
+    let later = "which already has forecasts: append later origins only"
+    let bad: Vec<(calibre.Forecasts, str)> = [
+        (traced([5], [0.1, 0.9])?, "the origin 5 is not after the origin 5, $later"),
+        (traced([4], [0.1, 0.9])?, "the origin 4 is not after the origin 5, $later"),
+        (traced([5, 6], [0.1, 0.9])?, "the origin 5 is not after the origin 5, $later"),
+        (traced([6], [])?, "the later forecasts have the quantiles [] and the first ones have [0.1, 0.9]: give them the same quantiles"),
+        (traced([6], [0.1, 0.8])?, "the later forecasts have the quantiles [0.1, 0.8] and the first ones have [0.1, 0.9]: give them the same quantiles"),
+        (calibre.Forecasts.new(tests.conformal.named(2), next.points()[0..4].to_vec(), 1, [6], [0.1, 0.9])?, "the later forecasts have 1 steps and the first ones have 2: give them the same steps"),
+    ]
+    for i in 0..bad.len() {
+        std.test.assert_eq_str("the refusal $i", tests.conformal.why(try made.append(bad[i].0)), bad[i].1)
+        assert tests.conformal.alike_forecasts(made, traced([3, 5], [0.1, 0.9])?)
+    }
+    made.append(next)?
+    assert tests.conformal.alike_forecasts(made, traced([3, 5, 6], [0.1, 0.9])?)
+}
+
+test "append takes the series of the later forecasts: a new one has none before, and one that left goes" {
+    let nan = std.f32.NAN
+    // 2 steps at the origins 1 and 2. Then b left, d is new, and c comes first.
+    let made = calibre.Forecasts.new(["a", "b", "c"], [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0], 2, [1, 2])?
+    made.append(calibre.Forecasts.new(["c", "d", "a"], [20.0, 21.0, 22.0, 23.0, 24.0, 25.0], 2, [4])?)?
+    assert tests.conformal.alike_forecasts(made, calibre.Forecasts.new(["c", "d", "a"], [9.0, 10.0, 20.0, 11.0, 12.0, 21.0, nan, nan, 22.0, nan, nan, 23.0, 1.0, 2.0, 24.0, 3.0, 4.0, 25.0], 2, [1, 2, 4])?)
+    // They are whole forecasts: they can be saved, and b comes back as a new one.
+    let back = calibre.Forecasts.from_bytes(made.to_bytes())?
+    back.append(calibre.Forecasts.new(["b", "c"], [30.0, 31.0, 32.0, 33.0], 2, [5])?)?
+    assert tests.conformal.alike_forecasts(back, calibre.Forecasts.new(["b", "c"], [nan, nan, nan, 30.0, nan, nan, nan, 31.0, 9.0, 10.0, 20.0, 32.0, 11.0, 12.0, 21.0, 33.0], 2, [1, 2, 4, 5])?)
+
+    let fans = calibre.Forecasts.new(["a", "b"], [1.0, 2.0, 3.0, 4.0], 1, [7], [0.1, 0.9])?
+    fans.append(calibre.Forecasts.new(["b", "c"], [5.0, 6.0, 7.0, 8.0], 1, [8], [0.1, 0.9])?)?
+    assert tests.conformal.alike_forecasts(fans, calibre.Forecasts.new(["b", "c"], [3.0, 4.0, 5.0, 6.0, nan, nan, 7.0, 8.0], 1, [7, 8], [0.1, 0.9])?)
+    // Also when every series is a new one, as in a shop that swaps its only product.
+    let one = calibre.Forecasts.new(["coffee"], [1.0, 2.0], 1, [7, 8])?
+    one.append(calibre.Forecasts.new(["tea"], [3.0], 1, [9])?)?
+    assert tests.conformal.alike_forecasts(one, calibre.Forecasts.new(["tea"], [nan, nan, 3.0], 1, [7, 8, 9])?)
+}
+
+test "forecasts of another tool are refused with the problem, its place and what to change" {
+    let points: Vec<f32> = [1.0, 2.0, 3.0, 4.0]
+    let given = calibre.Forecasts.new(tests.conformal.named(2), points.clone(), 1, [3, 5])?
+    assert given.series() == ["s0", "s1"] && given.points() == points && given.count() == 2 && given.horizon() == 1
+    assert given.origins() == [3, 5] && given.quantiles().is_empty()
+    assert calibre.Forecasts.new(tests.conformal.named(1), points.clone(), 1, [3, 5], [0.1, 0.9])?.quantiles() == [0.1, 0.9]
+
+    assert tests.conformal.why(try calibre.Forecasts.new([], [], 1, [3])) == "the forecasts have no series: give at least 1"
+    assert tests.conformal.why(try calibre.Forecasts.new(tests.conformal.named(2), [], 0, [3])) == "the forecasts have no step: give at least 1"
+    assert tests.conformal.why(try calibre.Forecasts.new(tests.conformal.named(2), [], 1, [])) == "the forecasts have no origin: give at least 1"
+    assert tests.conformal.why(try calibre.Forecasts.new(["a", "b", "a", "b"], points.clone(), 1, [3])) == "the series 0 and 2 are both named a: give each series its own name"
+    assert tests.conformal.why(try calibre.Forecasts.new(tests.conformal.named(2), points.slice(0, 3), 1, [3, 5])) == "the forecasts have 3 values and need 2 x 1 x 2, for series x steps x origins"
+    // The product of these sizes is 0 in 64 bits.
+    assert tests.conformal.why(try calibre.Forecasts.new(tests.conformal.named(2), [], 1 << 63, [3])) == "the forecasts have 0 values and need 2 x 9223372036854775808 x 1, for series x steps x origins"
+    assert tests.conformal.why(try calibre.Forecasts.new(tests.conformal.named(2), points.clone(), 1, [5, 3])) == "the origins of the forecasts must increase, and 3 comes after 5: sort them with their points"
+    assert tests.conformal.why(try calibre.Forecasts.new(tests.conformal.named(1), points.clone(), 1, [3, 5], [0.9, 0.1])) == "the quantiles of the forecasts must increase, and 0.1 comes after 0.9: sort them with their points"
+    for (level, shown) in [(0.0f64, "0.0"), (1.0f64, "1.0"), (std.f64.NAN, "NaN")] {
+        assert tests.conformal.why(try calibre.Forecasts.new(tests.conformal.named(1), points.clone(), 1, [3, 5], [0.1, level])) == "the quantile 1 of the forecasts is $shown: it must be above 0 and below 1"
+    }
+}
+
+/// Values that a text or a comparison can lose: two kinds of NaN, -0.0, an infinity, and the smallest value.
+priv fn delicate() -> calibre.Forecasts fails { calibre.Invalid } {
+    let f = traced([3, 5, 9], [0.1, 1.0 / 3.0])?
+    let points = f.points().to_vec()
+    let odd: [u32; 5] = [0x7fc0_0000, 0xffc0_1234, 0x8000_0000, 0x7f80_0000, 0x0000_0001]
+    for i in 0..odd.len() { points[4 * i] = std.f32.from_bits(odd[i]) }
+    calibre.Forecasts.new(f.series().to_vec(), move points, f.horizon(), f.origins().to_vec(), f.quantiles().to_vec())?
+}
+
+test "saved forecasts come back with every bit" {
+    for f in [delicate()?, traced([0], [])?, tests.data.numbered([std.f32.NAN], 1, 1, [1 << 40])?] {
+        assert tests.conformal.alike_forecasts(calibre.Forecasts.from_bytes(f.to_bytes())?, f)
+    }
+}
+
+test "bytes that are cut, or are not saved forecasts, are refused" {
+    let bytes = delicate()?.to_bytes()
+    assert (try calibre.Forecasts.from_bytes(bytes)).is_ok()
+    for size in 0..bytes.len() {
+        if (try calibre.Forecasts.from_bytes(bytes.view_of()[0..size])).is_ok() { std.test.fail_msg("$size of ${bytes.len()} bytes are accepted") }
+    }
+    let longer = bytes.clone()
+    longer.push(0)
+    assert (try calibre.Forecasts.from_bytes(longer)).is_err()
+    let other = bytes.clone()
+    other[0] = other[0] ^ 1
+    assert (try calibre.Forecasts.from_bytes(other)).is_err()
+    assert (try calibre.Forecasts.from_bytes(std.bytes.of_str("product,order\ncoffee,12\ntea,7\n"))).is_err()
+    assert (try calibre.Forecasts.from_bytes(Vec.filled<u8>(bytes.len(), 0))).is_err()
+}
+
+test "the forecasts of another version are refused, and must be made again" {
+    let bytes = delicate()?.to_bytes()
+    // The version comes after the 7 letters of the name.
+    bytes[7] = 1
+    assert tests.conformal.why(try calibre.Forecasts.from_bytes(bytes)) == "another version of calibre wrote these forecasts, in the layout 1, and this one reads the layout 2: make the forecasts again"
+}

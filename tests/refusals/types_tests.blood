@@ -10,22 +10,22 @@ test "models of other series are refused, also when each one fits a truth" {
     provide { std.tasks.PoolTasks } {
         let models = [one_each(["a", "b", "c"])?, one_each(["a", "c", "b"])?]
         let sales = calibre.Panel.complete(["a", "b", "c"], [1.0, 2.0, 3.0])?
-        refused(try calibre.combine(models, calibre.ExpWeights {}, sales, [0, 0, 0]), "series 1 is c in model 1 and b in model 0: give each model the same series in the same order")
+        refused(try calibre.combine(models, calibre.ExpWeights {}, sales, [0, 0, 0]), "series 1 is c in model 1 and b in model 0: give them the same series in the same order")
     }
 }
 
 test "a reconciler refuses forecasts of other nodes, or in another order" {
     provide { std.tasks.PoolTasks } {
         let tree = pair_and_total()?
-        let same = "give the forecasts of the nodes in the order of the tree"
+        let same = "give them the same nodes in the same order"
         let turned = one_each(["b", "a", "total"])?
         refused(try calibre.reconcile(turned, calibre.BottomUp {}, tree), "node 0 is b in the forecasts and a in the tree: $same")
         refused(try calibre.reconcile(turned, calibre.Ols {}, tree), "node 0 is b in the forecasts and a in the tree: $same")
         // Bottom-up also takes the series alone.
         assert calibre.reconcile(one_each(["a", "b"])?, calibre.BottomUp {}, tree)?.points() == [1.0, 1.0, 2.0]
         refused(try calibre.reconcile(one_each(["b", "a"])?, calibre.BottomUp {}, tree), "node 0 is b in the forecasts and a in the tree: $same")
-        refused(try calibre.reconcile(one_each(["a", "b"])?, calibre.Ols {}, tree), "the forecasts have 2 nodes and the tree has 3: $same")
-        refused(try calibre.reconcile(one_each(["a"])?, calibre.BottomUp {}, tree), "the forecasts have 1 nodes and the tree has 3: $same")
+        refused(try calibre.reconcile(one_each(["a", "b"])?, calibre.Ols {}, tree), "there are 2 nodes in the forecasts and 3 in the tree: $same")
+        refused(try calibre.reconcile(one_each(["a"])?, calibre.BottomUp {}, tree), "there are 1 nodes in the forecasts and 3 in the tree: $same")
     }
 }
 
@@ -61,7 +61,7 @@ test "past errors of other series, or in another order, never give a series the 
         let same = "give them the same series in the same order"
         assert each_seeded(one_error_each(["a", "b"], 1)?)? == Vec.filled<str>(2, "no refusal")
         assert each_seeded(one_error_each(["b", "a"], 1)?)? == Vec.filled<str>(2, "series 0 is a in the forecasts and b in the seed: $same")
-        assert each_seeded(one_error_each(["a", "b", "c"], 1)?)? == Vec.filled<str>(2, "the seed has 3 series and the forecasts have 2: $same")
+        assert each_seeded(one_error_each(["a", "b", "c"], 1)?)? == Vec.filled<str>(2, "there are 2 series in the forecasts and 3 in the seed: $same")
         assert each_seeded(one_error_each(["a", "b"], 2)?)? == Vec.filled<str>(2, "the seed has 2 steps and the forecasts have 1: give them the same steps")
         refused(try calibre.FitErrors.new(["a", "a"], [1.0, 2.0], 1, [0]), "the series 0 and 1 are both named a: give each series its own name")
     }
@@ -70,10 +70,10 @@ test "past errors of other series, or in another order, never give a series the 
 test "a reconciler refuses errors of other nodes, or in another order" {
     provide { std.tasks.PoolTasks } {
         let tree = pair_and_total()?
-        let same = "give the errors of the nodes in the order of the tree"
+        let same = "give them the same nodes in the same order"
         let turned = one_error_each(["b", "a", "total"], 1)?
         let swapped = "node 0 is b in the errors and a in the tree: $same"
-        let short = "the errors have 2 nodes and the tree has 3: $same"
+        let short = "there are 2 nodes in the errors and 3 in the tree: $same"
         refused(try calibre.fit_reconciler(calibre.WlsVar { errors: turned.clone() }, tree), swapped)
         refused(try calibre.fit_reconciler(calibre.MinTShrink { errors: turned.clone() }, tree), swapped)
         refused(try calibre.fit_reconciler(calibre.WlsVar { errors: one_error_each(["a", "b"], 1)? }, tree), short)
@@ -96,8 +96,8 @@ test "the errors of the selected models are those of the same series" {
     let choice: Vec<Option<u64>> = [.Some(1), .Some(2)]
     let of = one_error_each(["a", "b"], 1)?
     assert calibre.selected_errors([.None, .Some(of.clone()), .Some(of.clone())], choice)?.is_some()
-    refused(try { calibre.selected_errors([.None, .Some(of.clone()), .Some(one_error_each(["b", "a"], 1)?)], choice)? }, "series 0 is b in the errors of model 2 and a in those of model 1: give each model the same series in the same order")
-    refused(try { calibre.selected_errors([.None, .Some(of.clone()), .Some(one_error_each(["a", "b"], 3)?)], choice)? }, "the errors of model 2 have 3 steps and those of model 1 have 1: give each model the same steps")
+    refused(try { calibre.selected_errors([.None, .Some(of.clone()), .Some(one_error_each(["b", "a"], 1)?)], choice)? }, "series 0 is b in the errors of model 2 and a in those of model 1: give them the same series in the same order")
+    refused(try { calibre.selected_errors([.None, .Some(of.clone()), .Some(one_error_each(["a", "b"], 3)?)], choice)? }, "the errors of model 2 have 3 steps and those of model 1 have 1: give them the same steps")
     refused(try calibre.selected_errors([.None, .Some(of.clone())], [.Some(1), .None, .None]), "the errors of model 1 have 2 series and selected has 3 entries: give one entry per series")
 }
 

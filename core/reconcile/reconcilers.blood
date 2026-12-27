@@ -28,10 +28,7 @@ impl Reconciler for WlsStruct {
 pub struct WlsVar { pub errors: FitErrors }
 
 impl Reconciler for WlsVar {
-    fn spread(r: Self, tree: Hierarchy) -> Spread fails { Invalid } {
-        check_history(r.errors, tree)?
-        .Variances(mean_squares(r.errors)?)
-    }
+    fn spread(r: Self, tree: Hierarchy) -> Spread fails { Invalid } { .MeanSquares(r.errors.clone()) }
 }
 
 /// The covariance of the errors, from `one_step_errors`, shrunk as Schafer and Strimmer do. It needs two

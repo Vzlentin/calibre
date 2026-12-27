@@ -1,37 +1,5 @@
 namespace calibre
 
-/// Cost of a unit in stock, and of a unit of lost sales.
-///
-/// A lost sale costs `shortage` in its period. A unit in stock costs `holding` each time that the stock counts: at the end of
-/// each period, or once per review.
-@derive(Copy)
-pub struct UnitCosts {
-    pub holding: f64
-    pub shortage: f64
-    pub holding_each: HoldingEach = .Period
-}
-
-/// When the stock counts.
-@derive(Copy, Eq)
-pub enum HoldingEach {
-    /// At the end of each period.
-    Period,
-    /// At the end of the last period before the next order. The reviews go on after the last order.
-    Review,
-}
-
-/// Service level `shortage / (holding + shortage)` that balances the two costs. It is the level to give to `replay`.
-///
-/// Here `holding` is the cost of a unit that stays from one order of the policy to the next. When the stock counts at the end of
-/// each period, that unit pays once for each period of the review.
-pub fn UnitCosts.critical_ratio<P: Policy>(c: UnitCosts, policy: P) -> f64 fails { Invalid } {
-    let review = policy.review()
-    check_review(review)?
-    let holding = if c.holding_each is .Period { review.to_f64() * c.holding } else { c.holding }
-    if !is_positive(holding) || !is_positive(c.shortage) { fail Invalid { reason: "the unit costs of a ratio must be finite and above 0" } }
-    c.shortage / (holding + c.shortage)
-}
-
 /// Stock and units in transit of `S` series, before the next period settles.
 ///
 /// `InventoryState.new` is the only way in, so every other function trusts the arrays.
@@ -60,7 +28,10 @@ priv fn all_units(xs: [f32]) -> bool {
 ///     InventoryState.new([20.0, 35.0], [0.0, 0.0, 6.0, 0.0])?
 pub fn InventoryState.new(move on_hand: Vec<f32>, move in_transit: Vec<f32> = []) -> InventoryState fails { Invalid } {
     if on_hand.is_empty() { fail Invalid { reason: "a state needs a series" } }
-    if in_transit.len() % on_hand.len() != 0 { fail Invalid { reason: "there are ${in_transit.len()} values in transit for ${on_hand.len()} series: give each series one for each period of the lead time, 0 where nothing arrives" } }
+    if in_transit.len() % on_hand.len() != 0 {
+        let change = "give each series one for each period of the lead time, 0 where nothing arrives"
+        fail Invalid { reason: "there are ${in_transit.len()} values in transit for ${on_hand.len()} series: $change" }
+    }
     if !all_units(on_hand) || !all_units(in_transit) { fail Invalid { reason: "stock and transit must be finite and at least 0" } }
     let lead_time = in_transit.len() / on_hand.len()
     InventoryState { on_hand: move on_hand, in_transit: move in_transit, lead_time }
@@ -75,18 +46,14 @@ pub fn InventoryState.on_hand(state: InventoryState) -> [f32] { state.on_hand }
 /// Units in transit `[S, L]`, empty when `InventoryState.new` got none.
 pub fn InventoryState.in_transit(state: InventoryState) -> [f32] { state.in_transit }
 
-/// The state with a slot for each period of the lead time of the orders. Without units in transit, all the slots are 0.
+/// The state with a slot for each period of the lead time of the orders, 0 without units in transit. Refuse units that do not fit it.
 priv fn with_slots(state: InventoryState, lead_time: u64) -> InventoryState fails { Invalid } {
     if state.in_transit.is_empty() {
         return InventoryState { on_hand: state.on_hand.clone(), in_transit: Vec.filled<f32>(state.count() * lead_time, 0.0), lead_time }
     }
-    check_lead_time(state, lead_time)?
-    state.clone()
-}
-
-/// Refuse units in transit that do not fit the lead time of the orders.
-priv fn check_lead_time(state: InventoryState, lead_time: u64) fails { Invalid } {
-    if state.lead_time != lead_time { fail Invalid { reason: "the state has ${state.lead_time} periods of units in transit and the orders have a lead time of $lead_time: give InventoryState.new $lead_time values per series, 0 where nothing arrives, or leave them out when nothing is on its way" } }
+    if state.lead_time == lead_time { return state.clone() }
+    let change = "give InventoryState.new $lead_time values per series, 0 where nothing arrives, or leave them out when nothing is on its way"
+    fail Invalid { reason: "the state has ${state.lead_time} periods of units in transit and the orders have a lead time of $lead_time: $change" }
 }
 
 /// Stock plus all the units in transit of series `s`.

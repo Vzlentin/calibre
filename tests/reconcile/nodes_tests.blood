@@ -1,0 +1,99 @@
+namespace tests.reconcile
+
+/// True when `reconcile` takes this method and these forecasts of one step and one origin, for two series and their total.
+priv fn reconciles<R: calibre.Reconciler>(points: [f32], method: R) -> bool needs { std.tasks.Tasks } fails { calibre.Invalid } {
+    let f = tests.data.numbered(points.to_vec(), points.len(), 1, [3])?
+    (try calibre.reconcile(f, method, tree([[0, 1]], 2)?)).is_ok()
+}
+
+/// True when a method takes the finite forecasts of every node, and no other ones.
+priv fn wants_every_node<R: calibre.Reconciler>(method: R) -> bool needs { std.tasks.Tasks } fails { calibre.Invalid } {
+    for bad in [std.f32.NAN, std.f32.INFINITY, -std.f32.INFINITY] { if reconciles([1.0, 2.0, bad], method)? { return false } }
+    reconciles([1.0, 2.0, 4.0], method)? && !reconciles([1.0, 2.0], method)?
+}
+
+test "a reconciler refuses forecasts or a history that do not fit the nodes" {
+    provide { std.tasks.PoolTasks } {
+        let points: Vec<f32> = [1.0, 2.0, 4.0]
+        let two: Vec<f32> = [1.0, -2.0, 3.0, 1.0, 2.0, -1.0]
+        assert wants_every_node(calibre.Ols {})?
+        assert wants_every_node(calibre.WlsStruct {})?
+        assert wants_every_node(calibre.WlsVar { errors: one_step(two, 3)? })?
+        assert wants_every_node(calibre.MinTShrink { errors: one_step(two, 3)? })?
+        // The same six errors, for two series over three origins, then for two steps.
+        for history in [one_step(two, 2)?, calibre.FitErrors.new(tests.conformal.named(3), two.clone(), 2, [0])?] {
+            assert !reconciles(points, calibre.WlsVar { errors: history.clone() })?
+            assert !reconciles(points, calibre.MinTShrink { errors: history.clone() })?
+        }
+        let none = std.f32.NAN
+        assert reconciles(points, calibre.WlsVar { errors: one_step([1.0, -2.0, 3.0], 3)? })?
+        assert reconciles(points, calibre.WlsVar { errors: one_step([none, 1.0, -2.0, 1.0, 3.0, 1.0], 3)? })?
+        assert !reconciles(points, calibre.WlsVar { errors: one_step([none, none, -2.0, 1.0, 3.0, 1.0], 3)? })?
+        // The shrinkage needs two columns without NaN.
+        assert !reconciles(points, calibre.MinTShrink { errors: one_step([1.0, -2.0, 3.0], 3)? })?
+        assert !reconciles(points, calibre.MinTShrink { errors: one_step([1.0, -2.0, 3.0, none, 2.0, -1.0], 3)? })?
+        assert (try calibre.fit_reconciler(calibre.MinTShrink { errors: one_step([1.0], 1)? }, tree([], 1)?)).is_err()
+        assert reconciles(points, calibre.MinTShrink { errors: one_step([1.0, -2.0, 4.0, 3.0, none, 5.0, 2.0, -1.0, 3.0], 3)? })?
+    }
+}
+
+test "bottom-up loses a missing error for the nodes above it, and a projection for every node" {
+    provide { std.tasks.PoolTasks } {
+        let h = tree([[0, 1], [0, 1, 2]], 3)?
+        let none = std.f32.NAN
+        let e = calibre.FitErrors.new(tests.conformal.named(5), [1.0, none, 2.0, 5.0, 4.0, 6.0, 3.0, 7.0, 7.0, 11.0], 1, [4, 5])?
+        let summed = calibre.fit_reconciler(calibre.BottomUp {}, h)?.reconcile_errors(e)?
+        for (node, known) in [(0u64, false), (1u64, true), (2u64, true), (3u64, false), (4u64, false)] {
+            assert summed.errors()[node * 2].is_finite()
+            assert summed.errors()[node * 2 + 1].is_finite() == known
+        }
+        let projected = calibre.fit_reconciler(calibre.Ols {}, h)?.reconcile_errors(e)?
+        assert projected.origins() == [4, 5]
+        // The first column is coherent.
+        for node in 0..5u64 {
+            assert std.f32.abs(projected.errors()[node * 2] - e.errors()[node * 2]) < 1e-5
+            assert projected.errors()[node * 2 + 1].is_nan()
+        }
+        let short = calibre.FitErrors.new(tests.conformal.named(2), [1.0, 2.0], 1, [4])?
+        assert (try calibre.fit_reconciler(calibre.BottomUp {}, h)?.reconcile_errors(short)).is_err()
+        assert (try calibre.fit_reconciler(calibre.Ols {}, h)?.reconcile_errors(short)).is_err()
+    }
+}
+
+test "bottom-up takes the series or the nodes, and nothing else" {
+    provide { std.tasks.PoolTasks } {
+        let h = tree([[0, 1]], 2)?
+        for (count, valid) in [(1u64, false), (2u64, true), (3u64, true), (4u64, false)] {
+            let f = tests.data.numbered(Vec.filled<f32>(count, 2.0), count, 1, [0])?
+            assert (try calibre.reconcile(f, calibre.BottomUp {}, h)).is_ok() == valid
+        }
+    }
+}
+
+test "a node sums the forecasts it has" {
+    provide { std.tasks.PoolTasks } {
+        let h = calibre.Hierarchy.from_attributes(tests.conformal.named(2), [])?
+        let f = tests.data.numbered([1.0, std.f32.NAN, std.f32.NAN, std.f32.NAN], 2, 1, [4, 5])?
+        let nodes = calibre.reconcile(f, calibre.BottomUp {}, h)?
+        assert tests.data.block_of(nodes, 2)[0] == 1.0
+        assert tests.data.block_of(nodes, 2)[1].is_nan()
+    }
+}
+
+/// Variances from outside of the library.
+priv struct Given { variances: Vec<f64> }
+
+impl calibre.Reconciler for Given {
+    fn spread(r: Self, tree: calibre.Hierarchy) -> calibre.Spread fails { calibre.Invalid } { .Variances(r.variances.clone()) }
+}
+
+test "a spread needs one variance per node, finite and above 0" {
+    provide { std.tasks.PoolTasks } {
+        // Two series and their total.
+        assert reconciles([1.0, 2.0, 4.0], Given { variances: [1.0, 2.0, 1e-9] })?
+        for size in [0u64, 2, 4] { assert !reconciles([1.0, 2.0, 4.0], Given { variances: Vec.filled<f64>(size, 1.0) })? }
+        for bad in [0.0f64, -1.0, std.f64.INFINITY, std.f64.NAN] { assert !reconciles([1.0, 2.0, 4.0], Given { variances: [1.0, bad, 1.0] })? }
+        // Each one is finite, but not their sum.
+        assert !reconciles([1.0, 2.0, 4.0], Given { variances: [1e308, 1e308, 1e308] })?
+    }
+}

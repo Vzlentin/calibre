@@ -558,14 +558,9 @@ shared, so take these as a rough order.
 
 ## What was hard to write
 
-1. **A list can't hold two methods**. `replay` is generic over the method, each method has its own type of state, and Blood has no
-   trait objects. So [`methods.blood`](methods.blood) calls one generic function for each method, and the loop is that list of calls.
-2. **A `Panel` can't keep only some series**. `bounds.only` cuts the forecasts and the bounds, but the rollout also wants the sales of these
-   series alone, so I cut them by hand.
-3. **`rollout` has no cost per series**. `cost_from` leaves out the weeks before the first arrival, but it adds up all the series. The
-   ranges draw the series again, so I add up the weeks of each one myself.
-
-None of these changes a number.
+A list can't hold two methods: `replay` is generic over the method, each method has its own type of state, and Blood has no trait
+objects. So [`methods.blood`](methods.blood) calls one generic function for each method, and the loop is that list of calls. This
+doesn't change a number.
 
 ## Limits
 

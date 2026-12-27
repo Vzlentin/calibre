@@ -1,0 +1,58 @@
+namespace tests.data
+
+test "an aggregate over the same series as an earlier node is dropped" {
+    let state = calibre.Attribute { name: "state", values: ["TX", "CA", "CA"] }
+    let store = calibre.Attribute { name: "store", values: ["t1", "c1", "c1"] }
+    let h = calibre.Hierarchy.from_attributes(tests.conformal.named(3), [state, store], levels: [[0], [1], [0, 1]])?
+    // TX is one series, and every store level repeats CA.
+    assert h.nodes() == ["s0", "s1", "s2", "state=CA", "total"]
+    assert h.level() == [0, 0, 0, 1, 2]
+    assert h.children(3).to_vec() == [1, 2]
+}
+
+test "an aggregate runs from the first to the last observation of its series" {
+    provide { std.tasks.PoolTasks } {
+        // s0 covers periods 1 and 2, s1 covers 2 and 3, on a calendar of 5.
+        let p = calibre.Panel.new(tests.conformal.named(2), 5, [1.0, 2.0, 10.0, 20.0], [0, 2, 4], [1, 2])?
+        let h = calibre.Hierarchy.from_attributes(p.series(), [])?
+        let nodes = h.aggregate(p)?
+        assert nodes.starts() == [1, 2, 1]
+        assert nodes.of(2) == [1.0, 12.0, 20.0]
+        assert nodes.of(1) == [10.0, 20.0]
+    }
+}
+
+test "a node is censored only in the periods where one of its series is" {
+    provide { std.tasks.PoolTasks } {
+        // s0 covers periods 1 and 2, s1 covers 2 to 4. s0 is censored in 2, s1 in 4.
+        let flags: Vec<bool> = [false, true, false, false, true]
+        let p = calibre.Panel.new(tests.conformal.named(2), 6, [1.0, 2.0, 10.0, 20.0, 30.0], [0, 2, 5], [1, 2])?.with_censored(move flags)?
+        let h = calibre.Hierarchy.from_attributes(p.series(), [])?
+        // The total covers periods 1 to 4, after the flags of s0 and s1.
+        assert h.aggregate(p)?.censored() == .Some([false, true, false, false, true, false, true, false, true])
+    }
+}
+
+test "a hierarchy refuses attributes and panels of other series" {
+    provide { std.tasks.PoolTasks } {
+        let store: Vec<calibre.Attribute> = [calibre.Attribute { name: "store", values: ["t1", "c1", "c1"] }]
+        assert (try calibre.Hierarchy.from_attributes(tests.conformal.named(3), store)).is_ok()
+        assert (try calibre.Hierarchy.from_attributes(tests.conformal.named(2), store)).is_err()
+        assert (try calibre.Hierarchy.from_attributes(tests.conformal.named(4), store)).is_err()
+        assert (try calibre.Hierarchy.from_attributes(tests.conformal.named(3), store, levels: [[0, 1]])).is_err()
+        assert (try calibre.Hierarchy.from_attributes([], [])).is_err()
+        let h = calibre.Hierarchy.from_attributes(tests.conformal.named(2), [])?
+        assert (try h.aggregate(tests.conformal.full([1.0, 2.0], 2)?)).is_ok()
+        assert (try h.aggregate(tests.conformal.full([1.0, 2.0, 3.0], 3)?)).is_err()
+        assert (try h.aggregate(calibre.Panel.complete(["s1", "s0"], [1.0, 2.0])?)).is_err()
+    }
+}
+
+test "a hierarchy refuses a total that overflows" {
+    provide { std.tasks.PoolTasks } {
+        let h = calibre.Hierarchy.from_attributes(tests.conformal.named(2), [])?
+        assert (try h.aggregate(tests.conformal.full([1.0, 1.0, 1.0, 3.0], 2)?)).is_ok()
+        assert (try h.aggregate(tests.conformal.full([1.0, 3e38, 1.0, 3e38], 2)?)).is_err()
+        assert (try h.aggregate(tests.conformal.full([1.0, -3e38, 1.0, -3e38], 2)?)).is_err()
+    }
+}

@@ -79,7 +79,7 @@ pub fn Bounds.only(b: Bounds, f: Forecasts, nodes: [u64]) -> (Forecasts, Bounds)
     if b.count != f.count || b.origins != f.origins {
         fail Invalid { reason: "the forecasts do not have the nodes and the origins of the bounds: give the forecasts that the bounds come from" }
     }
-    check_positions(nodes, b.count)?
+    check_positions(nodes, b.count, "node", "nodes")?
     let forecasts = Forecasts {
         series: [f.series[node].clone() for node in nodes], points: values_of(f.points, f.count, nodes), count: nodes.len()
         horizon: f.horizon, origins: f.origins.clone(), quantiles: f.quantiles.clone()
@@ -89,17 +89,6 @@ pub fn Bounds.only(b: Bounds, f: Forecasts, nodes: [u64]) -> (Forecasts, Bounds)
         count: nodes.len(), columns: b.columns, origins: b.origins.clone(), claim: b.claim, levels: values_of(b.levels, b.count, nodes)
     }
     (move forecasts, move bounds)
-}
-
-/// Refuse positions that are not those of some of `count` nodes, each one once.
-priv fn check_positions(nodes: [u64], count: u64) fails { Invalid } {
-    if nodes.is_empty() { fail Invalid { reason: "there is no node to keep: give at least one position" } }
-    let seen = Vec.filled<bool>(count, false)
-    for node in nodes {
-        if node >= count { fail Invalid { reason: "there is no node $node among the $count nodes: the positions start at 0" } }
-        if seen[node] { fail Invalid { reason: "the node $node comes twice: give each position once" } }
-        seen[node] = true
-    }
 }
 
 /// The values of some nodes, from those of `count` nodes, all of the first one first.

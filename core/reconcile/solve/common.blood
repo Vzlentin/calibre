@@ -1,0 +1,139 @@
+// The common errors of a covariance, next to a matrix that keeps its zeros.
+namespace calibre
+
+/// Common errors that one task projects together. It is a multiple of `LANES`.
+priv const COMMON_SIDES: u64 = 16
+
+/// Least share of its precision that `factor_apart` can keep. float64 has 16 digits, so 8 are left, and a forecast has 7.
+priv const SAFE_SHARE: f64 = 1e-8
+
+/// `factor_apart` can be in vain, so it takes at most one in `CHEAP` of the rows that `factor_whole` has. The work grows
+/// with the cube of the rows: a half is about 1/8 of it.
+priv const CHEAP: u64 = 2
+
+/// How the common errors move the forecasts, from `z = M^-1 C y` for the matrix `M` of the factor.
+///
+/// Without a `core`, `M` is `C W C'`. The common errors are `q = (C common)' z`, and the forecasts lose `common q`.
+///
+/// With one, `M` is only `C diag(own) C'`, so it keeps its zeros. For `G = C common`, the identity of Woodbury gives
+/// the same common errors as `(I + G' M^-1 G)^-1 G' z`. The forecasts lose them times the projection of `common` by `M`.
+priv struct Shared {
+    /// `[N, T]`, or its projection `[S, T]` with a `core`.
+    common: Vec<f64>
+    columns: u64
+    /// `-(C common)'` as tiles `[T, TILE]`, one after the other.
+    gaps: Vec<f64>
+    /// `I + G' M^-1 G`
+    core: Option<Cholesky>
+}
+
+priv fn not_shared() -> Shared { Shared { common: [], columns: 0, gaps: [], core: .None } }
+
+/// The factor of `gram` and the common errors next to it, when that is cheap and safe.
+///
+/// The share of the precision that is left is at least the smallest pivot of `M` over the trace of `I + G' M^-1 G`. No
+/// pivot of `C W C'` is below this share either. So from `SAFE_SHARE` on, `factor_whole` would not refuse the history.
+///
+/// With a factorization, it takes the errors `[N, t]` out of `common` and projects those of the `bottoms` series in place. Without
+/// one, `common` has no change.
+priv fn split_common(bottoms: u64, gram: Gram, mut common: Vec<f64>, t: u64) -> Option<(Sparse, Shared)> needs { std.tasks.Tasks } fails { Invalid } {
+    let count = gram.rows.len()
+    let gaps = common_gaps(common, t, gram.rows, tiles_for(count))
+    // A pivot below this is not safe, whatever the trace is. So most tries that are not safe end at their first pivots.
+    let unsafe_pivot = SAFE_SHARE * least_trace(gram, gaps, t)
+    if !(unsafe_pivot < 1.0) { return .None }
+    let limit = std.f64.max(unsafe_pivot, pivot_limit(count))
+    let lead = factor_lead(gram, limit)?
+    // The rows of the tiles, and the `T` rows of the core.
+    if CHEAP * (count - lead.rows.len() + t) > count { return .None }
+    let factor = factor_sparse(gram, move lead, limit)?
+    let starts = [i * COMMON_SIDES for i in 0..(t + COMMON_SIDES - 1) / COMMON_SIDES]
+    // Some columns `[rows, COMMON_SIDES]` of `M^-1 G`, and their part of the trace.
+    let solved = std.tasks.par_map_dynamic(starts, 1) { from => solve_gaps(factor, gaps, count, t, from) }
+    let trace: f64 = t.to_f64()
+    for part in solved { trace += part.1 }
+    if !(least_of(factor) > SAFE_SHARE * trace) { return .None }
+    // The same columns `[T, COMMON_SIDES]` of `G' M^-1 G`.
+    let squares = std.tasks.par_map_dynamic(starts, 1) { from =>
+        let part = Vec.filled<f64>(t * COMMON_SIDES, 0.0)
+        add_gaps(mut part, gaps, solved[from / COMMON_SIDES].0, COMMON_SIDES)
+        part
+    }
+    let square = new_tiles(t)
+    for i in 0..t {
+        add_at(mut square, i, i, 1.0)
+        for j in i..t { add_at(mut square, i, j, squares[j / COMMON_SIDES][i * COMMON_SIDES + j % COMMON_SIDES]) }
+    }
+    let core = factor_cholesky(move square)?
+    // Nothing fails from here on, so `common` is still whole when there is no factorization.
+    let projected = std.mem.take(mut common)
+    projected.truncate(bottoms * t)
+    std.tasks.par_for_chunks_mut(mut projected, t) { s, mut row =>
+        for i in 0..starts.len() {
+            let width = std.num.min(COMMON_SIDES, t - starts[i])
+            for term in gram.columns[s] {
+                let at = term.at * COMMON_SIDES
+                add_scaled(mut row[starts[i]..starts[i] + width], -gram.own[s] * term.weight, solved[i].0.view_of()[at..at + width])
+            }
+        }
+    }
+    .Some((move factor, Shared { common: move projected, columns: t, gaps: move gaps, core: .Some(move core) }))
+}
+
+/// The columns `[rows, COMMON_SIDES]` of `M^-1 G` from `from`, and the sum of their products with the same columns of `G`.
+priv fn solve_gaps(f: Sparse, gaps: [f64], rows: u64, t: u64, from: u64) -> (Vec<f64>, f64) {
+    let width = std.num.min(COMMON_SIDES, t - from)
+    let z = Vec.filled<f64>(height_of(f) * COMMON_SIDES, 0.0)
+    for row in 0..rows {
+        let at = row / TILE * t * TILE + row % TILE
+        for i in 0..width { z[row * COMMON_SIDES + i] = -gaps[at + (from + i) * TILE] }
+    }
+    solve_sparse(f, mut z, COMMON_SIDES)
+    let sum: f64 = 0.0
+    for row in 0..rows {
+        let at = row / TILE * t * TILE + row % TILE
+        for i in 0..width { sum -= gaps[at + (from + i) * TILE] * z[row * COMMON_SIDES + i] }
+    }
+    (move z, sum)
+}
+
+/// The trace of `I + G' M^-1 G` is at least this. A row `g` of `G` adds `g g'` over the diagonal value of `M`, or more.
+priv fn least_trace(m: Gram, gaps: [f64], t: u64) -> f64 {
+    let largest = 0.0
+    for row in 0..m.rows.len() {
+        let at = row / TILE * t * TILE + row % TILE
+        let square = 0.0
+        for i in 0..t { square += gaps[at + i * TILE] * gaps[at + i * TILE] }
+        largest = std.f64.max(largest, square / square_of(m, row))
+    }
+    1.0 + largest
+}
+
+@inline
+priv fn add_scaled(mut to: [f64], w: f64, x: [f64]) {
+    for i in 0..std.slice.len(to) { to[i] += w * x[i] }
+}
+
+/// Add `(C common)' z` to `to [T, columns]`.
+priv fn add_gaps(mut to: [f64], gaps: [f64], z: [f64], columns: u64) {
+    let size = std.num.max(to.len() / columns * TILE, 1)
+    let block = TILE * columns
+    // The rows of `z` after the last tile of `gaps` are 0.
+    for i in 0..gaps.len() / size {
+        let part = z[i * block..std.num.min((i + 1) * block, z.len())]
+        subtract_product(mut to, Strided { x: gaps[i * size..(i + 1) * size], row: TILE, inner: 1 }, part, columns)
+    }
+}
+
+/// `-(C common)'` as tiles `[T, TILE]`, for `common [N, T]`.
+priv fn common_gaps(common: [f64], t: u64, rows: [Vec<Term>], tiles: u64) -> Vec<f64> {
+    let out = Vec.filled<f64>(tiles * t * TILE, 0.0)
+    let sum = Vec.filled<f64>(t, 0.0)
+    for row in 0..rows.len() {
+        std.slice.fill(mut sum, 0.0)
+        for term in rows[row] { add_scaled(mut sum, -term.weight, common[term.at * t..(term.at + 1) * t]) }
+        let at = row / TILE * t * TILE + row % TILE
+        for i in 0..t { out[at + i * TILE] = sum[i] }
+    }
+    out
+}

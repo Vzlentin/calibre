@@ -34,9 +34,10 @@ pub struct TimelineOptions {
 pub fn Timeline.new<P: Policy>(periods: u64, first_order: u64, policy: P, options: TimelineOptions) -> Timeline fails { Invalid } {
     let TimelineOptions { orders, calibration_origins } = options
     let (lead_time, review) = (policy.lead_time(), policy.review())
-    check_review(review)?
+    check_least("review", review, 1)?
     let reach = std.u64.saturating_add(lead_time, review)
-    if orders == 0 || calibration_origins == 0 { fail Invalid { reason: "a timeline needs an order and a calibration origin" } }
+    check_least("orders", orders, 1)?
+    check_least("calibration_origins", calibration_origins, 1)?
     if first_order == 0 || first_order >= periods { fail Invalid { reason: "the first order must be a period of the calendar, after the first one" } }
     if orders - 1 > (periods - 1 - first_order) / review { fail Invalid { reason: "an order falls after the end of the calendar" } }
     // The last order is inside the calendar, so every later sum stays below this one.
@@ -49,9 +50,11 @@ pub fn Timeline.new<P: Policy>(periods: u64, first_order: u64, policy: P, option
 /// Timeline whose last order covers the periods up to `last`, so it reads no data after `last`.
 pub fn Timeline.ending_at<P: Policy>(periods: u64, last: u64, policy: P, options: TimelineOptions) -> Timeline fails { Invalid } {
     let (lead_time, review) = (policy.lead_time(), policy.review())
-    check_review(review)?
+    check_least("review", review, 1)?
     if last >= periods { fail Invalid { reason: "the last period must be one of the calendar" } }
-    if lead_time >= last || options.orders > (last - lead_time - 1) / review { fail Invalid { reason: "the periods before the last one are too few for the orders" } }
+    if lead_time >= last || options.orders > (last - lead_time - 1) / review {
+        fail Invalid { reason: "the periods before the last one are too few for the orders" }
+    }
     Timeline.new(periods, last - lead_time - options.orders * review, policy, options)?
 }
 

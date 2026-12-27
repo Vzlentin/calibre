@@ -39,9 +39,7 @@ impl Combiner for ExpWeights {
         cap_weights(mut weights, c.max_weight)
     }
 
-    fn evidence(c: Self) -> Evidence { .Known { window: c.window, loss: c.loss } }
-
-    fn weighs_silent(c: Self) -> bool { true }
+    fn evidence(c: Self) -> Evidence { .Known { window: c.window, loss: c.loss, silent: true } }
 
     fn check(c: Self) -> () fails { Invalid } {
         if !(c.eta >= 0.0 && c.eta.is_finite()) || !(c.max_weight > 0.0 && c.max_weight <= 1.0) {
@@ -97,7 +95,7 @@ impl Combiner for BestPerStratum {
         let sum: f64 = 0.0
         let known: u64 = 0
         for f in models {
-            let x = f.points[at]
+            let x = f.points()[at]
             if !x.is_nan() {
                 sum += x.to_f64()
                 known += 1
@@ -129,18 +127,6 @@ impl Combiner for FrozenBestPerStratum {
     }
 
     fn evidence(c: Self) -> Evidence { .Validation { end: c.validation_end, window: c.window, eligible: c.eligible.clone() } }
-}
-
-/// Those of the `origins` of the forecasts that make the validation. Their errors can fit a reconciler.
-///
-/// `calibration` is the range of origins before the first decision. It must hold all of them, so that
-/// the fit reads nothing after that decision.
-pub fn FrozenBestPerStratum.fit_origins(c: FrozenBestPerStratum, origins: [u64], calibration: std.Range) -> Vec<u64> fails { Invalid } {
-    check_increasing(origins, "forecasts", "points")?
-    let places = validation_places(origins, c.validation_end, c.window)?
-    if c.validation_end > calibration.end { fail Invalid { reason: "the validation must end before or at the first decision" } }
-    if origins[places.cur] < calibration.cur { fail Invalid { reason: "the validation starts at the origin ${origins[places.cur]} and the calibration at ${calibration.cur}: raise calibration_origins, or lower window" } }
-    origins[places.cur..places.end].to_vec()
 }
 
 /// Position of the first lowest loss, `.None` when all are NaN.

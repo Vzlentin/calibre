@@ -1,0 +1,96 @@
+namespace tests.inventory
+
+test "the critical ratio refuses a cost that is not finite and above 0" {
+    let policy = calibre.OrderUpTo { lead_time: 1 }
+    assert calibre.UnitCosts { holding: 1.0, shortage: 3.0 }.critical_ratio(policy)? == 0.75
+    assert (try calibre.UnitCosts { holding: 0.001, shortage: 0.001 }.critical_ratio(policy)).is_ok()
+    for x in [0.0f64, -1.0, std.f64.NAN, std.f64.INFINITY] {
+        assert (try calibre.UnitCosts { holding: x, shortage: 1.0 }.critical_ratio(policy)).is_err()
+        assert (try calibre.UnitCosts { holding: 1.0, shortage: x }.critical_ratio(policy)).is_err()
+    }
+}
+
+test "the critical ratio counts the stock as often as a rollout does between two orders" {
+    let each_period = calibre.UnitCosts { holding: 1.0, shortage: 7.0 }
+    let each_review = calibre.UnitCosts { holding_each: .Review, ..each_period }
+    // A unit that stays for a review of 7 periods costs 7 or 1, whatever the lead time.
+    for lead_time in [0u64, 9] {
+        let policy = calibre.ProjectedOrderUpTo { lead_time, review: 7 }
+        assert each_period.critical_ratio(policy)? == 0.5
+        assert each_review.critical_ratio(policy)? == 0.875
+    }
+    assert (try each_period.critical_ratio(calibre.OrderUpTo { lead_time: 1, review: 0 })).is_err()
+    assert (try calibre.UnitCosts { holding: 1e308, ..each_period }.critical_ratio(calibre.OrderUpTo { lead_time: 1, review: 7 })).is_err()
+}
+
+/// The arguments of a timeline of 20 periods, with `at` as the first order or as the last period.
+@derive(Copy)
+priv struct Dates {
+    at: u64
+    orders: u64 = 3
+    lead_time: u64 = 2
+    calibration_origins: u64 = 1
+    horizon: u64 = 3
+    review: u64 = 1
+}
+
+/// A policy that orders nothing, and reads so many steps.
+impl calibre.Policy for Dates {
+    fn lead_time(d: Self) -> u64 { d.lead_time }
+
+    fn review(d: Self) -> u64 { d.review }
+
+    fn target(d: Self) -> calibre.Target { .Step }
+
+    fn horizon(d: Self) -> u64 { d.horizon }
+
+    fn act(d: Self, now: calibre.Outlook, state: calibre.InventoryState) -> calibre.OrderResult fails { calibre.Invalid } { calibre.OrderResult { orders: Vec.filled<f32>(state.count(), 0.0) } }
+}
+
+priv fn Dates.options(d: Dates) -> calibre.TimelineOptions { calibre.TimelineOptions { orders: d.orders, calibration_origins: d.calibration_origins } }
+
+priv fn Dates.starts(d: Dates) -> bool { (try calibre.Timeline.new(20, d.at, d, d.options())).is_ok() }
+
+priv fn Dates.ends(d: Dates) -> bool { (try calibre.Timeline.ending_at(20, d.at, d, d.options())).is_ok() }
+
+test "a timeline refuses decisions and settings outside the calendar" {
+    // From the second period on, and the last order is in the last period.
+    for at in [1u64, 17] { assert Dates { at }.starts() }
+    for at in [0u64, 18, 20, 25] { assert !Dates { at }.starts() }
+    // The first order is 5 periods before the last one.
+    for at in [6u64, 19] { assert Dates { at }.ends() }
+    for at in [0u64, 4, 5, 20] { assert !Dates { at }.ends() }
+
+    let base = Dates { at: 10 }
+    assert Dates { orders: 1, ..base }.starts() && Dates { orders: 1, ..base }.ends()
+    assert Dates { lead_time: 0, horizon: 1, ..base }.starts() && Dates { lead_time: 0, horizon: 1, ..base }.ends()
+    assert Dates { review: 2, horizon: 4, ..base }.starts() && Dates { review: 2, horizon: 4, ..base }.ends()
+    let bad: Vec<Dates> = [
+        Dates { orders: 0, ..base },
+        Dates { calibration_origins: 0, ..base },
+        // The horizon must reach the last period that an order covers.
+        Dates { horizon: 2, ..base },
+        Dates { review: 2, horizon: 3, ..base },
+        Dates { lead_time: 0, horizon: 0, ..base },
+        Dates { review: 0, ..base },
+    ]
+    for i in 0..bad.len() {
+        if bad[i].starts() || bad[i].ends() { std.test.fail_msg("the bad dates $i are accepted") }
+    }
+}
+
+test "the ranges of a timeline that starts and ends near the limits of the calendar" {
+    let policy = calibre.OrderUpTo { lead_time: 2 }
+    // 9 origins do not fit before the period 5, and 2 of the 5 settlements are after the period 9.
+    let line = calibre.Timeline.new(10, 6, policy, orders: 3, calibration_origins: 6)?
+    assert ends_of(line.calibration()) == (1, 6)
+    assert line.origins() == [1, 2, 3, 4, 5, 6, 7, 8]
+    assert ends_of(line.settlements()) == (7, 12)
+    assert ends_of(line.settled()) == (7, 10)
+    assert ends_of(line.scored()) == (9, 10)
+    // The orders cover the last 3 periods up to 15.
+    assert ends_of(calibre.Timeline.ending_at(20, 15, policy, orders: 3, calibration_origins: 1)?.scored()) == (13, 16)
+}
+
+/// The first position of a range, and the one after its last.
+priv fn ends_of(r: std.Range) -> (u64, u64) { (r.cur, r.end) }

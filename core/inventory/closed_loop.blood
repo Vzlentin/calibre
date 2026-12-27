@@ -63,8 +63,7 @@ impl<S, M: Calibrator<S>, P: Policy> OrderStepper for ClosedLoop<S, M, P> {
             series: l.series, points: [l.points[s * targets.columns * origins + at].to_f64() for s in 0..count]
             bounds: [l.calibration.bound(s, 0).1 for s in 0..count], horizon: l.steps.len() / (origins * count), steps: l.steps, origins, at
         }
-        check_state(state, l.policy.lead_time(), now)?
-        let placed = l.policy.act(now, state)?
+        let placed = l.policy.order(now, state)?
         if placed.projected_stock.is_some() && l.covers[0].0 != state.lead_time + 1 {
             fail Invalid { reason: "a policy that projects its stock needs a target that starts when the order arrives" }
         }
@@ -139,7 +138,7 @@ pub fn rollout_closed_loop<S, M: Calibrator<S>, P: Policy>(
 ) -> ClosedLoopResult needs { std.tasks.Tasks } fails { Invalid } {
     if initial.count() != forecasts.count { fail Invalid { reason: "the state and the forecasts must have the same series" } }
     let review = policy.review()
-    check_review(review)?
+    check_least("review", review, 1)?
     let origins = forecasts.origins.view_of()
     for o in 1..origins.len() {
         if origins[o] - origins[o - 1] == review { continue }
@@ -158,7 +157,7 @@ pub fn rollout_closed_loop<S, M: Calibrator<S>, P: Policy>(
         let past = if review == 1 { without_gaps(errors, origins[0]) } else { errors.clone() }
         seed = .Some(SeedScores.new(past, forecasts, target, how.score)?)
     }
-    let ordering = origins_of(forecasts, [o for o in 0..orders])
+    let ordering = first_origins(forecasts, orders)
     let targets = TargetForecasts.new(ordering, target)?
     let covers = [target.steps(0, c) for c in 0..targets.columns]
     let end = origins[orders - 1] + covers[covers.len() - 1].1 + 1
@@ -172,4 +171,14 @@ pub fn rollout_closed_loop<S, M: Calibrator<S>, P: Policy>(
     }
     let settled = settle_orders(initial, mut stepper, sales, costs, end)?
     ClosedLoopResult { rollout: move settled, bounds: stepper.calibration.to_bounds() }
+}
+
+/// The forecasts of the first `n` origins.
+priv fn first_origins(f: Forecasts, n: u64) -> Forecasts {
+    let row = f.points.len() / (f.count * f.horizon)
+    let kept = row / f.origins.len() * n
+    let points = Vec.with_capacity<f32>(f.count * f.horizon * kept)
+    for i in 0..f.count * f.horizon { points.append_move(f.points.slice(i * row, i * row + kept)) }
+    let Forecasts { count, horizon, .. } = f
+    Forecasts { series: f.series.clone(), points: move points, count, horizon, origins: f.origins.slice(0, n), quantiles: f.quantiles.clone() }
 }

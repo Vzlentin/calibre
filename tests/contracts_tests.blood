@@ -14,7 +14,7 @@ priv fn same(a: [f32], b: [f32]) -> bool {
 }
 
 /// `same`, within the rounding of a few operations in float32.
-priv fn near(a: [f32], b: [f32]) -> bool {
+pub fn near(a: [f32], b: [f32]) -> bool {
     if a.len() != b.len() { return false }
     for i in 0..a.len() {
         if !(std.f32.abs(a[i] - b[i]) <= 0.00001) && !(a[i].is_nan() && b[i].is_nan()) { return false }
@@ -249,6 +249,10 @@ test "a combiner that weighs the errors of a validation uses the same weights at
         ]
         // So the weights are 1 to 2 for `a`, and 4 to 1 for `b`.
         assert near(calibre.combine(models, Judged { end: 3 }, truth, [0, 1])?.points(), [10.0, 12.0, 30.0, 21.6, 25.6, 25.0])
+        // Their errors can fit a reconciler. A combiner that weighs its models again at each origin has no such origins.
+        assert Judged { end: 3 }.fit_origins(origins, 0..3)? == [1, 2]
+        let again = "this combiner weighs the models again at each origin: only one with a validation has origins to fit on"
+        refused(try InverseLoss {}.fit_origins(origins, 0..3), again)
     }
 }
 
@@ -428,6 +432,8 @@ test "a rollout follows a user's policy, and loses the sales of a stockout" {
         assert r.shortage_cost == [0.0, 4.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
         assert (r.total_holding_cost(), r.total_shortage_cost(), r.total_cost()) == (12.5, 4.0, 16.5)
         assert r.cost_from(2) == 9.0
+        assert r.cost_by_series(0) == [11.5, 5.0] && r.cost_by_series(2) == [5.5, 3.5] && r.cost_by_series(4) == [0.0, 0.0]
+        assert r.cost_by_series(std.u64.MAX) == [0.0, 0.0]
         assert r.final_state.on_hand().to_vec() == [7.0, 3.0] && r.final_state.in_transit().to_vec() == [0.0, 0.0]
     }
 }

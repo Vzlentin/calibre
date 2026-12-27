@@ -1,0 +1,34 @@
+namespace calibre
+
+/// Cost of a unit in stock, and of a unit of lost sales.
+///
+/// A lost sale costs `shortage` in its period. A unit in stock costs `holding` each time that the stock counts: at the end of
+/// each period, or once per review.
+@derive(Copy)
+pub struct UnitCosts {
+    pub holding: f64
+    pub shortage: f64
+    pub holding_each: HoldingEach = .Period
+}
+
+/// When the stock counts.
+@derive(Copy, Eq)
+pub enum HoldingEach {
+    /// At the end of each period.
+    Period,
+    /// At the end of the last period before the next order. The reviews go on after the last order.
+    Review,
+}
+
+/// Service level `shortage / (holding + shortage)` that balances the two costs. It is the level to give to `replay`.
+///
+/// Here `holding` is the cost of a unit that stays from one order of the policy to the next. When the stock counts at the end of
+/// each period, that unit pays once for each period of the review.
+pub fn UnitCosts.critical_ratio<P: Policy>(c: UnitCosts, policy: P) -> f64 fails { Invalid } {
+    let review = policy.review()
+    check_least("review", review, 1)?
+    let holding = if c.holding_each is .Period { review.to_f64() * c.holding } else { c.holding }
+    check_positive("the holding cost between two orders", holding)?
+    check_positive("the shortage cost", c.shortage)?
+    c.shortage / (holding + c.shortage)
+}

@@ -123,7 +123,7 @@ calibre.OrderUpTo { lead_time: std.u64.MAX }.target()
 ```
 
 - **What happens**: `std.u64.MAX` as a lead time or a review stops on `integer_overflow` in the two policies. A billion takes all the memory, or never ends. The counts are
-  `horizon`, `models`, `trees`, `grid`, `n_boot`, `max_estimators`, and the range of the decisions of `PolicyStepper.new`.
+  `horizon`, `models`, `trees`, `grid`, `n_boot` and `max_estimators`.
 - **Python**: a lead time or a review that large is an `OverflowError` when `replay` reads the target, and a smaller one is the `ValueError` of the span.
 - **Should**: refuse a lead time or a review whose sum overflows.
   A billion is what the user asked for, a limit is only worth it where a value above it changes nothing.
@@ -153,7 +153,7 @@ b.of(1, .Truth)
 ```
 
 - **What happens**: 1 80 70, and the truths of `b` are 80 70 60. The fields of `Bounds` are public, and nothing checks them. One cell too few moves the values
-  of the other nodes. Without any cell, `Bounds.of`, `Outlook.new` and `PolicyStepper.new` stop on `bounds_check`. Without an origin, `Bounds.last` stops on `integer_overflow`.
+  of the other nodes. Without any cell, `Bounds.of`, `Outlook.new` and the first order of a `PolicyStepper` stop on `bounds_check`. Without an origin, `Bounds.last` stops on `integer_overflow`.
 - **Python**: `Replay` takes a field with too few cells too. Each field is an array of its own, so the others keep their values.
 - **Should**: `priv` fields and a constructor, as `Forecasts` has.
 
@@ -246,10 +246,9 @@ and fewer refusals than here give status 1. "Faults" are the numbers above.
 <!-- counts -->
 | Function | What it takes | Tries | Refused | Faults |
 |---|---|---:|---:|---|
-| `choose` | As `combine` | 566 | 126 |  |
-| `combine` | Models of one shape, the truth of the same series in the same order, a label per series, any number | 568 | 128 | 2 |
+| `choose` | As `combine` | 588 | 137 |  |
+| `combine` | Models of one shape, the truth of the same series in the same order, a label per series, any number. For `fit_origins`, origins in strict order, a calibration that holds the validation, a decision after it | 590 | 139 | 2 |
 | `stratum_rows` | A label per series, any number | 47 | 0 |  |
-| `FrozenBestPerStratum.fit_origins` | Origins in strict order, a calibration that holds the validation, a decision after it | 79 | 22 |  |
 | `Bounds.all` | Bounds with all their cells, not checked | 55 | 0 | 7 |
 | `Bounds.coverage` | The same | 55 | 0 | 7 |
 | `Bounds.last` | The same, and a node below the count | 58 | 3 | 7 |
@@ -291,6 +290,8 @@ and fewer refusals than here give status 1. "Faults" are the numbers above.
 | `FitErrors.errors` | Nothing | 55 | 0 |  |
 | `FitErrors.new` | See `FitErrors` | 77 | 23 |  |
 | `FitErrors.origins` | Nothing | 55 | 0 |  |
+| `one_step_errors` | Point forecasts and truth of the same series, origins of the forecasts with a period after them | 76 | 10 |  |
+| `selected_errors` | One entry per model, a model or none per series, errors of the same series and steps | 75 | 9 |  |
 | `Forecasts.append` | Forecasts of the same steps and quantiles, at later origins, of any series | 61 | 7 |  |
 | `Forecasts.count` | Nothing | 53 | 0 |  |
 | `Forecasts.from_bytes` | The bytes of `to_bytes` of the same version | 60 | 6 |  |
@@ -301,8 +302,6 @@ and fewer refusals than here give status 1. "Faults" are the numbers above.
 | `Forecasts.quantiles` | Nothing | 53 | 0 |  |
 | `Forecasts.series` | Nothing | 53 | 0 |  |
 | `Forecasts.to_bytes` | Nothing | 53 | 0 |  |
-| `one_step_errors` | Point forecasts and truth of the same series, origins of the forecasts with a period after them | 76 | 10 |  |
-| `selected_errors` | One entry per model, a model or none per series, errors of the same series and steps | 75 | 9 |  |
 | `Hierarchy.aggregate` | The panel of the bottom series, in order, with sums below the limit of float32 | 57 | 3 |  |
 | `Hierarchy.children` | A node below the count | 46 | 2 |  |
 | `Hierarchy.count` | Nothing | 43 | 0 |  |
@@ -317,6 +316,7 @@ and fewer refusals than here give status 1. "Faults" are the numbers above.
 | `Panel.last_periods` | Any number | 59 | 0 |  |
 | `Panel.new` | See `Panel` | 88 | 32 |  |
 | `Panel.of` | A series below the count | 56 | 2 |  |
+| `Panel.only` | Positions below the count, each one once | 62 | 6 |  |
 | `Panel.periods` | Nothing | 53 | 0 |  |
 | `Panel.series` | Nothing | 53 | 0 |  |
 | `Panel.starts` | Nothing | 53 | 0 |  |
@@ -341,20 +341,21 @@ and fewer refusals than here give status 1. "Faults" are the numbers above.
 | `Table.from_rows` | A column, and whole rows | 62 | 8 |  |
 | `Table.rows` | Nothing | 1 | 0 |  |
 | `rollout_closed_loop` | As `replay`, forecasts from origins that are one review apart, a state and the sales of the same series in each period that it settles, a policy, and a method with steps | 2201 | 1096 | 5, 8 |
+| `UnitCosts.critical_ratio` | Finite costs above 0, a policy with a review from 1 | 70 | 11 | 9 |
 | `InventoryState.count` | Nothing | 72 | 18 |  |
 | `InventoryState.in_transit` | Nothing | 72 | 18 |  |
 | `InventoryState.new` | Finite units from 0, one per series, and as many slots for each one or none | 72 | 18 |  |
 | `InventoryState.on_hand` | Nothing | 72 | 18 |  |
-| `UnitCosts.critical_ratio` | Finite costs above 0, a policy with a review from 1 | 70 | 11 | 9 |
 | `Outlook.new` | Point forecasts, bounds of the same nodes and origins, one of these origins | 67 | 12 | 7 |
-| `Outlook.step` | A node and a step of the forecasts, not checked | 76 | 14 | 5, 6, 7 |
-| `PolicyStepper.new` | Point forecasts, bounds of the same nodes and origins, a decision per review among these origins | 204 | 42 | 5, 7 |
+| `Outlook.step` | A node and a step of the forecasts, not checked | 76 | 16 | 6, 7 |
+| `PolicyStepper.new` | Point forecasts, bounds of the same nodes and origins, a decision per review among these origins | 204 | 46 | 5 |
 | `RolloutResult.capped_fraction` | Nothing | 128 | 44 | 8 |
+| `RolloutResult.cost_by_series` | Any period | 134 | 44 | 8 |
 | `RolloutResult.cost_from` | Any period | 134 | 44 | 8 |
 | `RolloutResult.total_cost` | Nothing | 128 | 44 | 8 |
 | `RolloutResult.total_holding_cost` | Nothing | 128 | 44 | 8 |
 | `RolloutResult.total_shortage_cost` | Nothing | 128 | 44 | 8 |
-| `rollout` | Sales of the series of the stock in each period that it settles, a first order inside their calendar, finite costs from 0, a finite order from 0 per series | 470 | 190 | 5, 7, 8 |
+| `rollout` | Sales of the series of the stock in each period that it settles, a first order inside their calendar, finite costs from 0, a finite order from 0 per series | 470 | 194 | 5, 7, 8 |
 | `Timeline.calibration` | Nothing | 154 | 43 |  |
 | `Timeline.decisions` | Nothing | 154 | 43 |  |
 | `Timeline.ending_at` | A last period inside the calendar with room for the orders before it, then as `new` | 77 | 23 |  |

@@ -61,16 +61,21 @@ pub fn Hierarchy.new(series: [str], groups: [Group]) -> Hierarchy fails { Invali
         let sums = group.series.clone()
         sums.sort()
         for i in 0..sums.len() {
-            if sums[i].to_u64() >= n { fail Invalid { reason: "the group ${group.name} has the series ${sums[i]}, and the last one is ${n - 1}: give the positions of the series" } }
-            if i > 0 && sums[i] == sums[i - 1] { fail Invalid { reason: "the group ${group.name} has the series ${sums[i]} twice: give each series once" } }
+            let has = "the group ${group.name} has the series ${sums[i]}"
+            if sums[i].to_u64() >= n { fail Invalid { reason: "$has, and the last one is ${n - 1}: give the positions of the series" } }
+            if i > 0 && sums[i] == sums[i - 1] { fail Invalid { reason: "$has twice: give each series once" } }
         }
-        h.nodes.push(group.name.clone())
-        h.level.push(group.level)
-        h.members.append_move(move sums)
-        h.indptr.push(h.members.len())
+        add_node(mut h, group.name, group.level, sums)
     }
     check_unique(h.nodes, "node", "nodes")?
     h
+}
+
+priv fn add_node(mut h: Hierarchy, name: str, level: u32, sums: [u32]) {
+    h.nodes.push(name.clone())
+    h.level.push(level)
+    h.members.append_move(sums.to_vec())
+    h.indptr.push(h.members.len())
 }
 
 /// The nodes of a tree without groups.
@@ -99,47 +104,22 @@ pub fn Hierarchy.from_attributes(series: [str], attributes: [Attribute], options
     let total = options.total && n > 1
     let factors = [factorize(a.values) for a in attributes]
     let seen: Set<Vec<u32>> = Set.new()
-    let next: u32 = 1
-    // Attributes that each level with a group crosses.
+    // Attributes that each level with a group crosses, from the level 1 on.
     let crossed: Vec<Vec<u64>> = []
-    let keys = Vec.filled<u64>(n, 0)
     for columns in levels {
         if columns.is_empty() { fail Invalid { reason: "a level needs an attribute" } }
         for c in columns {
             if c >= attributes.len() { fail Invalid { reason: "a level names an unknown attribute" } }
         }
-        let ranks = cross_factors(factors, columns)
-        // The series breaks ties, so the members of a group stay in order.
-        for i in 0..n { keys[i] = (ranks[i] << 32) | i }
-        std.slice.sort_u64(mut keys)
-        let added = false
-        let from: u64 = 0
-        while from < n {
-            let group = keys[from] >> 32
-            let to = from
-            while to < n && keys[to] >> 32 == group { to += 1 }
-            let size = to - from
-            let sums = [(keys[i] & 0xffff_ffff).to_u32() for i in from..to]
-            from = to
-            if size == 1 || (total && size == n) || seen.contains(sums) { continue }
-            h.nodes.push(node_name(attributes, columns, sums[0].to_u64()))
-            h.level.push(next)
-            h.members.append_copy(sums)
-            h.indptr.push(h.members.len())
-            seen.insert(move sums)
-            added = true
+        let before = h.count()
+        for sums in groups_of(cross_factors(factors, columns)) {
+            if sums.len() == 1 || (total && sums.len() == n) || seen.contains(sums) { continue }
+            add_node(mut h, node_name(attributes, columns, sums[0].to_u64()), (crossed.len() + 1).to_u32(), sums)
+            seen.insert(sums.clone())
         }
-        if added {
-            next += 1
-            crossed.push(columns.clone())
-        }
+        if h.count() > before { crossed.push(columns.clone()) }
     }
-    if total {
-        h.nodes.push("total")
-        h.level.push(next)
-        h.members.append_move([i.to_u32() for i in 0..n])
-        h.indptr.push(h.members.len())
-    }
+    if total { add_node(mut h, "total", (crossed.len() + 1).to_u32(), [i.to_u32() for i in 0..n]) }
     if first_repeat(h.nodes) is .Some((a, b)) { fail Invalid { reason: why_repeated(h, attributes, crossed, a, b) } }
     h
 }
@@ -153,24 +133,35 @@ priv fn why_repeated(h: Hierarchy, attributes: [Attribute], crossed: [Vec<u64>],
     if a < h.bottoms { return "the series $a is named $name, as a group of the attribute ${crossed[level - 1][0]}: rename one of the two" }
     let (one, two) = (crossed[h.level[a].to_u64() - 1].view_of(), crossed[level - 1].view_of())
     for i in 0..std.num.min(one.len(), two.len()) {
-        if one[i] != two[i] && attributes[one[i]].name == attributes[two[i]].name { return "the attributes ${one[i]} and ${two[i]} both have a group named $name: give each attribute its own name" }
+        if one[i] != two[i] && attributes[one[i]].name == attributes[two[i]].name {
+            return "the attributes ${one[i]} and ${two[i]} both have a group named $name: give each attribute its own name"
+        }
     }
     "two groups are both named $name: leave / and = out of the names and the values of the attributes"
 }
 
 /// Rank of the group of each series, for a level that crosses some attributes. The groups are in the order of the first
 /// attribute, then of the next ones.
-priv fn cross_factors(factors: [Factor], columns: [u64]) -> Vec<u64> {
+priv fn cross_factors(factors: [Factor<str>], columns: [u64]) -> Vec<u64> {
     let ranks = [code.to_u64() for code in factors[columns[0]].codes]
     for c in columns[1..] {
         // There are never more groups than series, and never more values. So a key fits as long as a series has 32 bits.
         for i in 0..ranks.len() { ranks[i] = ranks[i] * factors[c].names.len() + factors[c].codes[i].to_u64() }
-        let keys = ranks.clone()
-        std.slice.sort_u64(mut keys)
-        keys.dedup()
-        for rank in mut ranks { rank = std.slice.partition_point(keys) { key => key < rank } }
+        ranks = [code.to_u64() for code in factorize(ranks).codes]
     }
     ranks
+}
+
+/// The series of each group, from the rank of the group of each series. The groups and the series of a group are in order.
+priv fn groups_of(ranks: [u64]) -> Vec<Vec<u32>> {
+    let keys = [(ranks[i] << 32) | i for i in 0..ranks.len()]
+    std.slice.sort_u64(mut keys)
+    let out: Vec<Vec<u32>> = []
+    for i in 0..keys.len() {
+        if i == 0 || keys[i] >> 32 != keys[i - 1] >> 32 { out.push([]) }
+        out[out.len() - 1].push((keys[i] & 0xffff_ffff).to_u32())
+    }
+    out
 }
 
 /// `column=value` for each column of a level, joined with `/`, from a series of the group.
@@ -191,34 +182,19 @@ priv fn close_gaps<T: std.Copy>(mut rows: Vec<T>, width: u64, indptr: [u64]) {
 ///
 /// A series counts as 0 outside its own history. A sum is censored when one of its series is, in that period.
 pub fn Hierarchy.aggregate(h: Hierarchy, p: Panel) -> Panel needs { std.tasks.Tasks } fails { Invalid } {
-    if !p.series.view_of().eq(h.nodes.view_of()[0..h.bottoms]) {
-        fail Invalid { reason: "panel series must match the bottom nodes in order" }
-    }
-    let n = h.count()
-    let starts: Vec<u64> = Vec.with_capacity(n)
-    let indptr: Vec<u64> = [0]
+    check_same_names(p.series, "the panel", h.nodes.view_of()[0..h.bottoms], "the tree", "series", "series")?
+    let (starts, indptr) = spans_of(h, p)
     // Periods of the longest node. The calendar can be much longer.
     let width: u64 = 0
-    for node in 0..n {
-        let first = p.periods
-        let end: u64 = 0
-        for s in h.children(node) {
-            let i = s.to_u64()
-            first = std.num.min(first, p.starts[i])
-            end = std.num.max(end, p.starts[i] + p.indptr[i + 1] - p.indptr[i])
-        }
-        starts.push(first)
-        indptr.push(indptr[node] + end - first)
-        width = std.num.max(width, end - first)
-    }
-    let dense = Vec.filled<f32>(n * width, 0.0)
+    for node in 0..h.count() { width = std.num.max(width, indptr[node + 1] - indptr[node]) }
+    let dense = Vec.filled<f32>(h.count() * width, 0.0)
     std.tasks.par_for_chunks_mut(mut dense, width) { node, mut row =>
         if node < h.bottoms {
-            let _ = std.slice.copy_from(mut row[0..row_of(p, node).len()], row_of(p, node))
+            let _ = std.slice.copy_from(mut row[0..p.of(node).len()], p.of(node))
         } else {
             let sum = Vec.filled<f64>(width, 0.0)
             for s in h.children(node) {
-                let x = row_of(p, s.to_u64())
+                let x = p.of(s.to_u64())
                 let a = p.starts[s.to_u64()] - starts[node]
                 accumulate(mut sum.slice_mut(a, a + x.len()), x)
             }
@@ -226,27 +202,50 @@ pub fn Hierarchy.aggregate(h: Hierarchy, p: Panel) -> Panel needs { std.tasks.Ta
         }
     }
     // The series are finite, but a sum can pass the range of float32.
-    if !all_finite(dense.view_of()[h.bottoms * width..n * width]) {
-        let at = h.bottoms * width
-        while dense[at].is_finite() { at += 1 }
-        fail Invalid { reason: "the sum of the node ${h.nodes[at / width]} at the period ${starts[at / width] + at % width} is too large for float32: give the values in a larger unit" }
+    if !all_finite(dense) && dense.find_index({ x => !x.is_finite() }) is .Some(at) {
+        let sum = "the sum of the node ${h.nodes[at / width]} at the period ${starts[at / width] + at % width}"
+        fail Invalid { reason: "$sum is too large for float32: give the values in a larger unit" }
     }
     let censored: Option<Vec<bool>> = .None
     if p.censored is .Some(flags) {
-        let any = Vec.filled<bool>(n * width, false)
-        std.tasks.par_for_chunks_mut(mut any, width) { node, mut row =>
-            for s in h.children(node) {
-                let i = s.to_u64()
-                let at = p.starts[i] - starts[node]
-                let from = p.indptr[i]
-                for t in 0..p.indptr[i + 1] - from {
-                    if flags[from + t] { row[at + t] = true }
-                }
-            }
-        }
+        let any = join_flags(h, p, flags, starts, width)
         close_gaps(mut any, width, indptr)
         censored = .Some(move any)
     }
     close_gaps(mut dense, width, indptr)
     Panel { series: h.nodes.clone(), periods: p.periods, data: move dense, indptr: move indptr, starts: move starts, censored: move censored }
+}
+
+/// `starts` and `indptr` of the nodes, from the first to the last value of any of their series.
+priv fn spans_of(h: Hierarchy, p: Panel) -> (Vec<u64>, Vec<u64>) {
+    let starts: Vec<u64> = Vec.with_capacity(h.count())
+    let indptr: Vec<u64> = [0]
+    for node in 0..h.count() {
+        let first = p.periods
+        let end: u64 = 0
+        for s in h.children(node) {
+            let i = s.to_u64()
+            first = std.num.min(first, p.starts[i])
+            end = std.num.max(end, p.starts[i] + p.of(i).len())
+        }
+        starts.push(first)
+        indptr.push(indptr[node] + end - first)
+    }
+    (move starts, move indptr)
+}
+
+/// Flags `[N, width]` of the nodes, whose histories have these `starts`.
+priv fn join_flags(h: Hierarchy, p: Panel, flags: [bool], starts: [u64], width: u64) -> Vec<bool> needs { std.tasks.Tasks } {
+    let any = Vec.filled<bool>(h.count() * width, false)
+    std.tasks.par_for_chunks_mut(mut any, width) { node, mut row =>
+        for s in h.children(node) {
+            let i = s.to_u64()
+            let at = p.starts[i] - starts[node]
+            let from = p.indptr[i]
+            for t in 0..p.indptr[i + 1] - from {
+                if flags[from + t] { row[at + t] = true }
+            }
+        }
+    }
+    any
 }

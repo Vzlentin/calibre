@@ -109,37 +109,27 @@ priv fn diagonal(m: Tiles) -> Vec<f64> {
     [m.rows[i / TILE][(i % TILE) * TILE + i % TILE] for i in 0..m.rows.len() * TILE]
 }
 
-/// Solve `R' X = X` in place for the diagonal tile `r` and `x [TILE, columns]`.
-priv fn solve_lower(r: [f64], mut x: [f64], columns: u64) {
+/// Solve `R X = X` in place for the diagonal tile `r` and `x [TILE, columns]`, or `R' X = X` for its transpose.
+///
+/// The transpose starts with the first rows and reads `r` by column, and `R` starts with the last ones and reads it by row.
+priv fn solve_tile(r: [f64], transposed: bool, mut x: [f64], columns: u64) {
+    let (row, inner): (u64, u64) = if transposed { (1, TILE) } else { (TILE, 1) }
     let four = Vec.filled<f64>(4 * columns, 0.0)
     for block in 0..TILE / 4 {
-        let first = block * 4
+        let first = if transposed { block * 4 } else { TILE - 4 - block * 4 }
+        // The rows that are solved.
+        let (from, to): (u64, u64) = if transposed { (0, first) } else { (first + 4, TILE) }
         let _ = std.slice.copy_from(mut four, x[first * columns..(first + 4) * columns])
-        if first > 0 { subtract_product(mut four, Strided { x: r[first..], row: 1, inner: TILE }, x[0..first * columns], columns) }
-        for i in 0..4 {
-            for p in 0..i { subtract_row(mut four, i, p, r[(first + p) * TILE + first + i], columns) }
+        if from < to { subtract_product(mut four, Strided { x: r[first * row + from * inner..], row, inner }, x[from * columns..to * columns], columns) }
+        for step in 0..4 {
+            let i = if transposed { step } else { 3 - step }
+            for p in (if transposed { 0 } else { i + 1 })..(if transposed { i } else { 4 }) {
+                subtract_row(mut four, i, p, r[(first + i) * row + (first + p) * inner], columns)
+            }
             let pivot = r[(first + i) * TILE + first + i]
             for j in i * columns..(i + 1) * columns { four[j] /= pivot }
         }
         let _ = std.slice.copy_from(mut x[first * columns..(first + 4) * columns], four)
-    }
-}
-
-/// Solve `R X = X` in place for the diagonal tile `r` and `x [TILE, columns]`.
-priv fn solve_upper(r: [f64], mut x: [f64], columns: u64) {
-    let four = Vec.filled<f64>(4 * columns, 0.0)
-    for block in 0..TILE / 4 {
-        let first = TILE - 4 - block * 4
-        let next = first + 4
-        let _ = std.slice.copy_from(mut four, x[first * columns..next * columns])
-        if next < TILE { subtract_product(mut four, Strided { x: r[first * TILE + next..], row: TILE, inner: 1 }, x[next * columns..], columns) }
-        for back in 0..4 {
-            let i = 3 - back
-            for p in i + 1..4 { subtract_row(mut four, i, p, r[(first + i) * TILE + first + p], columns) }
-            let pivot = r[(first + i) * TILE + first + i]
-            for j in i * columns..(i + 1) * columns { four[j] /= pivot }
-        }
-        let _ = std.slice.copy_from(mut x[first * columns..next * columns], four)
     }
 }
 
@@ -192,7 +182,7 @@ priv fn factor_scaled(move m: Tiles, move scale: Vec<f64>, limit: f64) -> Choles
         least = std.f64.min(least, factor_tile(mut top.slice_mut(0, TILE * TILE), limit))
         if !(least > limit) { fail Invalid { reason: "the covariance of the errors is singular: give MinTShrink a longer history, or use WlsVar" } }
         let corner = top.view_of()[0..TILE * TILE].to_vec()
-        std.tasks.par_for_chunks_mut(mut top.slice_mut(TILE * TILE, top.len()), TILE * TILE) { _, mut tile => solve_lower(corner, mut tile, TILE) }
+        std.tasks.par_for_chunks_mut(mut top.slice_mut(TILE * TILE, top.len()), TILE * TILE) { _, mut tile => solve_tile(corner, true, mut tile, TILE) }
         let size = TILE * TILE
         std.tasks.par_for_chunks_mut(mut m.rows.slice_mut(k + 1, count), 1) { below, mut row =>
             let left = Strided { x: top.view_of()[(below + 1) * size..(below + 2) * size], row: 1, inner: TILE }
@@ -214,7 +204,7 @@ priv fn solve(f: Cholesky, mut x: [f64], columns: u64) {
     let part = Vec.filled<f64>(block, 0.0)
     scale_rows(mut x, f.scale, columns)
     for k in 0..rows.len() {
-        solve_lower(rows[k].view_of()[0..size], mut x[k * block..(k + 1) * block], columns)
+        solve_tile(rows[k].view_of()[0..size], true, mut x[k * block..(k + 1) * block], columns)
         let _ = std.slice.copy_from(mut part, x[k * block..(k + 1) * block])
         for j in 1..rows.len() - k {
             let tile = Strided { x: rows[k].view_of()[j * size..(j + 1) * size], row: 1, inner: TILE }
@@ -228,7 +218,7 @@ priv fn solve(f: Cholesky, mut x: [f64], columns: u64) {
             let tile = Strided { x: rows[k].view_of()[j * size..(j + 1) * size], row: TILE, inner: 1 }
             subtract_product(mut part, tile, x[(k + j) * block..(k + j + 1) * block], columns)
         }
-        solve_upper(rows[k].view_of()[0..size], mut part, columns)
+        solve_tile(rows[k].view_of()[0..size], false, mut part, columns)
         let _ = std.slice.copy_from(mut x[k * block..(k + 1) * block], part)
     }
     scale_rows(mut x, f.scale, columns)

@@ -1,23 +1,12 @@
-arrow	reconcile/reconcilers	reconcile/solve/project: check_history
-arrow	reconcile/reconcilers	reconcile/solve/project: mean_squares
-arrow	reconcile/solve/project	reconcile/reconciler: check_nodes
-cycle	data/forecasts	data/layout data/panel
 cycle	forecast/trees/bins	forecast/trees/booster forecast/trees/loss forecast/trees/trees forecast/trees/walk
-cycle	inventory/inventory	inventory/policy
 door	forecast/global/features	forecast/trees/table: Columns
 door	forecast/global/global	forecast/trees/loss: is_log
 door	forecast/global/global	forecast/trees/loss: loss_name
 door	forecast/global/global	forecast/trees/walk: key_of_value
-long-file	combine/combiner
 long-file	forecast/global/global
 long-file	forecast/trees/trees
-long-file	reconcile/solve/project
-long-function	data/hierarchy	Hierarchy.aggregate
-long-function	data/hierarchy	Hierarchy.from_attributes
 long-function	forecast/models/arima	minimize
 long-function	forecast/trees/bins	binned_of
-socket	combine/combiners	combine/combiner: validation_places
-socket	combine/combiners	data/layout: check_increasing
 socket	forecast/models/baselines	forecast/forecaster: History
 socket	forecast/models/baselines	forecast/forecaster: check_most
 socket	forecast/models/baselines	forecast/forecaster: count_at
@@ -29,64 +18,16 @@ socket	forecast/models/bootstrap	data/layout: visible_in
 socket	forecast/models/bootstrap	forecast/forecaster: check_most
 socket	forecast/models/bootstrap	forecast/forecaster: check_overflow
 socket	forecast/models/bootstrap	forecast/forecaster: history_limit
-test-place	core/tests/data/core_tests
-test-place	core/tests/data/order_tests
-test-place	core/tests/data/panel_tests
-test-place	core/tests/data/rows_tests
 test-place	core/tests/forecast/booster_tests
 test-place	core/tests/forecast/forecast_tests
 test-place	core/tests/forecast/forecaster_tests
 test-place	core/tests/forecast/global_tests
-test-place	core/tests/reconcile/project_tests
-test-place	core/tests/reconcile/reconcile_tests
-test-place	core/tests/reconcile/spread_tests
 trade	forecast/global/global	sales
 twin	cases/words:Words.counts	experiments/conformal/study:Words.counts
 twin	experiments/conformal/study:write_floats	experiments/mint/study:write_floats
 twin	experiments/m5_orders/files:cell_end	m5/sales:field_end
 twin	experiments/m5_orders/pipeline:levels	m5/main:levels
 twin	experiments/nixtla/files:read_reals	experiments/silvi/main:read_reals
-wide	combine/combiner	fail Invalid { reason: "the forecasts have the origin ${firs
-wide	combine/combiner	if end >= truth.periods { fail Invalid { reason: "the valida
-wide	combine/combiner	if f.count() != first.count() { fail Invalid { reason: "mode
-wide	combine/combiner	if f.horizon != first.horizon { fail Invalid { reason: "mode
-wide	combine/combiner	if f.origins.len() != first.origins.len() { fail Invalid { r
-wide	combine/combiner	if f.origins[o] != first.origins[o] { fail Invalid { reason:
-wide	combine/combiner	if known < window { fail Invalid { reason: "the validation n
-wide	combine/combiner	if label.to_u64() >= rows { fail Invalid { reason: "eligible
-wide	combine/combiner	priv fn causal_losses(models: [Forecasts], truth: Panel, str
-wide	combine/combiner	priv fn validation_losses(models: [Forecasts], truth: Panel,
-wide	combine/combiners	if origins[places.cur] < calibration.cur { fail Invalid { re
-wide	data/forecasts	bind.TooLarge { .. } | std.Malformed { .. } => fail Invalid
-wide	data/forecasts	fail Invalid { reason: "another version of calibre wrote the
-wide	data/forecasts	fail Invalid { reason: "series $s is ${e.series[s]} in the e
-wide	data/forecasts	if e.count != selected.len() { fail Invalid { reason: "the e
-wide	data/forecasts	if e.horizon != first.horizon { fail Invalid { reason: "the
-wide	data/forecasts	if later.horizon != f.horizon { fail Invalid { reason: "the
-wide	data/forecasts	if later.origins[0] <= last { fail Invalid { reason: "the or
-wide	data/forecasts	if later.quantiles != f.quantiles { fail Invalid { reason: "
-wide	data/forecasts	if origin + 1 >= truth.periods { fail Invalid { reason: "the
-wide	data/forecasts	if product_of(sizes) != .Some(values) { fail Invalid { reaso
-wide	data/forecasts	let saved = SavedForecasts { series: f.series.clone(), point
-wide	data/forecasts	pub fn Forecasts.new(move series: Vec<str>, move points: Vec
-wide	data/hierarchy	fail Invalid { reason: "the sum of the node ${h.nodes[at / w
-wide	data/hierarchy	if one[i] != two[i] && attributes[one[i]].name == attributes
-wide	data/hierarchy	if sums[i].to_u64() >= n { fail Invalid { reason: "the group
-wide	data/layout	Forecasts { series: f.series.clone(), points: move points, c
-wide	data/layout	if !f.quantiles.is_empty() { fail Invalid { reason: "$step n
-wide	data/layout	if !is_increasing(origins) || origins[origins.len() - 1] >=
-wide	data/layout	if f.horizon > std.u64.MAX - last { fail Invalid { reason: "
-wide	data/layout	if origins[o] <= origins[o - 1] { fail Invalid { reason: "th
-wide	data/layout	if q > 0 && level <= f.quantiles[q - 1] { fail Invalid { rea
-wide	data/panel	fail Invalid { reason: "series ${series[s]} has $length valu
-wide	data/panel	fail Invalid { reason: "the value of series ${series[s]} at
-wide	data/panel	if indptr.len() != n + 1 { fail Invalid { reason: "indptr ha
-wide	data/panel	if periods.end > p.periods { fail Invalid { reason: "the ran
-wide	data/rows	fail Invalid { reason: "series ${names[i]} has a forecast fo
-wide	data/rows	fail Invalid { reason: "series ${series[s]} has no row for t
-wide	data/rows	if !values[i].is_finite() { fail Invalid { reason: "the valu
-wide	data/rows	if last[s] == std.u64.MAX { fail Invalid { reason: "series $
-wide	data/rows	if periods[i] <= origins[i] { fail Invalid { reason: "series
 wide	forecast/forecaster	pub fn forecast<M: Forecaster>(panel: Panel, model: M, origi
 wide	forecast/global/calendar	if a.values.len() != h.bottoms { fail Invalid { reason: "the
 wide	forecast/global/calendar	if k.period_step == 0 { std.slice.fill(mut out, k.values[fir
@@ -124,16 +65,3 @@ wide	forecast/trees/trees	if part.histograms.len() < size { part.histograms = Ve
 wide	forecast/trees/trees	priv fn count_root(mut blocks: Vec<Block>, x: Binned, drawn:
 wide	forecast/trees/trees	priv fn divide_nodes(mut blocks: Vec<Block>, x: Binned, draw
 wide	forecast/trees/trees	priv fn grow(mut blocks: Vec<Block>, x: Binned, drawn: Drawn
-wide	inventory/inventory	if in_transit.len() % on_hand.len() != 0 { fail Invalid { re
-wide	inventory/inventory	if state.lead_time != lead_time { fail Invalid { reason: "th
-wide	inventory/policy	fail Invalid { reason: "no order for $named$more: an order m
-wide	inventory/policy	if !b.points.is_empty() && b.points.len() != b.count * b.col
-wide	inventory/policy	if placed.projected_stock is .Some(stock) && stock.len() !=
-wide	inventory/policy	if wanted > limit || (round && std.f64.round_ties_even(wante
-wide	inventory/timeline	if lead_time >= last || options.orders > (last - lead_time -
-wide	reconcile/reconciler	fail Invalid { reason: "the ${if node < tree.bottoms { "fore
-wide	reconcile/reconciler	if of.len() != tree.count() || !of.view_of().all({ v => is_p
-wide	reconcile/reconciler	pub fn reconcile<R: Reconciler>(f: Forecasts, reconciler: R,
-wide	reconcile/solve/project	if history.horizon != 1 { fail Invalid { reason: "the histor
-wide	reconcile/solve/project	if is_singular(own, variances, errors) { fail Invalid { reas
-wide	reconcile/solve/project	subtract_product(mut to, Strided { x: gaps[i * size..(i + 1)

@@ -1,0 +1,11 @@
+namespace calibre
+
+test "a covariance is refused when its smallest pivot is a rounding error" {
+    provide { std.tasks.PoolTasks } {
+        for (share, valid) in [(1.0f64 - 1e-12, true), (1.0f64 - 1e-15, false), (1.0f64, false)] {
+            let m = new_tiles(2)
+            for (i, j, x) in [(0u64, 0u64, 4.0f64), (0u64, 1u64, 6.0 * share), (1u64, 1u64, 9.0f64)] { add_at(mut m, i, j, x) }
+            assert (try factor_cholesky(move m)).is_ok() == valid
+        }
+    }
+}

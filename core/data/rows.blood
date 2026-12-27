@@ -14,12 +14,15 @@ namespace calibre
 /// a row whose value is not known yet.
 pub fn Panel.from_rows(names: [str], periods: [u64], values: [f32]) -> Panel fails { Invalid } {
     check_columns(names, [("periods", periods.len()), ("values", values.len())])?
-    let (series, places) = distinct(names)
+    let Factor { names: series, codes: places } = factorize(names)
     let first = Vec.filled<u64>(series.len(), std.u64.MAX)
     let last = Vec.filled<u64>(series.len(), 0)
     let count = Vec.filled<u64>(series.len(), 0)
     for i in 0..names.len() {
-        if !values[i].is_finite() { fail Invalid { reason: "the value of series ${names[i]} at the period ${periods[i]} is ${values[i]}: it must be finite. Write 0 where nothing happened, and leave out a row whose value is not known yet" } }
+        if !values[i].is_finite() {
+            let change = "Write 0 where nothing happened, and leave out a row whose value is not known yet"
+            fail Invalid { reason: "the value of series ${names[i]} at the period ${periods[i]} is ${values[i]}: it must be finite. $change" }
+        }
         let s = places[i].to_u64()
         first[s] = std.num.min(first[s], periods[i])
         last[s] = std.num.max(last[s], periods[i])
@@ -28,13 +31,17 @@ pub fn Panel.from_rows(names: [str], periods: [u64], values: [f32]) -> Panel fai
     let indptr: Vec<u64> = [0]
     let calendar: u64 = 0
     for s in 0..series.len() {
-        if last[s] == std.u64.MAX { fail Invalid { reason: "series ${series[s]} has a row for the period ${last[s]}, which is too large: count the periods from a later start" } }
+        if last[s] == std.u64.MAX {
+            fail Invalid { reason: "series ${series[s]} has a row for the period ${last[s]}, which is too large: count the periods from a later start" }
+        }
         if last[s] - first[s] >= count[s] {
             let held = Vec.filled<bool>(count[s], false)
             for i in 0..names.len() {
                 if places[i].to_u64() == s && periods[i] - first[s] < count[s] { held[periods[i] - first[s]] = true }
             }
-            fail Invalid { reason: "series ${series[s]} has no row for the period ${first[s] + first_missing(held)}, and its rows go from ${first[s]} to ${last[s]}: give a row for each period between, with 0 where nothing happened. Weekly rows count weeks, not days" }
+            let gap = "no row for the period ${first[s] + first_missing(held)}, and its rows go from ${first[s]} to ${last[s]}"
+            let change = "give a row for each period between, with 0 where nothing happened. Weekly rows count weeks, not days"
+            fail Invalid { reason: "series ${series[s]} has $gap: $change" }
         }
         indptr.push(indptr[s] + last[s] - first[s] + 1)
         calendar = std.num.max(calendar, last[s] + 1)
@@ -62,7 +69,10 @@ pub fn Forecasts.from_rows(names: [str], origins: [u64], periods: [u64], points:
     check_columns(names, [("origins", origins.len()), ("periods", periods.len()), ("points", points.len())])?
     let horizon: u64 = 0
     for i in 0..names.len() {
-        if periods[i] <= origins[i] { fail Invalid { reason: "series ${names[i]} has a forecast for the period ${periods[i]} from the origin ${origins[i]}: an origin is the last period that the forecast has seen, so it comes before the period" } }
+        if periods[i] <= origins[i] {
+            let order = "an origin is the last period that the forecast has seen, so it comes before the period"
+            fail Invalid { reason: "series ${names[i]} has a forecast for the period ${periods[i]} from the origin ${origins[i]}: $order" }
+        }
         horizon = std.num.max(horizon, periods[i] - origins[i])
     }
     // More steps than rows also leave a step without one.
@@ -74,17 +84,21 @@ pub fn Forecasts.from_rows(names: [str], origins: [u64], periods: [u64], points:
     if held.contains(false) {
         let i: u64 = 0
         while periods[i] - origins[i] < horizon { i += 1 }
-        fail Invalid { reason: "series ${names[i]} has a forecast for the period ${periods[i]} from the origin ${origins[i]}, $horizon steps later, and no row has the step ${first_missing(held) + 1}: count the origins and the periods from the same start, and weekly rows in weeks, not days" }
+        let far = "a forecast for the period ${periods[i]} from the origin ${origins[i]}, $horizon steps later"
+        let change = "count the origins and the periods from the same start, and weekly rows in weeks, not days"
+        fail Invalid { reason: "series ${names[i]} has $far, and no row has the step ${first_missing(held) + 1}: $change" }
     }
-    let (series, places) = distinct(names)
-    let (starts, columns) = distinct(origins)
+    let Factor { names: series, codes: places } = factorize(names)
+    let Factor { names: starts, codes: columns } = factorize(origins)
     let width = starts.len()
     let size = series.len() * horizon * width
     let cells = Vec.filled<f32>(size, std.f32.NAN)
     let filled = Vec.filled<bool>(size, false)
     for i in 0..names.len() {
         let at = (places[i].to_u64() * horizon + periods[i] - origins[i] - 1) * width + columns[i].to_u64()
-        if filled[at] { fail Invalid { reason: "series ${names[i]} has two forecasts for the period ${periods[i]} from the origin ${origins[i]}: keep one" } }
+        if filled[at] {
+            fail Invalid { reason: "series ${names[i]} has two forecasts for the period ${periods[i]} from the origin ${origins[i]}: keep one" }
+        }
         filled[at] = true
         cells[at] = points[i]
     }
@@ -96,28 +110,6 @@ priv fn check_columns(names: [str], others: [(str, u64)]) fails { Invalid } {
     for (what, size) in others {
         if size != names.len() { fail Invalid { reason: "there are ${names.len()} names and $size $what: each row has one of both" } }
     }
-}
-
-/// The values of a column in increasing order, each one once, and the position of each row among them.
-priv fn distinct<T: std.Eq + std.Hash + std.Ord + std.Clone>(column: [T]) -> (Vec<T>, Vec<u32>) {
-    let found: Map<T, ()> = Map.new()
-    let places = Vec.with_capacity<u32>(column.len())
-    for i in 0..column.len() {
-        // Rows that come series by series need no search.
-        if i > 0 && column[i] == column[i - 1] {
-            places.push(places[i - 1])
-        } else {
-            places.push((found.index_of_opt(column[i]) ?? found.put(column[i].clone(), ())).to_u32())
-        }
-    }
-    let values = found.keys()
-    values.sort()
-    let ranks = Vec.filled<u32>(values.len(), 0)
-    for r in 0..values.len() {
-        if found.index_of_opt(values[r]) is .Some(k) { ranks[k] = r.to_u32() }
-    }
-    for at in mut places { at = ranks[at.to_u64()] }
-    (move values, move places)
 }
 
 /// Position of the first flag that is false.

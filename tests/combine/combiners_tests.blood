@@ -1,0 +1,211 @@
+namespace tests.combine
+
+/// Two models for one series that is always 1, with one step and the origins 0 to 2.
+priv fn duel(first: [f32], second: [f32]) -> Vec<calibre.Forecasts> fails { calibre.Invalid } {
+    [tests.data.numbered(points.clone(), 1, 1, [0, 1, 2])? for points in [first.to_vec(), second.to_vec()]]
+}
+
+test "before the first known loss, the best model counts an infinite forecast and the weights leave it out" {
+    provide { std.tasks.PoolTasks } {
+        let truth = tests.conformal.full([1.0, 1.0, 1.0, 1.0], 1)?
+        let inf = std.f32.INFINITY
+        let models = duel([inf, 2.0, 2.0], [4.0, 4.0, 4.0])?
+        assert calibre.combine(models, calibre.BestPerStratum {}, truth, [0])?.points()[0] == inf
+        assert calibre.combine(models, calibre.ExpWeights {}, truth, [0])?.points()[0] == 4.0
+        let gone = duel([std.f32.NAN, 2.0, 2.0], [4.0, 4.0, 4.0])?
+        assert calibre.combine(gone, calibre.BestPerStratum {}, truth, [0])?.points()[0] == 4.0
+        assert calibre.combine(gone, calibre.ExpWeights {}, truth, [0])?.points()[0] == 4.0
+        let apart = duel([inf, 2.0, 2.0], [-inf, 4.0, 4.0])?
+        for f in [calibre.combine(apart, calibre.BestPerStratum {}, truth, [0])?, calibre.combine(apart, calibre.ExpWeights {}, truth, [0])?] { assert f.points()[0].is_nan() }
+    }
+}
+
+test "the choice of one model keeps -0.0, and a mean turns it into 0.0" {
+    provide { std.tasks.PoolTasks } {
+        let truth = tests.conformal.full([1.0, 1.0, 1.0, 1.0], 1)?
+        let models = duel([-0.0, -0.0, -0.0], [9.0, 9.0, 9.0])?
+        let minus = (-0.0f32).to_bits()
+        // The first model is the best one as soon as an error is known.
+        assert calibre.combine(models, calibre.BestPerStratum {}, truth, [0])?.points()[2].to_bits() == minus
+        assert calibre.combine(models, calibre.FrozenBestPerStratum { validation_end: 2, window: 2 }, truth, [0])?.points()[0].to_bits() == minus
+        let alone: Vec<calibre.Forecasts> = [models[0].clone()]
+        for f in [calibre.combine(alone, calibre.BestPerStratum {}, truth, [0])?, calibre.combine(alone, calibre.ExpWeights {}, truth, [0])?] { assert f.points()[0].to_bits() == 0 }
+    }
+}
+
+test "a stratum without an error has no frozen model and no forecast, next to one that has" {
+    provide { std.tasks.PoolTasks } {
+        // The second series has no value in the validation, which has the target 1.
+        let truth = calibre.Panel.new(tests.conformal.named(2), 4, [1.0, 1.0, 1.0, 1.0, 1.0, 1.0], [0, 4, 6], [0, 2])?
+        let models = [tests.data.numbered(Vec.filled<f32>(6, value), 2, 1, [0, 1, 2])? for value in [5.0f32, 2.0]]
+        let set = calibre.FrozenBestPerStratum { validation_end: 1, window: 1 }
+        assert calibre.choose(models, set, truth, [0, 1])? == [.Some(1), .Some(1), .Some(1), .None, .None, .None]
+        let f = calibre.combine(models, set, truth, [0, 1])?
+        assert tests.data.block_of(f, 0).to_vec() == [2.0, 2.0, 2.0]
+        for x in tests.data.block_of(f, 1) { assert x.is_nan() }
+    }
+}
+
+test "the strata have their rows in the order of their first series" {
+    assert calibre.stratum_rows([7, 7, 2, 7, 5]) == [0, 0, 1, 0, 2]
+    assert calibre.stratum_rows([]).is_empty()
+}
+
+/// One-step forecasts of `models [M, O]` for one series that is always 10, combined to `[O]`.
+priv fn against_ten<C: calibre.Combiner>(models: [Vec<f32>], combiner: C) -> Vec<f32> needs { std.tasks.Tasks } fails { calibre.Invalid } {
+    let n = models[0].len()
+    let truth = tests.conformal.full(Vec.filled<f32>(n + 1, 10.0), 1)?
+    let forecasts = [tests.data.numbered(points.clone(), 1, 1, [o for o in 0..n])? for points in models]
+    calibre.combine(forecasts, combiner, truth, [0])?.points().to_vec()
+}
+
+test "a combiner chooses again after an origin where every model is silent" {
+    provide { std.tasks.PoolTasks } {
+        let nan = std.f32.NAN
+        let models: Vec<Vec<f32>> = [[10.0, 10.0, 10.0, nan, 10.0, 10.0, 10.0, 10.0, 10.0], [50.0, 50.0, 50.0, nan, 50.0, 50.0, 50.0, 50.0, 50.0]]
+        // The losses 0 and 40 over their mean 20 are 0 and 2: 10 + 40 * exp(-2) / (1 + exp(-2)).
+        let w: f32 = 14.768117
+        for window in [std.u64.MAX, 3u64] {
+            for loss in [calibre.ModelLoss.Mae, calibre.ModelLoss.Rmse] {
+                assert tests.near(against_ten(models, calibre.BestPerStratum { window, loss })?, [30.0, 10.0, 10.0, nan, 10.0, 10.0, 10.0, 10.0, 10.0])
+                assert tests.near(against_ten(models, calibre.ExpWeights { window, loss })?, [30.0, w, w, nan, w, w, w, w, w])
+            }
+        }
+    }
+}
+
+test "an origin without an error counts in the window and adds nothing to the loss" {
+    provide { std.tasks.PoolTasks } {
+        let nan = std.f32.NAN
+        // The two origins before the fifth one have no error, and the error of the fifth one brings the loss back.
+        let empty: Vec<Vec<f32>> = [[10.0, 10.0, nan, nan, 10.0, 10.0], [50.0, 50.0, nan, nan, 50.0, 50.0]]
+        assert tests.near(against_ten(empty, calibre.BestPerStratum { window: 2 })?, [30.0, 10.0, nan, nan, 30.0, 10.0])
+        assert tests.near(against_ten(empty, calibre.ExpWeights { window: 2 })?, [30.0, 14.768117, nan, nan, 30.0, 14.768117])
+        // Each error is 10, so the weights are equal: (20 + 0) / 2.
+        let equal: Vec<Vec<f32>> = [[20.0, nan, 20.0], [0.0, 0.0, 0.0]]
+        for window in [std.u64.MAX, 3u64] {
+            for loss in [calibre.ModelLoss.Mae, calibre.ModelLoss.Rmse] { assert tests.near(against_ten(equal, calibre.ExpWeights { window, loss })?, [10.0, 0.0, 10.0]) }
+        }
+    }
+}
+
+test "a silent model is left out, and the best one is chosen again when it is back" {
+    provide { std.tasks.PoolTasks } {
+        let nan = std.f32.NAN
+        let gone: Vec<Vec<f32>> = [[10.0, 10.0, 10.0, nan, nan, nan, nan, nan, nan], Vec.filled<f32>(9, 50.0)]
+        let short: Vec<Vec<f32>> = [[10.0, 10.0, 10.0, nan, nan, 10.0, 10.0], Vec.filled<f32>(7, 50.0)]
+        for window in [std.u64.MAX, 3u64] {
+            assert tests.near(against_ten(gone, calibre.BestPerStratum { window })?, [30.0, 10.0, 10.0, 50.0, 50.0, 50.0, 50.0, 50.0, 50.0])
+            assert tests.near(against_ten(gone, calibre.ExpWeights { window })?, [30.0, 14.768117, 14.768117, 50.0, 50.0, 50.0, 50.0, 50.0, 50.0])
+            assert tests.near(against_ten(short, calibre.BestPerStratum { window })?, [30.0, 10.0, 10.0, 50.0, 50.0, 10.0, 10.0])
+        }
+        // A silence as long as the window empties it, so the first model needs a new error.
+        let long: Vec<Vec<f32>> = [[10.0, 10.0, 10.0, nan, nan, nan, 10.0, 10.0], Vec.filled<f32>(8, 50.0)]
+        assert tests.near(against_ten(long, calibre.BestPerStratum {})?, [30.0, 10.0, 10.0, 50.0, 50.0, 50.0, 10.0, 10.0])
+        assert tests.near(against_ten(long, calibre.BestPerStratum { window: 3 })?, [30.0, 10.0, 10.0, 50.0, 50.0, 50.0, 50.0, 10.0])
+    }
+}
+
+test "an infinite forecast is silent and has no error" {
+    provide { std.tasks.PoolTasks } {
+        let models: Vec<Vec<f32>> = [[10.0, 10.0, std.f32.INFINITY, 10.0, 10.0, 10.0], Vec.filled<f32>(6, 50.0)]
+        for window in [std.u64.MAX, 2u64] {
+            assert tests.near(against_ten(models, calibre.BestPerStratum { window })?, [30.0, 10.0, 50.0, 10.0, 10.0, 10.0])
+        }
+    }
+}
+
+test "without a loss for the models that forecast, the best model is their mean" {
+    provide { std.tasks.PoolTasks } {
+        let nan = std.f32.NAN
+        let models: Vec<Vec<f32>> = [[10.0, 10.0, nan, 10.0], [nan, nan, 20.0, nan], [nan, nan, 40.0, nan]]
+        for window in [std.u64.MAX, 3u64] { assert tests.near(against_ten(models, calibre.BestPerStratum { window })?, [10.0, 10.0, 30.0, 10.0]) }
+    }
+}
+
+test "the loss of a silent model still scales the exponential weights" {
+    provide { std.tasks.PoolTasks } {
+        // The losses 0, 10 and 20 have the mean 10. The last two weigh exp(-1) and exp(-2): 20 + 10 / (1 + exp(1)).
+        let models: Vec<Vec<f32>> = [[10.0, std.f32.NAN], [20.0, 20.0], [30.0, 30.0]]
+        assert tests.near(against_ten(models, calibre.ExpWeights {})?, [20.0, 22.689414])
+    }
+}
+
+test "the best model is chosen for each stratum and step among those that forecast one of its series" {
+    provide { std.tasks.PoolTasks } {
+        let nan = std.f32.NAN
+        let truth = tests.conformal.full(Vec.filled<f32>(3 * 6, 10.0), 3)?
+        // At the last origin, the best model forecasts only the series 0 at step 1, and only the series 1 at step 2.
+        let best: Vec<f32> = [
+            10.0, 10.0, 10.0, 10.0
+            10.0, 10.0, 10.0, nan
+            10.0, 10.0, 10.0, nan
+            10.0, 10.0, 10.0, 10.0
+            10.0, 10.0, 10.0, nan
+            10.0, 10.0, 10.0, nan
+        ]
+        let models = [tests.data.numbered(points.clone(), 3, 2, [0, 1, 2, 3])? for points in [best, Vec.filled<f32>(24, 50.0)]]
+        for window in [std.u64.MAX, 3u64] {
+            // The series 0 and 2 share a stratum. The error of step 2 is known one origin later.
+            assert tests.near(calibre.combine(models, calibre.BestPerStratum { window }, truth, [0, 1, 0])?.points(), [
+                30.0, 10.0, 10.0, 10.0
+                30.0, 30.0, 10.0, 50.0
+                30.0, 10.0, 10.0, 50.0
+                30.0, 30.0, 10.0, 10.0
+                30.0, 10.0, 10.0, nan
+                30.0, 30.0, 10.0, 50.0
+            ])
+        }
+    }
+}
+
+/// Forecasts of 1 with the right number of points.
+priv fn ones(count: u64, horizon: u64, origins: [u64]) -> calibre.Forecasts fails { calibre.Invalid } {
+    tests.data.numbered(Vec.filled<f32>(count * horizon * origins.len(), 1.0), count, horizon, origins.to_vec())?
+}
+
+test "a combination refuses models, truth and strata of other shapes" {
+    provide { std.tasks.PoolTasks } {
+        let two = tests.conformal.full([1.0, 2.0, 3.0, 4.0, 5.0, 6.0], 2)?
+        let three = tests.conformal.full([1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0], 3)?
+        let set = calibre.ExpWeights { window: 2 }
+        let model = ones(2, 2, [0, 1])?
+        assert (try calibre.combine([model.clone(), model.clone()], set, two, [0, 0])).is_ok()
+        assert (try calibre.combine([], set, two, [0, 0])).is_err()
+        for other in [ones(3, 2, [0, 1])?, ones(2, 3, [0, 1])?, ones(2, 2, [0, 2])?] {
+            assert (try calibre.combine([model.clone(), other.clone()], set, two, [0, 0])).is_err()
+        }
+        assert (try calibre.combine([model.clone()], set, two, [0])).is_err()
+        assert (try calibre.combine([model.clone()], set, two, [0, 0, 0])).is_err()
+        assert (try calibre.combine([model.clone()], set, three, [0, 0])).is_err()
+    }
+}
+
+/// Takes the highest forecast above a loss of 20, and the lowest one below it. The loss is the largest one of the models.
+@derive(Copy)
+priv struct Outer { silent: bool }
+
+impl calibre.Combiner for Outer {
+    fn weigh(c: Self, losses: [f64], mut weights: [f64]) {
+        let most: f64 = 0.0
+        for loss in losses { if loss > most { most = loss } }
+        weights[0] = most
+    }
+
+    fn evidence(c: Self) -> calibre.Evidence { .Known { silent: c.silent } }
+
+    fn mean(c: Self, models: [calibre.Forecasts], at: u64, weights: [f64]) -> f32 {
+        let known = [f.points()[at] for f in models if f.points()[at].is_finite()]
+        known.sort_by { a, b => a.cmp(b) }
+        if weights[0] > 20.0 { known[known.len() - 1] } else { known[0] }
+    }
+}
+
+test "a user's combiner can write its own mean, and ask for the loss of a silent model" {
+    provide { std.tasks.PoolTasks } {
+        // The losses are 0, 10 and 40. The last model is silent at the end.
+        let models: Vec<Vec<f32>> = [[10.0, 10.0, 10.0], [20.0, 20.0, 20.0], [50.0, 50.0, std.f32.NAN]]
+        assert against_ten(models, Outer { silent: false })? == [10.0, 50.0, 10.0]
+        assert against_ten(models, Outer { silent: true })? == [10.0, 50.0, 20.0]
+    }
+}

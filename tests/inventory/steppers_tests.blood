@@ -1,0 +1,131 @@
+namespace tests.inventory
+
+/// The same orders and flags, `placed` times.
+priv struct Same { orders: Vec<f32>, capped: Vec<bool>, placed: u64, review: u64 = 1, lead_time: u64 = 0 }
+
+impl calibre.OrderStepper for Same {
+    fn lead_time(s: Self) -> u64 { s.lead_time }
+
+    fn review(s: Self) -> u64 { s.review }
+
+    fn decisions(s: Self) -> std.Range { 5..5 + s.placed * s.review }
+
+    fn step(mut s: Self, t: u64, state: calibre.InventoryState) -> calibre.OrderResult fails { calibre.Invalid } { calibre.OrderResult { orders: s.orders.clone(), capped: s.capped.clone() } }
+}
+
+/// True when a rollout takes these unit costs.
+priv fn costed(holding: f64, shortage: f64) -> bool fails { calibre.Invalid } {
+    let same = Same { orders: [0.0], capped: [false], placed: 1 }
+    (try roll_on(calibre.InventoryState.new([5.0])?, mut same, [1.0], calibre.UnitCosts { holding, shortage })).is_ok()
+}
+
+test "a period receives the first slot, sells, and puts its order in the last slot" {
+    let same = Same { orders: [6.0, 7.0], capped: [false, true], placed: 1, lead_time: 2 }
+    let r = roll_on(calibre.InventoryState.new([5.0, 1.0], [2.0, 3.0, 4.0, 0.0])?, mut same, [3.0, 9.0], calibre.UnitCosts { holding: 0.5, shortage: 2.0 })?
+    assert r.orders == [6.0, 7.0] && r.capped == [false, true] && r.capped_fraction() == 0.5
+    assert r.arrivals == [2.0, 4.0] && r.sales == [3.0, 5.0] && r.missed == [0.0, 4.0] && r.end_inventory == [4.0, 0.0]
+    assert r.holding_cost == [2.0, 0.0] && r.shortage_cost == [0.0, 8.0]
+    assert r.final_state.on_hand() == [4.0, 0.0] && r.final_state.in_transit() == [3.0, 6.0, 0.0, 7.0]
+}
+
+test "an order after the end of the demand does not count" {
+    // The orders are in the periods 0 and 2, and the third one is too late.
+    let same = Same { orders: [1.0], capped: [true], placed: 3, review: 2 }
+    let r = roll_on(calibre.InventoryState.new([5.0])?, mut same, [1.0, 1.0, 1.0, 1.0], COSTS)?
+    assert r.decisions == 2 && r.capped_fraction() == 1.0
+}
+
+/// Orders in each period the units that it saw sold since the start.
+priv struct Refill {
+    sold: Vec<f32>
+    /// Periods that it saw settle, and the stock after the last one.
+    settled: u64
+    stock: Vec<f32>
+    /// The period where `step` or `record` fails.
+    broken_step: Option<u64>
+    broken_record: Option<u64>
+}
+
+impl calibre.OrderStepper for Refill {
+    fn lead_time(r: Self) -> u64 { 1 }
+
+    fn decisions(r: Self) -> std.Range { 3..7 }
+
+    fn step(mut r: Self, t: u64, state: calibre.InventoryState) -> calibre.OrderResult fails { calibre.Invalid } {
+        if r.broken_step == .Some(t) { fail calibre.Invalid { reason: "no order in $t" } }
+        if r.settled != t || state.on_hand() != r.stock { fail calibre.Invalid { reason: "the step $t does not follow the period before it" } }
+        calibre.OrderResult { orders: r.sold.clone(), capped: Vec.filled<bool>(r.sold.len(), false) }
+    }
+
+    fn record(mut r: Self, t: u64, sales: [f32], state: calibre.InventoryState) -> () fails { calibre.Invalid } {
+        if r.broken_record == .Some(t) { fail calibre.Invalid { reason: "no sales in $t" } }
+        if r.settled != t { fail calibre.Invalid { reason: "the period $t settles out of order" } }
+        for s in 0..sales.len() { r.sold[s] += sales[s] }
+        r.settled = t + 1
+        r.stock = state.on_hand().to_vec()
+    }
+}
+
+/// Two series and a lead time of 1. Four of the 5 periods order.
+priv fn refilled(broken_step: Option<u64>, broken_record: Option<u64>) -> calibre.RolloutResult fails { calibre.Invalid } {
+    let state = calibre.InventoryState.new([5.0, 1.0], [2.0, 3.0])?
+    let demand: Vec<f32> = [3.0, 10.0, 4.0, 1.0, 2.0, 9.0, 0.0, 5.0, 5.0, 1.0]
+    let refill = Refill { sold: [0.0, 0.0], settled: 0, stock: state.on_hand().to_vec(), broken_step, broken_record }
+    roll_on(state, mut refill, demand, COSTS)?
+}
+
+test "a stepper with a state orders from the sales of the settled periods" {
+    let result = refilled(.None, .None)?
+    assert result.sales == [3.0, 4.0, 3.0, 1.0, 2.0, 4.0, 0.0, 4.0, 4.0, 1.0]
+    // The sum of the sales before each period, which is less than the demand after a stockout.
+    assert result.orders == [0.0, 3.0, 7.0, 10.0, 0.0, 0.0, 4.0, 4.0, 8.0, 0.0]
+}
+
+test "a failure of a stepper comes out of the rollout" {
+    assert (try refilled(.Some(2), .None)).err() == .Some(calibre.Invalid { reason: "no order in 2" })
+    assert (try refilled(.None, .Some(2))).err() == .Some(calibre.Invalid { reason: "no sales in 2" })
+    // The last period settles, but it does not order.
+    assert (try refilled(.Some(4), .None)).is_ok()
+    assert (try refilled(.None, .Some(4))).err() == .Some(calibre.Invalid { reason: "no sales in 4" })
+}
+
+/// True when `rollout` takes these orders and this number of capped flags in each period.
+priv fn takes(orders: [f32], flags: u64) -> bool fails { calibre.Invalid } {
+    let same = Same { orders: orders.to_vec(), capped: Vec.filled<bool>(flags, false), placed: 1, lead_time: 1 }
+    (try roll_on(calibre.InventoryState.new([5.0, 1.0], [2.0, 3.0])?, mut same, [1.0, 1.0], COSTS)).is_ok()
+}
+
+test "a rollout refuses the orders of a stepper that are not finite units of each series" {
+    assert takes([0.0, 1.0], 2)?
+    for x in [-1.0f32, std.f32.NAN, std.f32.INFINITY] { assert !takes([0.0, x], 2)? }
+    assert !takes([1.0], 2)?
+    assert !takes([1.0, 1.0, 1.0], 2)?
+    // A flag for each order, or none.
+    assert takes([0.0, 1.0], 0)?
+    for flags in [1u64, 3] { assert !takes([0.0, 0.0], flags)? }
+}
+
+/// Orders of 0, with this review.
+@derive(Copy)
+priv struct Idle { review: u64 }
+
+impl calibre.OrderStepper for Idle {
+    fn lead_time(s: Self) -> u64 { 0 }
+
+    fn review(s: Self) -> u64 { s.review }
+
+    fn decisions(s: Self) -> std.Range { 4..4 + 2 * s.review }
+
+    fn step(mut s: Self, t: u64, state: calibre.InventoryState) -> calibre.OrderResult fails { calibre.Invalid } { calibre.OrderResult { orders: [0.0] } }
+}
+
+test "nobody orders every 0 periods" {
+    provide { std.tasks.PoolTasks } {
+        let state = calibre.InventoryState.new([5.0])?
+        let (every, never) = (Idle { review: 2 }, Idle { review: 0 })
+        assert roll_on(state, mut every, [1.0, 1.0, 1.0], COSTS)?.decisions == 2
+        assert (try roll_on(state, mut never, [1.0, 1.0, 1.0], COSTS)).is_err()
+        let (forecasts, bounds) = even_plan(1, 3)?
+        assert (try calibre.PolicyStepper.new(calibre.OrderUpTo { lead_time: 1, review: 0 }, forecasts, bounds, 0..3)).is_err()
+    }
+}

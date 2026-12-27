@@ -1,0 +1,130 @@
+namespace tests.combine
+
+/// One model per value: it always forecasts this value, for the two series of `pair`, one step and the origins 0 to 39.
+priv fn constants(values: [f32]) -> Vec<calibre.Forecasts> fails { calibre.Invalid } {
+    [tests.data.numbered(Vec.filled<f32>(2 * 40, value), 2, 1, [o for o in 0..40u64])? for value in values]
+}
+
+/// The combiners that choose again at each origin.
+priv fn online(models: [calibre.Forecasts], truth: calibre.Panel, strata: [u32]) -> Vec<calibre.Forecasts> needs { std.tasks.Tasks } fails { calibre.Invalid } {
+    [
+        calibre.combine(models, calibre.BestPerStratum {}, truth, strata)?,
+        calibre.combine(models, calibre.BestPerStratum { window: 3, loss: .Rmse }, truth, strata)?,
+        calibre.combine(models, calibre.ExpWeights { loss: .Rmse }, truth, strata)?,
+        calibre.combine(models, calibre.ExpWeights { window: 3, max_weight: 0.8 }, truth, strata)?,
+    ]
+}
+
+test "the choice of a combiner at an origin never reads a later sale" {
+    provide { std.tasks.PoolTasks } {
+        // After the cut, the sales of the second series are closest to the last model.
+        let models: Vec<calibre.Forecasts> = [tests.data.numbered(Vec.filled<f32>(2 * 4 * 31, value), 2, 4, [o for o in 5..36u64])? for value in [2.0f32, 6.0, 12.0]]
+        let origins = models[0].origins().to_vec()
+        let n = origins.len()
+        let whole = tests.conformal.pair(40)?
+        for strata in [[0u32, 1u32], [0u32, 0u32]] {
+            let before = online(models, whole, strata)?
+            for m in 0..before.len() {
+                let reacts: Vec<bool> = [false, false]
+                for cut in 12..=30u64 {
+                    let after = online(models, tests.conformal.pair(cut)?, strata)?
+                    for s in 0..2u64 {
+                        for i in 0..4 * n {
+                            let same = tests.data.block_of(before[m], s)[i] == tests.data.block_of(after[m], s)[i]
+                            if origins[i % n] <= cut { assert same } else if !same { reacts[s] = true }
+                        }
+                    }
+                }
+                // The first series never changes, so its choice moves only when it shares a stratum with the second.
+                assert reacts[1]
+                assert reacts[0] == (strata[1] == 0)
+            }
+        }
+    }
+}
+
+test "the frozen choice reads the sales up to the end of the validation, and none after" {
+    provide { std.tasks.PoolTasks } {
+        let models = constants([5.0, 9.0, 12.0])?
+        let whole = tests.conformal.pair(40)?
+        let set = calibre.FrozenBestPerStratum { validation_end: 20, window: 4 }
+        // In one stratum the first series prefers 5 and the second 9, so the scale of each series decides.
+        for strata in [[0u32, 0u32], [0u32, 1u32]] {
+            let before = calibre.combine(models, set, whole, strata)?
+            assert tests.data.block_of(before, 1)[0] == 9.0
+            assert before.points() == calibre.combine(models, set, tests.conformal.pair(20)?, strata)?.points()
+        }
+        // The only target is the period 20: its sale is 9, then 900.
+        let last = calibre.FrozenBestPerStratum { validation_end: 20, window: 1 }
+        assert tests.data.block_of(calibre.combine(models, last, whole, [0, 1])?, 1)[0] == 9.0
+        assert tests.data.block_of(calibre.combine(models, last, tests.conformal.pair(19)?, [0, 1])?, 1)[0] == 12.0
+    }
+}
+
+priv fn combines<C: calibre.Combiner>(models: [calibre.Forecasts], set: C, strata: [u32]) -> bool needs { std.tasks.Tasks } fails { calibre.Invalid } {
+    let truth = tests.conformal.pair(40)?
+    (try calibre.combine(models, set, truth, strata)).is_ok()
+}
+
+test "a combiner that chooses at each origin refuses settings outside their range" {
+    provide { std.tasks.PoolTasks } {
+        // One model needs no choice, and its settings count all the same.
+        for models in [constants([5.0])?, constants([5.0, 9.0])?] {
+            assert combines(models, calibre.BestPerStratum { window: 1 }, [0, 0])?
+            assert !combines(models, calibre.BestPerStratum { window: 0 }, [0, 0])?
+
+            let set = calibre.ExpWeights { eta: 0.0, window: 1 }
+            assert combines(models, set, [0, 0])?
+            assert combines(models, calibre.ExpWeights { max_weight: 1e-9, ..set }, [0, 0])?
+            let bad: Vec<calibre.ExpWeights> = [
+                calibre.ExpWeights { window: 0, ..set },
+                calibre.ExpWeights { eta: -1e-9, ..set },
+                calibre.ExpWeights { eta: std.f64.INFINITY, ..set },
+                calibre.ExpWeights { eta: std.f64.NAN, ..set },
+                calibre.ExpWeights { max_weight: 0.0, ..set },
+                calibre.ExpWeights { max_weight: 1.0 + 1e-9, ..set },
+                calibre.ExpWeights { max_weight: std.f64.NAN, ..set },
+            ]
+            for i in 0..bad.len() {
+                if combines(models, bad[i], [0, 0])? { std.test.fail_msg("the bad weights $i are accepted") }
+            }
+        }
+        let set = calibre.BestPerStratum { window: 1 }
+        assert !combines(constants([5.0, 9.0])?, set, [0])?
+        assert !combines([], set, [0, 0])?
+        // The second model has the size of the first one, with other steps, origins or series.
+        for (count, horizon, first) in [(2u64, 1u64, 0u64), (2u64, 2u64, 0u64), (2u64, 1u64, 1u64), (1u64, 2u64, 0u64)] {
+            let models = constants([5.0])?
+            let n = 80 / count / horizon
+            models.push(tests.data.numbered(Vec.filled<f32>(80, 9.0), count, horizon, [first + o for o in 0..n])?)
+            assert combines(models, set, [0, 0])? == (count == 2 && horizon == 1 && first == 0)
+        }
+        let one = calibre.Panel.complete(tests.conformal.named(1), Vec.filled<f32>(40, 1.0))?
+        assert (try calibre.combine(constants([5.0, 9.0])?, set, one, [0, 0])).is_err()
+    }
+}
+
+test "the frozen choice refuses a validation or eligible models that do not fit" {
+    provide { std.tasks.PoolTasks } {
+        let models = constants([5.0, 9.0])?
+        // The calendar has the periods 0 to 39, and the window ends one period before the last target.
+        for (validation_end, window, valid) in [(39u64, 1u64, true), (40u64, 1u64, false), (5u64, 5u64, true), (4u64, 5u64, false), (20u64, 0u64, false)] {
+            assert combines(models, calibre.FrozenBestPerStratum { validation_end, window }, [0, 0])? == valid
+        }
+        // One row per stratum and one flag per model. Each stratum needs a row with a model.
+        let tables: Vec<(Vec<bool>, bool)> = [
+            ([false, true], true),
+            ([], false),
+            ([false, false], false),
+            ([true], false),
+            ([true, true, false], false),
+            ([true, true, false, true], true),
+            ([true, true, false, false], false),
+        ]
+        for i in 0..tables.len() {
+            let set = calibre.FrozenBestPerStratum { validation_end: 20, window: 4, eligible: .Some(tables[i].0.clone()) }
+            if combines(models, set, [0, 0])? != tables[i].1 { std.test.fail_msg("the table $i of eligible models has the wrong answer") }
+        }
+        assert !combines(models, calibre.FrozenBestPerStratum { validation_end: 20, window: 4 }, [0])?
+    }
+}

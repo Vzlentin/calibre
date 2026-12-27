@@ -8,10 +8,10 @@ namespace tests.conformal
 pub fn named(n: u64) -> Vec<str> { ["s$i" for i in 0..n] }
 
 /// Series that all span the calendar.
-priv fn full(values: [f32], n: u64) -> calibre.Panel fails { calibre.Invalid } { calibre.Panel.complete(named(n), values.to_vec())? }
+pub fn full(values: [f32], n: u64) -> calibre.Panel fails { calibre.Invalid } { calibre.Panel.complete(named(n), values.to_vec())? }
 
 /// Two series over 40 periods. After the period `cut`, the second has other sales and other flags.
-priv fn pair(cut: u64) -> calibre.Panel fails { calibre.Invalid } { pair_values(cut)?.with_censored(pair_flags(cut))? }
+pub fn pair(cut: u64) -> calibre.Panel fails { calibre.Invalid } { pair_values(cut)?.with_censored(pair_flags(cut))? }
 
 /// `pair` without its flags.
 priv fn pair_values(cut: u64) -> calibre.Panel fails { calibre.Invalid } {
@@ -31,7 +31,7 @@ pub fn alike(count: u64, horizon: u64, origins: [u64]) -> calibre.Forecasts fail
 }
 
 /// Why a call refuses its input.
-priv fn why<T>(result: Result<T, calibre.Invalid>) -> str {
+pub fn why<T>(result: Result<T, calibre.Invalid>) -> str {
     match result {
         .Ok(_) => "no refusal"
         .Err(e) => e.reason.clone()

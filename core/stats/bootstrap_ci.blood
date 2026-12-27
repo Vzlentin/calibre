@@ -112,7 +112,7 @@ pub fn bootstrap_ci(values: [f32], periods: u64, options: BootstrapOptions, draw
     let BootstrapOptions { statistic, resample, baseline, n_boot, level } = options
     if periods == 0 || values.len() % periods != 0 { fail Invalid { reason: "the values need one value per series and period" } }
     if baseline is .Some(b) && b.values.len() != values.len() { fail Invalid { reason: "the baseline needs the shape of the values" } }
-    if n_boot == 0 { fail Invalid { reason: "a bootstrap needs a draw" } }
+    check_least("n_boot", n_boot, 1)?
     check_share("the level", level)?
     let timed = resample is .Time { .. }
     let (places, count) = unit_places(resample, values.len() / periods, periods)?

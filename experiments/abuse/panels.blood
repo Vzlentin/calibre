@@ -99,6 +99,12 @@ priv fn panel_read(name: str, d: Dial) -> str needs { std.sys.Stdio } fails { ca
             let last = p.last_periods(n)
             if last.len() == std.num.min(n, PERIODS) && last.all({ t => t < PERIODS }) { "" } else { "not the last periods of the calendar" }
         }
+        "Panel.only" => {
+            let kept = d.places("series", [0, 1], p.count() - 1)
+            let few = p.only(kept)?
+            let same = few.count() == kept.len() && [s for s in 0..few.count() if few.of(s) != p.of(kept[s]) || few.starts()[s] != p.starts()[kept[s]]].is_empty()
+            if same { panel_fault(few) } else { "not the histories of the series" }
+        }
         _ => {
             let from = d.count("from", 10, PERIODS)
             let to = d.count("to", 20, PERIODS)

@@ -1,5 +1,31 @@
 namespace calibre
 
+/// Nodes that sum these series, with the `bottoms` series first.
+priv fn tree(members: [Vec<u32>], bottoms: u64) -> Hierarchy {
+    let h = Hierarchy { nodes: named(members.len()), level: Vec.filled<u32>(members.len(), 0), indptr: [0], members: [], bottoms }
+    for sums in members {
+        h.members.append_copy(sums)
+        h.indptr.push(h.members.len())
+    }
+    h
+}
+
+/// One-step errors of `nodes` nodes, at the origins from 0.
+priv fn one_step(errors: [f32], nodes: u64) -> FitErrors fails { Invalid } {
+    FitErrors.new(named(nodes), errors.to_vec(), 1, [o for o in 0..errors.len() / nodes])?
+}
+
+/// True when both have the same shape, and values within 1e-6 of the largest one.
+priv fn close(x: Forecasts, y: Forecasts) -> bool {
+    if x.count != y.count || x.horizon != y.horizon || x.origins != y.origins || x.points.len() != y.points.len() { return false }
+    let largest: f32 = 0.0
+    for v in y.points { largest = std.f32.max(largest, std.f32.abs(v)) }
+    for i in 0..y.points.len() {
+        if !(std.f32.abs(x.points[i] - y.points[i]) <= 1e-6 * largest) { return false }
+    }
+    true
+}
+
 /// 260 series in 130 pairs that cross 130 other pairs, and their total: more aggregates than two tiles hold.
 priv fn rings() -> Hierarchy {
     let n: u64 = 260
@@ -173,35 +199,16 @@ test "a projection returns the coherent part of its forecasts, over several tile
     }
 }
 
-test "bottom-up loses a missing error for the nodes above it, and a projection for every node" {
+test "equal variances of any size give the same forecasts, also for the rows in the tiles" {
     provide { std.tasks.PoolTasks } {
-        let h = tree([[0], [1], [2], [0, 1], [0, 1, 2]], 3)
-        let none = std.f32.NAN
-        let e = FitErrors { series: named(5), errors: [1.0, none, 2.0, 5.0, 4.0, 6.0, 3.0, 7.0, 7.0, 11.0], count: 5, horizon: 1, origins: [4, 5] }
-        let summed = fit_reconciler(BottomUp {}, h)?.reconcile_errors(e)?
-        for (node, known) in [(0u64, false), (1u64, true), (2u64, true), (3u64, false), (4u64, false)] {
-            assert summed.errors[node * 2].is_finite()
-            assert summed.errors[node * 2 + 1].is_finite() == known
-        }
-        let projected = fit_reconciler(Ols {}, h)?.reconcile_errors(e)?
-        assert projected.origins == [4, 5]
-        // The first column is coherent.
-        for node in 0..5u64 {
-            assert std.f32.abs(projected.errors[node * 2] - e.errors[node * 2]) < 1e-5
-            assert projected.errors[node * 2 + 1].is_nan()
-        }
-        let short = FitErrors { series: named(2), errors: [1.0, 2.0], count: 2, horizon: 1, origins: [4] }
-        assert (try fit_reconciler(BottomUp {}, h)?.reconcile_errors(short)).is_err()
-        assert (try fit_reconciler(Ols {}, h)?.reconcile_errors(short)).is_err()
-    }
-}
-
-test "bottom-up takes the series or the nodes, and nothing else" {
-    provide { std.tasks.PoolTasks } {
-        let h = tree([[0], [1], [0, 1]], 2)
-        for (count, valid) in [(1u64, false), (2u64, true), (3u64, true), (4u64, false)] {
-            let f = Forecasts { series: named(count), points: Vec.filled<f32>(count, 2.0), count, horizon: 1, origins: [0] }
-            assert (try reconcile(f, BottomUp {}, h)).is_ok() == valid
+        let h = knot(700)
+        let count = h.count()
+        let f = Forecasts { series: named(h.count()), points: [((i * 37) % 101).to_f32() for i in 0..count * 3], count, horizon: 3, origins: [0] }
+        let expected = reconcile(f, Ols {}, h)?
+        for variance in [1e-16f64, 1e16] {
+            let found = factored(h, diagonal_covariance(Vec.filled<f64>(count, variance)))?
+            assert !found.factor.rest.upper.rows.is_empty()
+            assert close(Forecasts { points: project(h, found, f.points, 3), ..f.clone() }, expected)
         }
     }
 }

@@ -1,0 +1,89 @@
+namespace tests.data
+
+/// `s0` has the periods 0 to 2, and `s1` the periods 1 to 4, on a calendar of 5.
+priv fn uneven() -> calibre.Panel fails { calibre.Invalid } { calibre.Panel.new(tests.conformal.named(2), 5, [1.0, 2.0, 3.0, 10.0, 20.0, 30.0, 40.0], [0, 3, 7], [0, 1])? }
+
+test "a complete panel is the one that Panel.new makes of full series" {
+    let values: Vec<f32> = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]
+    let short = calibre.Panel.complete(tests.conformal.named(2), values.clone())?
+    let long = calibre.Panel.new(tests.conformal.named(2), 3, values.clone(), [0, 3, 6], [0, 0])?
+    assert short.series() == long.series() && short.periods() == long.periods() && short.data() == long.data()
+    assert short.of(1) == long.of(1) && short.starts() == long.starts() && short.censored().is_none() && long.censored().is_none()
+}
+
+test "a complete panel refuses a series without a value in every period" {
+    let five: Vec<f32> = [1.0, 2.0, 3.0, 4.0, 5.0]
+    assert (try calibre.Panel.complete(tests.conformal.named(5), five.clone())).is_ok()
+    assert (try calibre.Panel.complete(tests.conformal.named(2), five.clone())).is_err()
+    assert (try calibre.Panel.complete(tests.conformal.named(6), five.clone())).is_err()
+    assert (try calibre.Panel.complete([], five.clone())).is_err()
+    assert (try calibre.Panel.complete(tests.conformal.named(2), [])).is_err()
+    // The rules of `Panel.new` hold too.
+    assert (try calibre.Panel.complete(["a", "a"], [1.0, 2.0])).is_err()
+    assert (try calibre.Panel.complete(tests.conformal.named(2), [1.0, std.f32.NAN])).is_err()
+}
+
+test "the values of a range are NaN outside the history of a series" {
+    let p = uneven()?
+    let some = p.values(1..4)?
+    assert some.len() == 6
+    assert some.view_of()[0..2].eq([2.0f32, 3.0]) && some[2].is_nan()
+    assert some.view_of()[3..6].eq([10.0f32, 20.0, 30.0])
+    let first = p.values(0..1)?
+    assert first.len() == 2 && first[0] == 1.0 && first[1].is_nan()
+    let last = p.values(4..5)?
+    assert last.len() == 2 && last[0].is_nan() && last[1] == 40.0
+    assert p.values(2..2)?.is_empty()
+    // The calendar stops at the period 4.
+    assert (try p.values(4..6)).is_err() && (try p.values(0..std.u64.MAX)).is_err()
+}
+
+test "the history of one series starts at its first period" {
+    let p = uneven()?
+    assert p.of(0) == [1.0, 2.0, 3.0] && p.of(1) == [10.0, 20.0, 30.0, 40.0]
+    let all = p.values(0..5)?
+    for s in 0..2u64 {
+        for i in 0..p.of(s).len() { assert p.of(s)[i] == all[s * 5 + p.starts()[s] + i] }
+    }
+}
+
+test "the last periods are all of them when the panel has fewer" {
+    let p = uneven()?
+    assert p.last_periods(2) == [3, 4]
+    assert p.last_periods(5) == [0, 1, 2, 3, 4]
+    assert p.last_periods(6) == [0, 1, 2, 3, 4]
+    assert p.last_periods(0).is_empty()
+}
+
+test "the flags of the censored values keep the panel, and need one per value" {
+    let flags: Vec<bool> = [false, true, false, false, false, false, true]
+    let p = uneven()?.with_censored(flags.clone())?
+    assert p.censored() == .Some(flags.view_of())
+    assert p.data() == uneven()?.data() && p.starts() == [0, 1] && p.periods() == 5
+    for size in [0u64, 6, 8] { assert (try uneven()?.with_censored(Vec.filled<bool>(size, true))).is_err() }
+}
+
+test "bad input is refused at the door" {
+    assert (try calibre.Panel.new(["a"], 2, [1.0, 2.0], [0, 2], [0])).is_ok()
+    assert (try calibre.Panel.new(["a", "a"], 2, [1.0, 2.0], [0, 1, 2], [0, 0])).is_err()
+    assert (try calibre.Panel.new(["a"], 1, [std.f32.NAN], [0, 1], [0])).is_err()
+    assert (try calibre.Panel.new(["a"], 2, [1.0, 2.0], [0, 2], [1])).is_err()
+    assert (try calibre.Panel.new([], 2, [], [0], [])).is_err()
+    assert (try calibre.Panel.new(["a"], 2, [1.0, 2.0], [0, 2, 2], [0])).is_err()
+    assert (try calibre.Panel.new(["a"], 2, [1.0, 2.0], [1, 2], [0])).is_err()
+    assert (try calibre.Panel.new(["a"], 2, [1.0, 2.0], [0, 1], [0])).is_err()
+    assert (try calibre.Panel.new(["a"], 2, [1.0, 2.0], [0, 2], [0, 0])).is_err()
+}
+
+test "some series keep their history, their start, their flags and the calendar, in the order of their positions" {
+    let flags: Vec<bool> = [false, true, false, true, false, false, false]
+    let turned = uneven()?.with_censored(flags.clone())?.only([1, 0])?
+    assert turned.series() == ["s1", "s0"] && turned.starts() == [1, 0] && turned.periods() == 5
+    assert turned.of(0) == [10.0, 20.0, 30.0, 40.0] && turned.of(1) == [1.0, 2.0, 3.0]
+    assert turned.censored() == .Some([true, false, false, false, false, true, false])
+    let late = uneven()?.only([1])?
+    assert late.series() == ["s1"] && late.data() == [10.0, 20.0, 30.0, 40.0] && late.censored().is_none()
+    assert tests.conformal.why(try uneven()?.only([])) == "there is no series to keep: give at least one position"
+    assert tests.conformal.why(try uneven()?.only([0, 2])) == "there is no series 2 among the 2 series: the positions start at 0"
+    assert tests.conformal.why(try uneven()?.only([1, 0, 1])) == "the series 1 comes twice: give each position once"
+}

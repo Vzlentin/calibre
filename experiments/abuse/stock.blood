@@ -107,9 +107,8 @@ priv fn sight_of(d: Dial, target: calibre.Target) -> Sight needs { std.sys.Stdio
     Sight { forecasts: move f, bounds: move b }
 }
 
-/// The stepper of a policy, on bounds for its target.
-priv fn stepper_of<P: calibre.Policy>(d: Dial, move policy: P) -> calibre.PolicyStepper<P> needs { std.sys.Stdio, std.tasks.Tasks } fails { calibre.Invalid } {
-    let Sight { forecasts: f, bounds: b } = sight_of(d, policy.target())?
+/// The stepper of a policy, on what it reads.
+priv fn stepper_of<P: calibre.Policy>(d: Dial, move policy: P, sight: Sight) -> calibre.PolicyStepper<P> needs { std.sys.Stdio } fails { calibre.Invalid } {
     let decisions = match d.turn("decisions", ["none", "reversed", "earlier", "past", "1e9", "max"]) {
         "none" => FIRST_ORDER..FIRST_ORDER
         "reversed" => 31..25
@@ -119,7 +118,7 @@ priv fn stepper_of<P: calibre.Policy>(d: Dial, move policy: P) -> calibre.Policy
         "max" => 0..std.u64.MAX
         _ => FIRST_ORDER..31
     }
-    calibre.PolicyStepper.new(move policy, f, b, decisions)?
+    calibre.PolicyStepper.new(move policy, sight.forecasts, sight.bounds, decisions)?
 }
 
 priv fn policies(name: str, d: Dial) -> str needs { std.sys.Stdio, std.tasks.Tasks } fails { calibre.Invalid } {
@@ -130,13 +129,18 @@ priv fn policies(name: str, d: Dial) -> str needs { std.sys.Stdio, std.tasks.Tas
     }
     if name == "Outlook.step" {
         let policy = Reading { node: d.position("node", 3), h: d.count("h", 1, STEPS) }
-        let orders = stepper_of(d, policy)?
+        let sight = sight_of(d, policy.target())?
+        let orders = stepper_of(d, policy, sight)?
         return result_fault(calibre.rollout(calibre.InventoryState.new([5.0, 3.0, 8.0])?, mut orders, sales_after(FIRST_ORDER, [1.0, 1.0, 1.0])?, calibre.UnitCosts { holding: 0.2, shortage: 1.0 })?)
     }
     if d.choose("policy", ["OrderUpTo", "ProjectedOrderUpTo"]) == "OrderUpTo" {
-        let _ = stepper_of(d, plain_order(settings_of(d)))?
+        let policy = plain_order(settings_of(d))
+        let sight = sight_of(d, policy.target())?
+        let _ = stepper_of(d, move policy, sight)?
     } else {
-        let _ = stepper_of(d, projected_order(settings_of(d)))?
+        let policy = projected_order(settings_of(d))
+        let sight = sight_of(d, policy.target())?
+        let _ = stepper_of(d, move policy, sight)?
     }
     ""
 }
@@ -163,11 +167,15 @@ priv fn rolled(name: str, d: Dial) -> str needs { std.sys.Stdio, std.tasks.Tasks
             calibre.rollout(state, mut orders, sales, costs)?
         }
         "OrderUpTo" => {
-            let orders = stepper_of(d, plain_order(settings_of(d)))?
+            let policy = plain_order(settings_of(d))
+            let sight = sight_of(d, policy.target())?
+            let orders = stepper_of(d, move policy, sight)?
             calibre.rollout(state, mut orders, sales, costs)?
         }
         _ => {
-            let orders = stepper_of(d, projected_order(settings_of(d)))?
+            let policy = projected_order(settings_of(d))
+            let sight = sight_of(d, policy.target())?
+            let orders = stepper_of(d, move policy, sight)?
             calibre.rollout(state, mut orders, sales, costs)?
         }
     }
@@ -176,6 +184,7 @@ priv fn rolled(name: str, d: Dial) -> str needs { std.sys.Stdio, std.tasks.Tasks
         "RolloutResult.total_holding_cost" => r.total_holding_cost()
         "RolloutResult.total_shortage_cost" => r.total_shortage_cost()
         "RolloutResult.cost_from" => r.cost_from(d.count("start", 2, 6))
+        "RolloutResult.cost_by_series" => r.cost_by_series(d.count("start", 2, 6)).fold(0.0) { sum, cost => sum + cost }
         _ => r.total_cost()
     }
     let why = result_fault(r)

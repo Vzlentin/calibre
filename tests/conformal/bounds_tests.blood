@@ -171,7 +171,7 @@ priv fn cell_bits(b: calibre.Bounds) -> Vec<u32> {
 }
 
 /// True when both have the same series, steps, origins and quantiles, and the same bits.
-priv fn alike_forecasts(a: calibre.Forecasts, b: calibre.Forecasts) -> bool {
+pub fn alike_forecasts(a: calibre.Forecasts, b: calibre.Forecasts) -> bool {
     a.series() == b.series() && a.horizon() == b.horizon() && a.origins() == b.origins() && a.quantiles() == b.quantiles() && bits_of(a.points()) == bits_of(b.points())
 }
 
