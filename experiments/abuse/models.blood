@@ -89,7 +89,10 @@ priv fn days_of(d: Dial, count: u64) -> Vec<i64> needs { std.sys.Stdio } {
 
 /// The dates and the covariates of `series` series over 44 days: the usual periods, and 4 more.
 priv fn calendar_of(d: Dial, series: u64) -> calibre.Calendar needs { std.sys.Stdio } {
-    calibre.Calendar.new(days_of(d, PERIODS + STEPS)).with_covariates(d.reals("covariates", sales(d, 2 * series * (PERIODS + STEPS))))
+    let calendar = calibre.Calendar.new(days_of(d, PERIODS + STEPS))
+    let values = d.reals("covariates", sales(d, series * (PERIODS + STEPS)))
+    if values.is_empty() { return calendar }
+    calendar.with_covariates([.PerNodeAndPeriod { name: "price", values: move values }, .PerNode { name: "size", values: sales(d, series) }, .PerPeriod { name: "holiday", values: sales(d, PERIODS + STEPS) }])
 }
 
 /// The last day of the year 9999.
@@ -100,16 +103,24 @@ priv fn calendar_tried(name: str, d: Dial) -> str needs { std.sys.Stdio, std.tas
     let days = days_of(d, PERIODS + STEPS)
     let calendar = calibre.Calendar.new(days.clone())
     let covariates: Vec<f32> = []
+    let needed: u64 = 0
     if name == "Calendar.with_covariates" {
-        covariates = d.reals("covariates", sales(d, 6 * (PERIODS + STEPS)))
-        calendar = calibre.Calendar.with_covariates(move calendar, covariates.clone())
+        let kind = d.choose("kind", ["PerNodeAndPeriod", "PerNode", "PerPeriod"])
+        needed = match kind { "PerNode" => 3, "PerPeriod" => PERIODS + STEPS, _ => 3 * (PERIODS + STEPS) }
+        covariates = d.reals("covariates", sales(d, needed))
+        let one: calibre.Covariate = match kind {
+            "PerNode" => .PerNode { name: "x", values: covariates.clone() }
+            "PerPeriod" => .PerPeriod { name: "x", values: covariates.clone() }
+            _ => .PerNodeAndPeriod { name: "x", values: covariates.clone() }
+        }
+        calendar = calibre.Calendar.with_covariates(move calendar, [move one])
     }
     let g = calibre.GlobalForecaster { calendar: move calendar, features: calibre.Features { lags: [1], dates: [.Week, .Year] } }
     let out = g.forecast_with<f32>(plain_panel(d)?, usual_origins(), STEPS, 1, { _, y => .Ok([y[0]]) }, { level, x => .Ok(Vec.filled<f32>(x.rows(), level)) })?
     if !increasing<i64>(days) { return "dates that are not in strict order are taken" }
     if days[days.len() - 1] > LAST_DAY { return "a date after the year 9999 is taken" }
     if !all_finite(covariates) { return "a covariate that is not finite is taken" }
-    if covariates.len() % (3 * days.len()) != 0 { return "a covariate without a value for each series and day is taken" }
+    if covariates.len() != needed { return "a covariate with too few or too many values is taken" }
     if all_finite(out[0].points()) { "" } else { "a series has no forecast" }
 }
 

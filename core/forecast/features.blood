@@ -50,9 +50,9 @@ priv fn check_lag(lag: u64, most: u64) fails { Invalid } {
     if lag > most { fail Invalid { reason: "the lag $lag is too large: lower it" } }
 }
 
-/// The features in the order of the columns, in words. `covariates` come first.
-priv fn feature_names(f: Features, covariates: u64) -> Vec<str> {
-    let names: Vec<str> = ["a covariate" for _ in 0..covariates]
+/// The features in the order of the columns, in words. The covariates come first.
+priv fn feature_names(f: Features, calendar: Calendar) -> Vec<str> {
+    let names: Vec<str> = ["the covariate ${k.name}" for k in calendar.known]
     for lag in f.lags { names.push("the lag $lag") }
     for mean in f.means {
         names.push(match mean {
@@ -66,8 +66,8 @@ priv fn feature_names(f: Features, covariates: u64) -> Vec<str> {
 
 @derive(Copy)
 priv enum Column {
-    /// The covariate that starts at `from` in those of the calendar.
-    Covariate { from: u64 },
+    /// `at` counts the covariates of the calendar.
+    Covariate { at: u64 },
     Lag { lag: u64 },
     Rolling { lag: u64, window: u64 },
     /// `at` counts the expanding means.
@@ -94,9 +94,8 @@ priv struct Layout {
     reach: u64
 }
 
-priv fn layout_of(f: Features, calendar: Calendar, series: u64) -> Layout {
-    let size = series * calendar.days.len()
-    let columns = [Column.Covariate { from: k * size } for k in 0..calendar.covariates.len() / size]
+priv fn layout_of(f: Features, calendar: Calendar) -> Layout {
+    let columns = [Column.Covariate { at: k } for k in 0..calendar.known.len()]
     for lag in f.lags { columns.push(.Lag { lag }) }
     let expanding: u64 = 0
     for mean in f.means {
@@ -243,7 +242,7 @@ impl Columns for TrainingRows {
                 let n = std.num.min(length(w) - before, out.len() - at)
                 let day = t.panel.starts[w.s] + w.from + before
                 match column {
-                    .Covariate { from } => { let _ = std.slice.copy_from(mut out[at..at + n], covariate_row(t.calendar, from, w.s)[day..day + n]) }
+                    .Covariate { at: k } => copy_periods(t.calendar.known[k], w.s, day, mut out[at..at + n])
                     .Date { at: d } => { let _ = std.slice.copy_from(mut out[at..at + n], t.layout.dates.view_of()[d * periods + day..d * periods + day + n]) }
                     .Lag { .. } | .Rolling { .. } | .Expanding { .. } => {
                         let x = if t.scaled.is_empty() { observed(w, t.panel) } else { t.scaled.view_of()[t.places[i]..t.places[i] + length(w)] }
@@ -317,10 +316,10 @@ priv fn advance_sums(r: Recent, l: Layout, h: u64, mut sums: [f64]) {
 priv fn step_column(r: Recent, l: Layout, calendar: Calendar, c: Column, h: u64, period: u64, sums: [f64], mut out: [f32]) {
     let n = out.len()
     match c {
-        .Covariate { from } => {
-            let days = calendar.days.len()
-            let known = calendar.covariates.view_of()[from..]
-            for i in 0..n { out[i] = known[r.spans[i].s * days + period] }
+        .Covariate { at } => {
+            let (values, node_step) = (calendar.known[at].values.view_of(), calendar.known[at].node_step)
+            let from = period * calendar.known[at].period_step
+            for i in 0..n { out[i] = values[r.spans[i].s * node_step + from] }
         }
         .Date { at } => std.slice.fill(mut out, l.dates[at * calendar.days.len() + period])
         .Lag { lag } => { let _ = std.slice.copy_from(mut out, targets_at(r, l, h, lag)) }

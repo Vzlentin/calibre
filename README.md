@@ -174,7 +174,7 @@ The other steps of the pipeline have a contract too:
 | Folder | What is in it |
 |---|---|
 | [`core/data`](core/data) | `Panel` with series of different lengths, `Hierarchy` from attributes, `Forecasts` and how to save them |
-| [`core/forecast`](core/forecast) | `forecast` with `SeasonalNaive`, `WindowAverage`, `Ar1` and `SeasonalArima`, which is ARIMA(1,0,1)(0,1,0) with a constant. `BootstrapEnsemble`. `GlobalForecaster` trains any regressor on lags, means, dates, covariates and scaled series, with refits and pools. `Booster` has boosted trees for the squared, Poisson, Tweedie and quantile loss |
+| [`core/forecast`](core/forecast) | `forecast` with `SeasonalNaive`, `WindowAverage`, `Ar1` and `SeasonalArima`, which is ARIMA(1,0,1)(0,1,0) with a constant. `BootstrapEnsemble`. `GlobalForecaster` trains any regressor on lags, means, dates, scaled series and covariates, which are per node, per period or both, with refits and pools. `Booster` has boosted trees for the squared, Poisson, Tweedie and quantile loss |
 | [`core/combine`](core/combine) | `combine` with `BestPerStratum`, `FrozenBestPerStratum` and `ExpWeights` |
 | [`core/reconcile`](core/reconcile) | `reconcile` with `BottomUp`, `Ols`, `WlsStruct`, `WlsVar` and `MinTShrink`, for forecasts and their errors |
 | [`core/conformal`](core/conformal) | `replay` with `RollingSplit`, `NexCp`, `EnbPi`, `Spci`, `Aci`, `DtAci`, `ConformalPid`, `QuantileTracker`, `RiskControl`, `OnlineRiskControl` and `Bci`, on steps or spans of steps. Scores for points and quantiles. A `Law` for pools of nodes and for sales that a stockout cut short. `CalibratorStepper` gives the thresholds one origin at a time |

@@ -38,7 +38,10 @@ priv fn run_trees(s: Trees) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
     for i in 0..starts.len() { indptr.push(indptr[i] + s.periods - starts[i]) }
     let names = ["$i" for i in 0..starts.len()]
     let panel = calibre.Panel.new(move names, s.periods, read_reals(std.path.join(s.base, "values.f32"))?, move indptr, move starts)?
-    let calendar = calibre.Calendar.new(s.days.clone()).with_covariates(read_reals(std.path.join(s.base, "covariates.f32"))?)
+    let known = read_reals(std.path.join(s.base, "covariates.f32"))?
+    let size = panel.count() * s.days.len()
+    let covariates: Vec<calibre.Covariate> = [.PerNodeAndPeriod { name: "x$k", values: known.view_of()[k * size..(k + 1) * size].to_vec() } for k in 0..known.len() / size]
+    let calendar = calibre.Calendar.new(s.days.clone()).with_covariates(move covariates)
     lap("load", start)?
 
     let model = calibre.GlobalForecaster {

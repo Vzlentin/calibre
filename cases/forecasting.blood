@@ -98,7 +98,7 @@ priv fn panel_case(mut w: Words, mut out: std.bytes.Bytes) needs { std.tasks.Tas
         means.push(if windows[i] == 0 { .Expanding(lag) } else { .Rolling { lag, window: windows[i] } })
     }
     let dates = [date_feature(index)? for index in w.counts()]
-    let covariates = w.reals()
+    let covariates = w.covariates(n * days.len())
     let scaled = w.count() == 1
     let drop_missing = w.count() == 1
     let counts = w.count() == 1

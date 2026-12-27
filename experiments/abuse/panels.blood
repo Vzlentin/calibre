@@ -207,6 +207,25 @@ priv fn tree_read(name: str, d: Dial) -> str needs { std.sys.Stdio, std.tasks.Ta
     }
 }
 
+priv fn tree_covariates(d: Dial) -> str needs { std.sys.Stdio } fails { calibre.Invalid } {
+    let h = tree_of(d, usual_names())?
+    let attributes = attributes_of(3)
+    match d.turn("attributes", ["none", "short", "long", "blank"]) {
+        "none" => attributes.clear()
+        "short" => { let _ = attributes[0].values.try_pop() }
+        "long" => attributes[0].values.push("y")
+        "blank" => attributes[0].values = ["", "", "y"]
+        _ => {}
+    }
+    let covariates = h.covariates(attributes)?
+    if covariates.len() != attributes.len() { return "not a covariate for each attribute" }
+    for one in covariates {
+        let .PerNode { values, .. } = one else { return "an attribute changes with the period" }
+        if values.len() != h.count() || !all_finite(values) { return "not a finite value for each node" }
+    }
+    ""
+}
+
 priv fn aggregated(d: Dial) -> str needs { std.sys.Stdio, std.tasks.Tasks } fails { calibre.Invalid } {
     if d.turn("calendar", ["seconds"]) == "seconds" {
         // One period per second since 1970, for sales of one day in 2023.

@@ -15,8 +15,8 @@ priv fn put_tables(mut w: cases.Words, mut out: std.bytes.Bytes) needs { std.tas
     let lengths = w.counts()
     let data = w.reals()
     let origins = w.counts()
-    let covariates = w.reals()
     let n = starts.len()
+    let covariates = w.covariates(n * days.len())
     let indptr: Vec<u64> = [0]
     for s in 0..n { indptr.push(indptr[s] + lengths[s]) }
     let panel = calibre.Panel.new(["s$s" for s in 0..n], days.len() - 1, move data, move indptr, move starts)?

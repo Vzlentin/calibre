@@ -101,7 +101,7 @@ test "forecast and forecast_with give the same bits for a booster" {
         let origins: Vec<u64> = [5, 24, 26, 28, 30, 33]
         let price = [(i % 40 / 9 + i / 40 % 6).to_f32() for i in 0..1100 * 40u64]
         let plain = GlobalForecaster {
-            calendar: Calendar.new([d for d in 0..40i64]).with_covariates(move price)
+            calendar: Calendar.new([d for d in 0..40i64]).with_covariates([.PerNodeAndPeriod { name: "price", values: move price }])
             features: Features { lags: [1, 7], means: [.Rolling { lag: 1, window: 4 }, .Rolling { lag: 2, window: 7 }, .Expanding { lag: 1 }], dates: [.DayOfWeek] }
             refit_every: 2
         }
@@ -126,6 +126,74 @@ test "forecast and forecast_with give the same bits for a booster" {
     }
 }
 
+/// The bits of the forecasts of a booster on `late_starts` with these covariates: those of `forecast`, of `forecast_with`, and of
+/// a fit that is kept.
+priv fn bits_with(move covariates: Vec<Covariate>, scaled: bool) -> Vec<u32> needs { std.tasks.Tasks } fails { Invalid } {
+    let p = late_starts()?
+    let g = GlobalForecaster { calendar: Calendar.new([d for d in 0..40i64]).with_covariates(move covariates), features: Features { lags: [1, 7], scaled }, refit_every: 2 }
+    let b = Booster { trees: 6, leaves: 12, min_leaf: 5, row_share: 0.7, column_share: 0.8, seed: 4 }
+    let origins: Vec<u64> = [5, 24, 28, 33]
+    let bits = [v.to_bits() for v in g.forecast(p, b, origins, 6)?.points]
+    for f in g.forecast_with<Boosted>(p, origins, 6, 1, { x, y => try { [b.fit(x, y)?] } }, { trees, x => try trees.predict(x) })? { for v in f.points { bits.push(v.to_bits()) } }
+    let kept = g.fit_with<Boosted>(p, 24, 1, { x, y => try { [b.fit(x, y)?] } })?
+    for f in g.predict_with(kept, p, [24, 30], 6, { trees, x => try trees.predict(x) })? { for v in f.points { bits.push(v.to_bits()) } }
+    bits
+}
+
+test "a covariate with one value per node or per period gives the bits of its full table" {
+    provide { std.tasks.PoolTasks } {
+        let size = [(s * 7 % 5).to_f32() for s in 0..1100u64]
+        let holiday = [(t * 3 % 4).to_f32() for t in 0..40u64]
+        let price = [(i % 40 / 9 + i / 40 % 6).to_f32() for i in 0..1100 * 40u64]
+        for scaled in [false, true] {
+            let short = bits_with([.PerNode { name: "size", values: size.clone() }, .PerNodeAndPeriod { name: "price", values: price.clone() }, .PerPeriod { name: "holiday", values: holiday.clone() }], scaled)?
+            let full = bits_with([
+                .PerNodeAndPeriod { name: "size", values: [size[i / 40] for i in 0..1100 * 40u64] }
+                .PerNodeAndPeriod { name: "price", values: price.clone() }
+                .PerNodeAndPeriod { name: "holiday", values: [holiday[i % 40] for i in 0..1100 * 40u64] }
+            ], scaled)?
+            assert short == full
+            // The trees read both.
+            assert short != bits_with([.PerNode { name: "size", values: Vec.filled<f32>(1100, 0.0) }, .PerNodeAndPeriod { name: "price", values: price.clone() }, .PerPeriod { name: "holiday", values: holiday.clone() }], scaled)?
+            assert short != bits_with([.PerNode { name: "size", values: size.clone() }, .PerNodeAndPeriod { name: "price", values: price.clone() }, .PerPeriod { name: "holiday", values: Vec.filled<f32>(40, 0.0) }], scaled)?
+        }
+    }
+}
+
+test "a second call of with_covariates keeps the covariates of the first one" {
+    provide { std.tasks.PoolTasks } {
+        let calendar = eight_days().with_covariates([.PerNode { name: "size", values: [10.0, 20.0] }]).with_covariates([.PerPeriod { name: "holiday", values: [t.to_f32() for t in 0..8u64] }])
+        let g = GlobalForecaster { calendar: move calendar, features: Features {} }
+        let p = Panel.complete(["a", "b"], Vec.filled<f32>(12, 1.0))?
+        // The forecast is the sum of the columns, for the periods 6 and 7.
+        let out = g.forecast_with<f32>(p, [5], 2, 1, { _, _ => .Ok([0.0]) }, { _, x =>
+            let sums = Vec.filled<f32>(x.rows(), 0.0)
+            for c in 0..x.columns() {
+                let column = x.column(c)
+                for i in 0..sums.len() { sums[i] += column[i] }
+            }
+            .Ok(move sums)
+        })?
+        assert out[0].points == [16.0, 17.0, 26.0, 27.0]
+    }
+}
+
+test "a group has the attribute that its series share, and -1 when they differ" {
+    let shop = Attribute { name: "shop", values: ["x", "x", "y"] }
+    let kind = Attribute { name: "kind", values: ["tea", "milk", "milk"] }
+    let tree = Hierarchy.from_attributes(["a", "b", "c"], [shop.clone(), kind.clone()])?
+    assert tree.nodes().to_vec() == ["a", "b", "c", "shop=x", "kind=milk", "total"]
+    let found: Vec<(str, Vec<f32>)> = []
+    for one in tree.covariates([move shop, move kind])? { if one is .PerNode { name, values } { found.push((name.clone(), values.clone())) } }
+    assert found.len() == 2
+    assert found[0].0 == "shop" && found[0].1 == [0.0, 0.0, 1.0, 0.0, -1.0, -1.0]
+    assert found[1].0 == "kind" && found[1].1 == [1.0, 0.0, 0.0, -1.0, 0.0, -1.0]
+    match try tree.covariates([Attribute { name: "size", values: ["1", "2"] }]) {
+        .Ok(_) => std.test.fail_msg("an attribute without a value for each series is taken")
+        .Err(e) => std.test.assert_eq("reason", e.reason, "the attribute size has 2 values and the hierarchy has 3 series: give one per series")
+    }
+}
+
 test "a forecast of a booster above float32 is refused with its series, origin and step" {
     provide { std.tasks.PoolTasks } {
         // The rate goes past the target, and only the scale of the series b makes that too large.
@@ -147,8 +215,7 @@ test "bad settings and calendars of a global model are refused at the door" {
     provide { std.tasks.PoolTasks } {
         let data: [f32; 12] = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 10.0, 20.0, 30.0, 40.0, 50.0, 60.0]
         assert (try echo(data, lag_one(), [2])).is_ok()
-        // A covariate has a value for each series and day.
-        let covered = GlobalForecaster { calendar: eight_days().with_covariates(Vec.filled<f32>(16, 1.0)), ..lag_one() }
+        let covered = GlobalForecaster { calendar: eight_days().with_covariates([.PerNodeAndPeriod { name: "price", values: Vec.filled<f32>(16, 1.0) }]), ..lag_one() }
         assert (try echo(data, covered, [2])).is_ok()
         let refused: Vec<GlobalForecaster> = [
             GlobalForecaster { features: Features { lags: [0] }, ..lag_one() },
@@ -158,7 +225,7 @@ test "bad settings and calendars of a global model are refused at the door" {
             GlobalForecaster { lookback: .Some(0), ..lag_one() },
             GlobalForecaster { pools: .Some([.None, .None]), ..lag_one() },
             GlobalForecaster { calendar: Calendar.new([0, 1, 2, 3, 3, 4, 5, 6]), ..lag_one() },
-            GlobalForecaster { calendar: eight_days().with_covariates([1.0]), ..lag_one() },
+            GlobalForecaster { calendar: eight_days().with_covariates([.PerNodeAndPeriod { name: "price", values: [1.0] }]), ..lag_one() },
         ]
         for i in 0..refused.len() {
             if (try echo(data, refused[i], [2])).is_ok() { std.test.fail_msg("the bad settings $i are accepted") }

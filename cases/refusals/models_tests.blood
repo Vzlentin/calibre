@@ -174,9 +174,9 @@ test "a predict that refuses its table gives the reason of the call" {
 }
 
 /// The refusal of a forecast with a fit on the lag 1, for a forecaster with these features.
-priv fn after_lag_one(features: calibre.Features, covariates: [f32]) -> str needs { std.tasks.Tasks } fails { calibre.Invalid } {
+priv fn after_lag_one(features: calibre.Features, move covariates: Vec<calibre.Covariate>) -> str needs { std.tasks.Tasks } fails { calibre.Invalid } {
     let p = climbing(6)?
-    let calendar = calibre.Calendar.new([d for d in 0..8i64]).with_covariates(covariates.to_vec())
+    let calendar = calibre.Calendar.new([d for d in 0..8i64]).with_covariates(move covariates)
     let other = calibre.GlobalForecaster { calendar: move calendar, features: calibre.Features { lags: features.lags.clone(), means: features.means.clone(), dates: features.dates.clone() } }
     reason_of(try predicted(other, fitted(reading([1]), p, 5)?, p))
 }
@@ -187,7 +187,7 @@ test "each kind of feature has words for the reason" {
         assert after_lag_one(calibre.Features { means: [.Rolling { lag: 1, window: 3 }] }, [])? == "the fit has the lag 1 where this forecaster has the mean of 3 values from the lag 1 back: $rest"
         assert after_lag_one(calibre.Features { means: [.Expanding { lag: 2 }] }, [])? == "the fit has the lag 1 where this forecaster has the mean of every value from the lag 2 back: $rest"
         assert after_lag_one(calibre.Features { dates: [.Week] }, [])? == "the fit has the lag 1 where this forecaster has the DateFeature.Week: $rest"
-        assert after_lag_one(calibre.Features {}, Vec.filled<f32>(8, 1.0))? == "the fit has the lag 1 where this forecaster has a covariate: $rest"
+        assert after_lag_one(calibre.Features {}, [.PerNode { name: "size", values: [1.0] }])? == "the fit has the lag 1 where this forecaster has the covariate size: $rest"
     }
 }
 
@@ -235,7 +235,7 @@ test "a day after the year 9999 is refused, such as a time in seconds" {
     }
 }
 
-test "a calendar that is too short says how many days it has, and a covariate how many values" {
+test "a calendar that is too short says how many days it has" {
     provide { std.tasks.PoolTasks } {
         let p = climbing(6)?
         let g = reading([1])
@@ -245,9 +245,31 @@ test "a calendar that is too short says how many days it has, and a covariate ho
         refused(try g.forecast_with<f32>(p, [4, 5], 0, 1, { _, _ => .Ok([1.0]) }, { _, x => .Ok(Vec.filled<f32>(x.rows(), 1.0)) }), "horizon is 0: it must be at least 1")
         let short = calibre.GlobalForecaster { calendar: calibre.Calendar.new([0, 1, 2, 3, 4]), ..g.clone() }
         refused(try rows_seen(short, p, [4]), "the calendar has 5 days and the panel has 6 periods: add the missing days")
+    }
+}
+
+/// The refusal of a covariate for the series a and b, on 6 periods and 2 more.
+priv fn refusal_of(move one: calibre.Covariate) -> str needs { std.tasks.Tasks } fails { calibre.Invalid } {
+    let covariates: Vec<calibre.Covariate> = [.PerPeriod { name: "holiday", values: Vec.filled<f32>(8, 0.0) }, move one]
+    let g = calibre.GlobalForecaster { calendar: calibre.Calendar.new([d for d in 0..8i64]).with_covariates(move covariates), ..reading([1]) }
+    reason_of(try rows_seen(g, two([i.to_f32() for i in 0..12u64])?, [5]))
+}
+
+/// `count` values of 1, and `last` as the last one.
+priv fn ones_and(count: u64, last: f32) -> Vec<f32> { [if i + 1 == count { last } else { 1.0 } for i in 0..count] }
+
+test "a covariate with a wrong length or an unknown value is refused, with its name and the place" {
+    provide { std.tasks.PoolTasks } {
         // Two series, and 8 days each.
-        let covered = calibre.GlobalForecaster { calendar: calibre.Calendar.new([d for d in 0..8i64]).with_covariates(Vec.filled<f32>(24, 1.0)), ..g.clone() }
-        refused(try rows_seen(covered, two([i.to_f32() for i in 0..12u64])?, [5]), "the covariates have 24 values and each one needs 2 x 8, for series x days")
+        assert refusal_of(.PerNodeAndPeriod { name: "price", values: ones_and(24, 1.0) })? == "the covariate price has 24 values and needs 16, for 2 nodes x 8 periods"
+        assert refusal_of(.PerNodeAndPeriod { name: "price", values: ones_and(13, 1.0) })? == "the covariate price has 13 values and needs 16, for 2 nodes x 8 periods. The first one missing is at the node b and the period 5"
+        assert refusal_of(.PerNodeAndPeriod { name: "price", values: ones_and(16, NAN) })? == "the covariate price is NaN at the node b and the period 7: it must be finite"
+        assert refusal_of(.PerNode { name: "size", values: ones_and(8, 1.0) })? == "the covariate size has 8 values and needs 2, for 2 nodes"
+        assert refusal_of(.PerNode { name: "size", values: ones_and(1, 1.0) })? == "the covariate size has 1 values and needs 2, for 2 nodes. The first one missing is at the node b"
+        assert refusal_of(.PerNode { name: "size", values: ones_and(2, INF) })? == "the covariate size is inf at the node b: it must be finite"
+        assert refusal_of(.PerPeriod { name: "event", values: ones_and(6, 1.0) })? == "the covariate event has 6 values and needs 8, for 8 periods. The first one missing is at the period 6"
+        assert refusal_of(.PerPeriod { name: "event", values: ones_and(8, NAN) })? == "the covariate event is NaN at the period 7: it must be finite"
+        assert refusal_of(.PerPeriod { name: "event", values: ones_and(8, 2.0) })? == "no refusal"
     }
 }
 
@@ -268,7 +290,10 @@ test "a global model refuses a scaled forecast above float32" {
 test "a global model refuses an infinite prediction of its trees, also when the sales are not scaled" {
     provide { std.tasks.PoolTasks } {
         // Each covariate adds 3e38 to the sales. The fit never sees both, and the period 6 has both.
-        let covariates: Vec<f32> = [0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0]
+        let covariates: Vec<calibre.Covariate> = [
+            .PerPeriod { name: "one", values: [0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 1.0, 1.0] }
+            .PerPeriod { name: "other", values: [0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0] }
+        ]
         let sales = lone([0.0, 3e38, 3e38, 0.0, 3e38, 3e38])?
         let g = calibre.GlobalForecaster { calendar: calibre.Calendar.new([d for d in 0..8i64]).with_covariates(move covariates), features: calibre.Features {} }
         let trees = calibre.Booster { trees: 100, rate: 0.5, leaves: 2, min_leaf: 1 }

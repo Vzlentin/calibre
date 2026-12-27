@@ -73,7 +73,7 @@ priv fn GlobalForecaster.check(g: GlobalForecaster, p: Panel) fails { Invalid } 
     }
     check_calendar(g.calendar, p)?
     check_reach(g.features, p.count(), g.calendar.days.len())?
-    if g.calendar.covariates.is_empty() && g.features.lags.is_empty() && g.features.means.is_empty() && g.features.dates.is_empty() {
+    if g.calendar.known.is_empty() && g.features.lags.is_empty() && g.features.means.is_empty() && g.features.dates.is_empty() {
         fail Invalid { reason: "a global model needs a feature" }
     }
     if g.pools is .Some(pools) {
@@ -103,12 +103,12 @@ priv fn GlobalForecaster.check_horizon(g: GlobalForecaster, p: Panel, origins: [
 }
 
 /// The columns of the table, in words.
-priv fn GlobalForecaster.features_in_words(g: GlobalForecaster, count: u64) -> Vec<str> { feature_names(g.features, g.calendar.covariates.len() / (count * g.calendar.days.len())) }
+priv fn GlobalForecaster.features_in_words(g: GlobalForecaster) -> Vec<str> { feature_names(g.features, g.calendar) }
 
 /// Refuse a fit that learned from other features.
 priv fn GlobalForecaster.check_features<F>(g: GlobalForecaster, fitted: GlobalFit<F>) fails { Invalid } {
     let same = "forecast with the features of the fit"
-    let (old, new) = (fitted.features.view_of(), g.features_in_words(fitted.series.len()))
+    let (old, new) = (fitted.features.view_of(), g.features_in_words())
     if old.len() != new.len() { fail Invalid { reason: "the fit has ${old.len()} features and this forecaster has ${new.len()}: $same" } }
     for i in 0..old.len() {
         if old[i] != new[i] { fail Invalid { reason: "the fit has ${old[i]} where this forecaster has ${new[i]}: $same" } }
@@ -229,7 +229,7 @@ priv fn GlobalForecaster.run<F>(
     g.check(panel)?
     g.check_counts(panel)?
     g.check_horizon(panel, origins, horizon)?
-    let layout = layout_of(g.features, g.calendar, panel.count())
+    let layout = layout_of(g.features, g.calendar)
     let out = missing(panel, origins, horizon, models)?
     let learned = false
     let longest: u64 = 0
@@ -269,7 +269,7 @@ pub fn GlobalForecaster.fit_with<F>(g: GlobalForecaster, panel: Panel, origin: u
     g.check(panel)?
     g.check_counts(panel)?
     check_origins(panel, [origin])?
-    let layout = layout_of(g.features, g.calendar, panel.count())
+    let layout = layout_of(g.features, g.calendar)
     let pools: Vec<TrainedPool<F>> = []
     let learned = false
     let longest: u64 = 0
@@ -288,7 +288,7 @@ pub fn GlobalForecaster.fit_with<F>(g: GlobalForecaster, panel: Panel, origin: u
         pools.push(TrainedPool { rows: move rows, trained: move trained })
     }
     if longest > 0 && !learned { fail without_rows(layout.reach, longest) }
-    GlobalFit { series: panel.series.clone(), origin, models, features: g.features_in_words(panel.count()), scaled: g.features.scaled, pools: move pools }
+    GlobalFit { series: panel.series.clone(), origin, models, features: g.features_in_words(), scaled: g.features.scaled, pools: move pools }
 }
 
 /// Forecasts of a fit from the history `panel`, which can differ from that of the fit. The features cannot, and the other
@@ -299,7 +299,7 @@ pub fn GlobalForecaster.predict_with<F>(g: GlobalForecaster, fitted: GlobalFit<F
     g.check_horizon(panel, origins, horizon)?
     if panel.series != fitted.series || origins[0] < fitted.origin { fail Invalid { reason: "a fit forecasts its own series, from its origin on" } }
     g.check_features(fitted)?
-    let layout = layout_of(g.features, g.calendar, panel.count())
+    let layout = layout_of(g.features, g.calendar)
     let out = missing(panel, origins, horizon, fitted.models)?
     for pool in fitted.pools {
         for o in 0..origins.len() { g.place(layout, panel, pool.rows, pool.trained, o, mut out, predict)? }

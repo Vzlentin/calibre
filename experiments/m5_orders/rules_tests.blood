@@ -106,10 +106,10 @@ test "each series has the food stamp days of its own state, and the total has th
         assert tree.count() == 4
         let calendar = read_calendar(M5_FOLDER, M5_DAYS)?
         let prices = read_prices(M5_FOLDER, series, calendar.weeks)?
-        let values = covariates_of(tree, attributes, calendar, prices)
-        // `[K, N, T]`: the price, the event, the food stamps, then the five attributes.
-        assert values.len() == (3 + 5) * 4 * M5_DAYS
-        let stamps = values.view_of()[2 * 4 * M5_DAYS..3 * 4 * M5_DAYS]
+        // The price, the event, the food stamps, then the five attributes.
+        let covariates = covariates_of(tree, attributes, calendar, move prices)?
+        assert covariates.len() == 3 + 5
+        let .PerNodeAndPeriod { values: stamps, .. } = covariates[2] else { std.test.fail_msg("the food stamps differ between nodes and days"); return }
         for t in 0..M5_DAYS {
             for s in 0..3u64 { std.test.assert_eq("series $s, day $t", stamps[s * M5_DAYS + t], if pays(s, t) { 1.0 } else { 0.0 }) }
             std.test.assert_eq("total, day $t", stamps[3 * M5_DAYS + t], if t % 4 < 3 { 1.0 / 3.0 } else { 0.0 })

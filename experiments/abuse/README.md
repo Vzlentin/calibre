@@ -201,7 +201,7 @@ What each public type takes. The fields of a type marked * are public and only c
 | `BootstrapEnsemble` *, `Learner`, `Bagged` | One or more lags and estimators, `max_estimators` at or above `estimators`. `Bagged` is an answer |
 | `Table` | From `from_rows` or a forecaster. NaN and infinities are valid |
 | `Booster` *, `Objective`, `Boosted` | One or more trees and rows in a leaf, 0 or 2 leaves and more, shares in (0, 1], a finite rate above 0, `l2` from 0, a power in (1, 2), a level in (0, 1). `Boosted` is an answer |
-| `Calendar`, `DateFeature` | Anything. A `GlobalForecaster` refuses days that are not in strict order or after the year 9999, and covariates that are not finite or not one per series and day |
+| `Calendar`, `Covariate` *, `DateFeature` | Anything. A `GlobalForecaster` refuses days that are not in strict order or after the year 9999, and covariates that are not finite or do not have a value for each node, each period or both |
 | `Features` *, `LagMean` | Distinct lags and windows from 1 |
 | `GlobalForecaster` *, `GlobalFit` | Counts from 1, `lookback` up to `max_history`, a pool or none for each series. `GlobalFit` is an answer |
 | `ExpWeights` *, `ModelLoss` | A finite `eta` from 0, a window from 1, `max_weight` in (0, 1] |
@@ -304,7 +304,8 @@ and fewer refusals than here give status 1. "Faults" are the numbers above.
 | `BootstrapEnsemble.draw` | Origins in strict order, a history limit that holds the lags and 2 more, or none | 174 | 36 | 5 |
 | `BootstrapEnsemble.forecast` | The same, and the rows of `draw` | 182 | 45 | 1, 5 |
 | `Calendar.new` | Anything, a `GlobalForecaster` checks it | 9 | 8 |  |
-| `Calendar.with_covariates` | The same | 64 | 15 |  |
+| `Calendar.with_covariates` | The same | 192 | 48 |  |
+| `Hierarchy.covariates` | A text per series and attribute | 47 | 2 |  |
 | `forecast` | Origins in strict order inside the calendar, a horizon from 1, a history limit that the model can use, or none | 399 | 78 | 1, 5 |
 | `GlobalForecaster.fit_with` | A calendar for the panel, an origin inside it, a callback that returns `models` models | 296 | 113 |  |
 | `GlobalForecaster.forecast` | A calendar for the panel and the horizon, targets that the loss takes, one or more training rows | 429 | 175 |  |

@@ -71,6 +71,9 @@ priv fn run(folder: str) -> Study needs { std.sys.Fs, std.tasks.Tasks } fails { 
     let state = opening_state(sales, first)?
     let demand = [sales.units[i / SETTLED * sales.days + first + 1 + i % SETTLED] for i in 0..sales.series.len() * SETTLED]
     let plain = plan_rule(sales, truth.starts(), order_days)?
+    let silence = silence_of(sales, first + 1 + LEAD_TIME)
+    // Nothing reads the table of the sales from here on, and the fits need its room.
+    sales.units = []
     clock.lap("plain rule")
 
     // Every model forecasts every node.
@@ -78,7 +81,7 @@ priv fn run(folder: str) -> Study needs { std.sys.Fs, std.tasks.Tasks } fails { 
     clock.lap("window averages")
     let plans: Vec<Plan<calibre.ProjectedOrderUpTo>> = [plan_library("averages", models, tree, truth, mut clock)?]
 
-    let known = calibre.Calendar.new(calendar.days.clone()).with_covariates(covariates_of(tree, sales.attributes, calendar, prices))
+    let known = calibre.Calendar.new(calendar.days.clone()).with_covariates(covariates_of(tree, sales.attributes, calendar, move prices)?)
     clock.lap("build the covariates")
     let (trees, fitting) = forecast_trees(truth, move known, origins)?
     clock.split("fit the trees", fitting, "build their features and predict")
@@ -88,7 +91,7 @@ priv fn run(folder: str) -> Study needs { std.sys.Fs, std.tasks.Tasks } fails { 
     let results: Vec<Settled> = [settle(move plain, line.decisions(), state, demand)?]
     for plan in move plans { results.push(settle(move plan, line.decisions(), state, demand)?) }
     clock.lap("order and settle")
-    Study { series: sales.series.clone(), nodes: tree.count(), order_days: move order_days, stages: move clock.stages, silence: silence_of(sales, first + 1 + LEAD_TIME), results: move results }
+    Study { series: sales.series.clone(), nodes: tree.count(), order_days: move order_days, stages: move clock.stages, silence, results: move results }
 }
 
 /// Units of each day of series `s`.
@@ -257,50 +260,41 @@ priv fn panel_of(sales: Sales) -> calibre.Panel fails { calibre.Invalid } {
     calibre.Panel.new(sales.series.clone(), sales.days, move data, move indptr, move starts)?
 }
 
-/// The covariates `[K, N, T]` of `python/m5_accuracy.py`: the price, the event, the food stamp days, then the attributes.
+/// The covariates of `python/m5_accuracy.py`: the price, the event, the food stamp days, then the attributes.
 ///
 /// An aggregate has the mean price of the series on sale, and the share of its series in a state that pays that day.
 /// An order also reads the prices and the events of the days that it forecasts: a planner sets them ahead.
-priv fn covariates_of(tree: calibre.Hierarchy, attributes: [calibre.Attribute], c: Calendar, prices: [f32]) -> Vec<f32> needs { std.tasks.Tasks } {
-    let nodes = tree.count()
+priv fn covariates_of(tree: calibre.Hierarchy, attributes: [calibre.Attribute], c: Calendar, move prices: Vec<f32>) -> Vec<calibre.Covariate> needs { std.tasks.Tasks } fails { calibre.Invalid } {
     let days = c.days.len()
     let weeks = c.weeks.len()
-    let codes = [codes_of(a.values) for a in attributes]
-    let values = Vec.filled<f32>((3 + codes.len()) * nodes * days, 0.0)
-    std.tasks.par_for_chunks_mut(mut values, days) { i, mut row =>
-        let members = tree.children(i % nodes)
-        match i / nodes {
-            0 => {
-                let price: Vec<f32> = [mean_price(prices, weeks, members, w) for w in 0..weeks]
-                for t in 0..days { row[t] = price[c.week[t]] }
-            }
-            1 => { let _ = std.slice.copy_from(mut row, c.events) }
-            2 => {
-                for state in 0..STATES.len() {
-                    let count: f32 = 0.0
-                    for s in members { count += if attributes[4].values[s.to_u64()] == STATES[state] { 1.0 } else { 0.0 } }
-                    for t in 0..days { row[t] += count * c.snap[state * days + t] }
-                }
-                for t in 0..days { row[t] /= members.len().to_f32() }
-            }
-            k => {
-                let code = codes[k - 3][members[0].to_u64()]
-                std.slice.fill(mut row, if members.all({ s => codes[k - 3][s.to_u64()] == code }) { code } else { MIXED })
-            }
-        }
+    let price = Vec.filled<f32>(tree.count() * days, 0.0)
+    std.tasks.par_for_chunks_mut(mut price, days) { node, mut row =>
+        let known: Vec<f32> = [mean_price(prices, weeks, tree.children(node), w) for w in 0..weeks]
+        for t in 0..days { row[t] = known[c.week[t]] }
     }
-    values
+    let covariates: Vec<calibre.Covariate> = [
+        .PerNodeAndPeriod { name: "price", values: move price }
+        .PerPeriod { name: "event", values: c.events.clone() }
+        .PerNodeAndPeriod { name: "food stamps", values: stamps_of(tree, attributes[4].values, c) }
+    ]
+    covariates.append_move(tree.covariates(attributes)?)
+    covariates
 }
 
-/// Code of an attribute that the series of a node do not share.
-priv const MIXED: f32 = -1.0
-
-/// Position of each value among the sorted ones.
-priv fn codes_of(values: [str]) -> Vec<f32> {
-    let names = values.to_vec()
-    names.sort()
-    names.dedup()
-    [std.slice.partition_point(names, { x => x < value }).to_f32() for value in values]
+/// Share `[N, T]` of the series of each node in a state that pays food stamps that day.
+priv fn stamps_of(tree: calibre.Hierarchy, states: [str], c: Calendar) -> Vec<f32> needs { std.tasks.Tasks } {
+    let days = c.days.len()
+    let share = Vec.filled<f32>(tree.count() * days, 0.0)
+    std.tasks.par_for_chunks_mut(mut share, days) { node, mut row =>
+        let members = tree.children(node)
+        for state in 0..STATES.len() {
+            let count: f32 = 0.0
+            for s in members { count += if states[s.to_u64()] == STATES[state] { 1.0 } else { 0.0 } }
+            for t in 0..days { row[t] += count * c.snap[state * days + t] }
+        }
+        for t in 0..days { row[t] /= members.len().to_f32() }
+    }
+    share
 }
 
 priv fn mean_price(prices: [f32], weeks: u64, members: [u32], week: u64) -> f32 {

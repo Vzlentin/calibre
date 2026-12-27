@@ -3,7 +3,7 @@
 This runs the library on M5 at its full size: 30,490 series, 42,840 nodes and 1,941 days. It forecasts every node, bounds the demand, and places
 an order each week for the last 8 weeks. [`vn2/pipeline.blood`](../../vn2/pipeline.blood) does the same on 599 series.
 
-The library holds at that size. The whole run takes 13 seconds and 8 GB of memory on an M5 Pro.
+The library holds at that size. The whole run takes 12 seconds and 6 GB of memory on an M5 Pro.
 With window averages it costs 6.5% less than the plain rule of a planner, and with boosted trees 9.1% less.
 
 ```sh
@@ -57,23 +57,23 @@ At that rate they hide 4.9% of the units sold. Some can be items that the store 
 
 | Stage, in seconds | All threads | One thread |
 |---|---:|---:|
-| read the files | 0.39 | 0.35 |
+| read the files | 0.38 | 0.37 |
 | sum the levels | 0.11 | 0.12 |
-| plain rule | 0.02 | 0.02 |
-| window averages | 0.05 | 0.07 |
-| averages: choose | 0.15 | 0.90 |
-| averages: reconcile | 0.10 | 0.33 |
+| plain rule | 0.03 | 0.03 |
+| window averages | 0.01 | 0.07 |
+| averages: choose | 0.16 | 0.93 |
+| averages: reconcile | 0.10 | 0.36 |
 | averages: bound | 0.04 | 0.14 |
-| build the covariates | 0.55 | 0.33 |
-| fit the trees | 7.69 | 67.53 |
-| build their features and predict | 2.84 | 19.79 |
-| averages and trees: choose | 0.17 | 1.30 |
-| averages and trees: reconcile | 0.10 | 0.32 |
-| averages and trees: bound | 0.03 | 0.13 |
-| order and settle | 0.25 | 0.23 |
-| **total** | 12.5 | 91.6 |
-| **peak memory** | 8.3 GB | 7.9 GB |
-| load of the machine before | 17 | 18 |
+| build the covariates | 0.18 | 0.22 |
+| fit the trees | 7.94 | 71.05 |
+| build their features and predict | 2.66 | 19.24 |
+| averages and trees: choose | 0.17 | 1.34 |
+| averages and trees: reconcile | 0.11 | 0.33 |
+| averages and trees: bound | 0.03 | 0.14 |
+| order and settle | 0.27 | 0.25 |
+| **total** | 12.2 | 94.6 |
+| **peak memory** | 6.1 GB | 5.3 GB |
+| load of the machine before | 13 | 14 |
 
 An M5 Pro with 18 cores, which other programs kept busy all the time, so these times are upper limits. The orders are the same with one thread and
 with all.
@@ -87,8 +87,10 @@ only serve the calibration.
 
 ## What was hard or slow at that size
 
-1. **The covariates take 2.7 GB**, the largest block of the program. `Calendar.with_covariates` wants a value for each covariate, node and day. Five of the
-   eight are attributes that never change, and the event is the same for every node.
+1. **The table of a fit takes 1.4 GB**, the largest block of the program: 17 million rows of 20 features. The fits and the forecasts of the trees reach
+   5.4 GB. The peak of 6.1 GB comes just after them, in the reconciliation, because the system has not taken back all that they freed.
+   `GlobalForecaster.forecast` makes no such table, but this program times the fits apart, so it needs `forecast_with`. The covariates take 0.7 GB: the
+   price and the food stamps have a value per node and day, the event has one per day, and the five attributes have one per node.
 2. **`one_step_errors` only has the error of the next day**, and `MinTShrink` refuses errors of more than one step. With weekly origins, it learns from the
    errors of Mondays, and the orders cover whole weeks two weeks later.
 3. **New items stop the reconciler**. 554 series have their first sale after the first origin. The trees give NaN for them, and `reconcile` refuses NaN, so I
