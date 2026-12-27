@@ -1,0 +1,325 @@
+// A closed loop on the whole calendar. An origin is a period of the panel, as in `rollout`: the first order is at the first
+// origin of the forecasts, and the sales start one period after it.
+namespace tests
+
+/// A threshold that starts at 2. A target above its bound raises it by 1, and any other one lowers it by 1.
+priv const TRACKER: calibre.QuantileTracker = calibre.QuantileTracker { lr: 2.0, start: 2.0 }
+
+/// The arguments of a closed loop, without its sales.
+priv struct Loop {
+    lead_time: u64 = 1
+    review: u64 = 1
+    lookahead: u64 = 1
+    /// Order with `ProjectedOrderUpTo`, or else with `OrderUpTo`.
+    projects: bool = false
+    /// Calibrate with a `RollingSplit` on 3 scores, or else with `TRACKER`.
+    splits: bool = false
+    on_hand: Vec<f32>
+    in_transit: Vec<f32> = []
+    forecasts: calibre.Forecasts
+    seed: Option<calibre.FitErrors> = .None
+    order_steps: Option<u64> = .None
+    costs: calibre.UnitCosts = COSTS
+}
+
+priv fn Loop.run_with<S, M: calibre.Calibrator<S>>(l: Loop, move method: M, sales: calibre.Panel) -> calibre.ClosedLoopResult needs { std.tasks.Tasks } fails { calibre.Invalid } {
+    let stock = calibre.InventoryState.new(l.on_hand.clone(), l.in_transit.clone())?
+    let Loop { lead_time, review, lookahead, .. } = l
+    if l.projects {
+        let policy = calibre.ProjectedOrderUpTo { lead_time, review, lookahead }
+        return calibre.rollout_closed_loop(stock, move policy, l.forecasts, move method, sales, l.costs, level: [0.5], seed: l.seed.clone(), order_steps: l.order_steps)?
+    }
+    let policy = calibre.OrderUpTo { lead_time, review, lookahead }
+    calibre.rollout_closed_loop(stock, move policy, l.forecasts, move method, sales, l.costs, level: [0.5], seed: l.seed.clone(), order_steps: l.order_steps)?
+}
+
+priv fn Loop.run(l: Loop, sales: calibre.Panel) -> calibre.ClosedLoopResult needs { std.tasks.Tasks } fails { calibre.Invalid } {
+    if l.splits { l.run_with(calibre.RollingSplit { window: 3 }, sales)? } else { l.run_with(TRACKER, sales)? }
+}
+
+/// The same forecast of 4 for each series, step and origin.
+priv fn fours(count: u64, horizon: u64, origins: [u64]) -> calibre.Forecasts fails { calibre.Invalid } {
+    forecasts_of(Vec.filled<f32>(count * horizon * origins.len(), 4.0), count, horizon, origins)?
+}
+
+/// `count` series of `periods` periods that sell 1 unit in each.
+priv fn ones(count: u64, periods: u64) -> calibre.Panel fails { calibre.Invalid } {
+    let names: Vec<str> = ["a", "b", "total"]
+    calibre.Panel.complete(names.slice(0, count), Vec.filled<f32>(count * periods, 1.0))?
+}
+
+test "a closed loop on the whole calendar orders in each period, from bounds that learn from the sales" {
+    provide { std.tasks.PoolTasks } {
+        // 4 orders with a lead time of 1. They settle the periods 5 to 9, and any other one sells 900.
+        let sales = calibre.Panel.complete(["a", "b"], [
+            900.0, 900.0, 900.0, 900.0, 900.0, 3.0, 6.0, 3.0, 1.0, 6.0, 900.0, 900.0
+            900.0, 900.0, 900.0, 900.0, 900.0, 6.0, 4.0, 5.0, 2.0, 2.0, 900.0, 900.0
+        ])?
+        // The first step at each origin, then the second one.
+        let forecasts = forecasts_of([
+            3.0, 4.0, 2.0, 3.0, 2.0, 3.0, 4.0, 2.0
+            1.0, 2.0, 1.0, 2.0, 1.0, 1.0, 3.0, 2.0
+        ], 2, 2, [4, 5, 6, 7])?
+        let done = Loop { on_hand: [4.0, 20.0], in_transit: [1.0, 0.0], forecasts: move forecasts }.run(sales)?
+        // The target of an origin is the sales of the two periods after it, so the origin 6 is the first one that learns. A
+        // truth at its bound is a hit: the first target of `a`.
+        //
+        //     a: forecast    5   7   6   5        b: forecast    2   3   4   4
+        //        threshold   2   2   1   0           threshold   2   2   3   4
+        //        bound       7   9   7   5           bound       4   5   7   8
+        //        before      4   2   0   2   3       before     20  14  10   5   3
+        //        on its way  1   2   5   2   1       on its way  0   0   0   0   3
+        //        order       2   5   2   1           order       0   0   0   3
+        //        demand      3   6   3   1   6       demand      6   4   5   2   2
+        //        sales       3   4   3   1   4       sales       6   4   5   2   2
+        //        left        2   0   2   3   0       left       14  10   5   3   4
+        //        truth       7   7   4   5           truth      10   9   7   4
+        let r = done.rollout
+        assert r.periods == 5 && r.decisions == 4
+        assert r.orders == [2.0, 5.0, 2.0, 1.0, 0.0, 0.0, 0.0, 0.0, 3.0, 0.0]
+        assert r.arrivals == [1.0, 2.0, 5.0, 2.0, 1.0, 0.0, 0.0, 0.0, 0.0, 3.0]
+        assert r.sales == [3.0, 4.0, 3.0, 1.0, 4.0, 6.0, 4.0, 5.0, 2.0, 2.0]
+        assert r.missed == [0.0, 2.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        assert r.end_inventory == [2.0, 0.0, 2.0, 3.0, 0.0, 14.0, 10.0, 5.0, 3.0, 4.0]
+        assert r.holding_cost == [1.0, 0.0, 1.0, 1.5, 0.0, 7.0, 5.0, 2.5, 1.5, 2.0]
+        assert r.shortage_cost == [0.0, 4.0, 0.0, 0.0, 4.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        assert r.final_state.on_hand().to_vec() == [0.0, 4.0] && r.final_state.in_transit().to_vec() == [0.0, 0.0]
+        assert done.bounds.origins == [4, 5, 6, 7]
+        assert done.bounds.all(.Threshold) == [2.0, 2.0, 1.0, 0.0, 2.0, 2.0, 3.0, 4.0]
+        assert done.bounds.all(.Upper) == [7.0, 9.0, 7.0, 5.0, 4.0, 5.0, 7.0, 8.0]
+        assert done.bounds.all(.Truth) == [7.0, 7.0, 4.0, 5.0, 10.0, 9.0, 7.0, 4.0]
+    }
+}
+
+test "a closed loop on the whole calendar orders in every third period, from a stock that it projects" {
+    provide { std.tasks.PoolTasks } {
+        // 3 orders with a lead time of 1. They settle the periods 6 to 15, and any other one sells 900.
+        let sales = calibre.Panel.complete(["a"], [
+            900.0, 900.0, 900.0, 900.0, 900.0, 900.0
+            4.0, 3.0, 1.0, 7.0, 2.0, 1.0, 2.0, 3.0, 2.0, 4.0
+            900.0, 900.0
+        ])?
+        // A row per step. The first step is before the arrival, and the target is the total of the 3 next ones.
+        let forecasts = forecasts_of([
+            2.0, 3.0, 1.0
+            1.0, 2.0, 2.0
+            2.0, 1.0, 1.0
+            1.0, 2.0, 2.0
+        ], 1, 4, [5, 8, 11])?
+        let costs = calibre.UnitCosts { holding: 0.5, shortage: 2.0, holding_each: .Review }
+        let done = Loop { review: 3, projects: true, on_hand: [12.0], in_transit: [1.0], forecasts: move forecasts, costs }.run(sales)?
+        //     origin             5             8             11
+        //     threshold          2             2             3
+        //     bound              4 + 2         5 + 2         5 + 3
+        //     projected stock    12 + 1 - 2    5 - 3         2 - 1
+        //     order              0             5             7
+        //
+        //     period     6   7   8   9  10  11  12  13  14  15
+        //     before    12   9   6   5   0   3   2   0   4   2
+        //     arrival    1   0   0   0   5   0   0   7   0   0
+        //     demand     4   3   1   7   2   1   2   3   2   4
+        //     sales      4   3   1   5   2   1   2   3   2   2
+        //     left       9   6   5   0   3   2   0   4   2   0
+        //
+        // A truth is the sales of 3 periods, plus the projected stock, minus the real one before the arrival. The target of the
+        // origin 5 ends at the period 9, so the origin 8 does not know it.
+        //
+        //     3 + 1 + 5 + 11 - 9 = 11       2 + 1 + 2 + 2 - 0 = 7       3 + 2 + 2 + 1 - 0 = 8
+        let r = done.rollout
+        assert r.periods == 10 && r.decisions == 3
+        assert r.orders == [0.0, 0.0, 0.0, 5.0, 0.0, 0.0, 7.0, 0.0, 0.0, 0.0]
+        assert r.arrivals == [1.0, 0.0, 0.0, 0.0, 5.0, 0.0, 0.0, 7.0, 0.0, 0.0]
+        assert r.sales == [4.0, 3.0, 1.0, 5.0, 2.0, 1.0, 2.0, 3.0, 2.0, 2.0]
+        assert r.missed == [0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 2.0]
+        assert r.end_inventory == [9.0, 6.0, 5.0, 0.0, 3.0, 2.0, 0.0, 4.0, 2.0, 0.0]
+        // The stock costs before each order, and the last review has no end.
+        assert r.holding_cost == [0.0, 0.0, 2.5, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0]
+        assert r.shortage_cost == [0.0, 0.0, 0.0, 4.0, 0.0, 0.0, 0.0, 0.0, 0.0, 4.0]
+        assert done.bounds.origins == [5, 8, 11]
+        assert done.bounds.all(.Threshold) == [2.0, 2.0, 3.0]
+        assert done.bounds.all(.Upper) == [6.0, 7.0, 8.0]
+        assert done.bounds.all(.Truth) == [11.0, 7.0, 8.0]
+    }
+}
+
+/// Sales of two series over 40 periods, from 0 to 9 units.
+priv fn random_sales() -> Vec<f32> {
+    let random = std.rand.seeded(23)
+    whole_from(mut random, 80, 0.0, 10)
+}
+
+/// Check that two closed loops gave the same values.
+priv fn check_same_loops(a: calibre.ClosedLoopResult, b: calibre.ClosedLoopResult) needs { std.test.Asserts } {
+    assert a.rollout.periods == b.rollout.periods && a.rollout.orders == b.rollout.orders && a.rollout.capped == b.rollout.capped
+    assert a.rollout.sales == b.rollout.sales && a.rollout.missed == b.rollout.missed && a.rollout.end_inventory == b.rollout.end_inventory
+    assert a.rollout.total_holding_cost() == b.rollout.total_holding_cost() && a.rollout.total_shortage_cost() == b.rollout.total_shortage_cost()
+    assert a.bounds.origins == b.bounds.origins && a.bounds.censored == b.bounds.censored
+    assert same_bits(a.bounds.cells, b.bounds.cells) && same_bits(a.bounds.points, b.bounds.points)
+}
+
+test "the sales up to the first origin change nothing in a closed loop" {
+    provide { std.tasks.PoolTasks } {
+        let data = random_sales()
+        for review in [1u64, 3] {
+            for projects in [false, true] {
+                let run = Loop { review, projects, on_hand: [9.0, 4.0], forecasts: fours(2, 4, [10 + k * review for k in 0..6u64])? }
+                let seen = run.run(calibre.Panel.complete(["a", "b"], data.clone())?)?
+                // The period 10 is the first origin.
+                let other = [if i % 40 <= 10 { 3.0 * data[i] + 2.0 } else { data[i] } for i in 0..80u64]
+                check_same_loops(run.run(calibre.Panel.complete(["a", "b"], move other)?)?, seen)
+                // Two series that start one period after it.
+                let late = [data[i] for i in 0..80u64 if i % 40 > 10]
+                check_same_loops(run.run(calibre.Panel.new(["a", "b"], 40, move late, [0, 29, 58], [11, 11])?)?, seen)
+            }
+        }
+    }
+}
+
+/// How many times other sales moved a later order, and a later threshold.
+@derive(Copy)
+priv struct Moved { orders: u64 = 0, thresholds: u64 = 0 }
+
+/// Bits of the first `width` values of each row of `xs`, then of the other ones, for two rows.
+priv fn split_at(xs: [f32], width: u64) -> (Vec<u32>, Vec<u32>) {
+    let size = xs.len() / 2
+    ([xs[i].to_bits() for i in 0..xs.len() if i % size < width], [xs[i].to_bits() for i in 0..xs.len() if i % size >= width])
+}
+
+/// Change the sales after each decision, and check that neither its order nor an earlier one moves, nor their thresholds.
+priv fn check_sales_after(run: Loop, mut moved: Moved) needs { std.tasks.Tasks, std.test.Asserts } fails { calibre.Invalid } {
+    let data = random_sales()
+    let seen = run.run(calibre.Panel.complete(["a", "b"], data.clone())?)?
+    let origins = run.forecasts.origins()
+    for k in 0..origins.len() {
+        let other = [if i % 40 > origins[k] { 3.0 * data[i] + 2.0 } else { data[i] } for i in 0..80u64]
+        let got = run.run(calibre.Panel.complete(["a", "b"], move other)?)?
+        let (orders, later_orders) = split_at(got.rollout.orders, k * run.review + 1)
+        let (want_orders, seen_orders) = split_at(seen.rollout.orders, k * run.review + 1)
+        let (thresholds, later_thresholds) = split_at(got.bounds.all(.Threshold), k + 1)
+        let (want_thresholds, seen_thresholds) = split_at(seen.bounds.all(.Threshold), k + 1)
+        if orders != want_orders { std.test.fail_msg("review ${run.review}: an order up to the origin ${origins[k]} moved") }
+        if thresholds != want_thresholds { std.test.fail_msg("review ${run.review}: a threshold up to the origin ${origins[k]} moved") }
+        if later_orders != seen_orders { moved.orders += 1 }
+        if later_thresholds != seen_thresholds { moved.thresholds += 1 }
+    }
+}
+
+test "the sales after a decision change no order and no threshold up to it" {
+    provide { std.tasks.PoolTasks } {
+        let (tracked, ranked) = (Moved {}, Moved {})
+        for lead_time in 0..3u64 {
+            for review in [1u64, 3] {
+                for projects in [false, true] {
+                    let run = Loop { lead_time, review, projects, on_hand: [9.0, 4.0], forecasts: fours(2, 5, [10 + k * review for k in 0..7u64])? }
+                    check_sales_after(run, mut tracked)?
+                    check_sales_after(Loop { splits: true, ..run.clone() }, mut ranked)?
+                }
+            }
+        }
+        // Orders and thresholds that never move prove little.
+        for moved in [tracked, ranked] { assert moved.orders > 0 && moved.thresholds > 0 }
+    }
+}
+
+test "a closed loop stops when the last target of its last order is over, or at the end of the calendar" {
+    provide { std.tasks.PoolTasks } {
+        for lead_time in 1..3u64 {
+            for review in [1u64, 3] {
+                for lookahead in [1u64, 2] {
+                    for orders in [2u64, 4] {
+                        let ahead = fours(1, lead_time + lookahead * review, [4 + k * review for k in 0..4u64])?
+                        let run = Loop { lead_time, review, lookahead, on_hand: [9.0], forecasts: ahead.clone(), order_steps: .Some(orders) }
+                        // Last period of the last target.
+                        let last = 4 + (orders - 1) * review + lead_time + lookahead * review
+                        // The calendar ends one period before it, with it, and later.
+                        for periods in [last, last + 1, last + 6] {
+                            let sales = ones(1, periods)?
+                            let done = run.run(sales)?
+                            let r = done.rollout
+                            assert r.decisions == orders && r.sales.len() == r.periods
+                            std.test.assert_eq("periods of the closed loop", r.periods, std.num.min(last, periods - 1) - 4)
+                            let open: u64 = 0
+                            for x in done.bounds.all(.Truth) { if x.is_nan() { open += 1 } }
+                            std.test.assert_eq("targets that are not over", open, if periods == last { 1 } else { 0 })
+                            if lookahead > 1 { continue }
+                            let policy = calibre.OrderUpTo { lead_time, review }
+                            let bounds = ahead.to_bounds(policy.target())?
+                            let stepper = calibre.PolicyStepper.new(move policy, ahead, bounds, 4..4 + (orders - 1) * review + 1)?
+                            let stock = calibre.InventoryState.new([9.0])?
+                            std.test.assert_eq("periods of the rollout", r.periods, calibre.rollout(stock, mut stepper, sales, COSTS)?.periods)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// True when a closed loop takes forecasts from these origins.
+priv fn takes_origins(review: u64, origins: [u64]) -> bool needs { std.tasks.Tasks } fails { calibre.Invalid } {
+    (try Loop { review, on_hand: [9.0], forecasts: fours(1, 1 + review, origins)? }.run(ones(1, 30)?)).is_ok()
+}
+
+test "a closed loop refuses forecasts whose origins are not one review apart, also with a review of 1" {
+    provide { std.tasks.PoolTasks } {
+        assert takes_origins(1, [4, 5, 6, 7])? && !takes_origins(1, [4, 5, 6, 8])?
+        assert !takes_origins(1, [4, 6, 7, 8])? && !takes_origins(1, [4, 7, 10, 13])?
+        assert takes_origins(3, [4, 7, 10, 13])? && !takes_origins(3, [4, 7, 10, 14])?
+        assert !takes_origins(3, [4, 5, 6, 7])?
+    }
+}
+
+test "the origins of a seed can have gaps in a closed loop" {
+    provide { std.tasks.PoolTasks } {
+        // The seed has the totals 1, 5 and 3. With a review of 1, its origins count as the 3 periods before the first order. A
+        // target takes 2 periods, so only the 1 and the 5 are over at the origin 6. The tracker starts at the larger one, and
+        // the 3 would make it start at 3.
+        let seed = calibre.FitErrors.new(["a"], [1.0, 2.0, 1.0, 0.0, 3.0, 2.0], 2, [1, 3, 4])?
+        let daily = Loop { on_hand: [100.0], forecasts: fours(1, 2, [6, 7, 8, 9])?, seed: .Some(move seed) }
+        // The first target is 5 + 5 for a bound of 8 + 5, and the second one is 5 + 12.
+        let sales = calibre.Panel.complete(["a"], [900.0, 900.0, 900.0, 900.0, 900.0, 900.0, 900.0, 5.0, 5.0, 12.0, 2.0, 1.0])?
+        let done = daily.run(sales)?
+        assert done.bounds.all(.Threshold) == [5.0, 5.0, 4.0, 5.0] && done.bounds.all(.Truth) == [10.0, 17.0, 14.0, 3.0]
+
+        // With a review of 3, the origins of the seed are periods of the calendar. A target takes 3 of them, so the one of the
+        // origin 8 is not over at the origin 10.
+        let seed = calibre.FitErrors.new(["a"], [1.0, 2.0, 1.0, 0.0, 3.0, 1.0, 0.0, 0.0, 1.0], 3, [2, 3, 8])?
+        let weekly = Loop { lead_time: 0, review: 3, on_hand: [100.0], forecasts: fours(1, 3, [10, 13, 16])?, seed: .Some(move seed) }
+        // 14 for a bound of 12 + 5, then 27 for a bound of 12 + 4.
+        let data = Vec.filled<f32>(11, 900.0)
+        data.append_copy([5.0, 5.0, 4.0, 9.0, 9.0, 9.0, 1.0, 1.0, 1.0])
+        let done = weekly.run(calibre.Panel.complete(["a"], move data)?)?
+        assert done.bounds.all(.Threshold) == [5.0, 4.0, 5.0] && done.bounds.all(.Truth) == [14.0, 27.0, 3.0]
+    }
+}
+
+/// Two orders with a lead time of 1, from the origins 4 and 5. `b` sells 1 unit in `periods`, and has no other sales.
+priv fn sold_in(lookahead: u64, periods: std.Range) -> Result<calibre.ClosedLoopResult, calibre.Invalid> needs { std.tasks.Tasks } fails { calibre.Invalid } {
+    let size = periods.end - periods.cur
+    let sales = calibre.Panel.new(["a", "b"], 12, Vec.filled<f32>(12 + size, 1.0), [0, 12, 12 + size], [0, periods.cur])?
+    try Loop { lookahead, on_hand: [9.0, 9.0], forecasts: fours(2, 1 + lookahead, [4, 5])? }.run(sales)
+}
+
+/// Check that a closed loop refuses a series without sales, and names the series and the period.
+priv fn check_gap(result: Result<calibre.ClosedLoopResult, calibre.Invalid>, want: str) needs { std.test.Asserts } {
+    let got = reason_of(result)
+    if !got.contains(want) { std.test.fail_msg("\n  got:  $got\n  want: $want") }
+}
+
+test "a closed loop needs the sales of each series in the periods that it settles, and only there" {
+    provide { std.tasks.PoolTasks } {
+        // It settles the periods 5 to 7, and up to 8 with a second column.
+        assert sold_in(1, 5..8)?.is_ok() && sold_in(2, 5..9)?.is_ok()
+        check_gap(sold_in(1, 6..8)?, "series b has no sales at the period 5")
+        check_gap(sold_in(1, 5..7)?, "series b has no sales at the period 7")
+        check_gap(sold_in(2, 5..8)?, "series b has no sales at the period 8")
+    }
+}
+
+test "a closed loop refuses a panel with more or fewer series than the stock" {
+    provide { std.tasks.PoolTasks } {
+        let run = Loop { on_hand: [9.0, 9.0], forecasts: fours(2, 2, [4, 5, 6])? }
+        assert (try run.run(ones(2, 12)?)).is_ok()
+        for count in [1u64, 3] { assert (try run.run(ones(count, 12)?)).is_err() }
+    }
+}
