@@ -3,5 +3,5 @@ Package {
     name: "conformal"
     entry: "conformal.main"
     caps: [.Fs, .Env, .Stdio, .Scheduler]
-    deps: [Dep { name: "calibre", caps: [] }]
+    deps: [Dep { name: "calibre", caps: [.Scheduler] }]
 }

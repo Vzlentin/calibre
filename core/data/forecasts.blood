@@ -2,7 +2,7 @@ namespace calibre
 
 /// Forecasts `[S, H, O]` of `count` series, or `[S, H, O, Q]` with `quantiles`. NaN is no forecast.
 ///
-/// Step `h`, from 1, at origin `o` is for the period `origins[o] + h`. `Forecasts.new` takes those of another tool.
+/// Step `h`, from 1, at origin `o` is for the period `origins[o] + h`. `Forecasts.from_rows` takes those of another tool.
 pub struct Forecasts {
     /// Name of each series, or of each node after `reconcile`.
     priv series: Vec<str>
@@ -16,12 +16,12 @@ pub struct Forecasts {
     priv quantiles: Vec<f64> = []
 }
 
-/// Forecasts from another tool: `points` is `[S, H, O]`, or `[S, H, O, Q]` with `quantiles`, all of the first series
-/// first. NaN is no forecast.
+/// Forecasts from an array: `points` is `[S, H, O]`, or `[S, H, O, Q]` with `quantiles`, all of the first series first. NaN
+/// is no forecast.
 ///
 /// The forecast of series `s` for step `h`, from 1, at origin number `o` is `points[(s * H + h - 1) * O + o]`. So all the
-/// origins of step 1 come first. A file often has all the steps of an origin first: reorder them, because the size is the
-/// same and nothing here can see the difference.
+/// origins of step 1 come first, and nothing here can see another order. The rows of a file have no such order: give them to
+/// `Forecasts.from_rows`.
 ///
 /// An origin is the last period that a forecast has seen, as a position on the calendar of the truth. So that calendar
 /// starts at the first origin or before it.

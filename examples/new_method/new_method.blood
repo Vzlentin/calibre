@@ -46,14 +46,12 @@ pub fn main() needs { std.sys.Stdio } fails { calibre.Invalid, std.sys.IoError }
     }
 }
 
-/// One line of the table. A good bound covers 90% of the weeks, with a low loss. A week without a bound counts as covered,
-/// and has no loss.
-priv fn report(name: str, bounds: calibre.Bounds) needs { std.sys.Stdio } fails { calibre.Invalid, std.sys.IoError } {
-    let upper = bounds.all(.Upper)
-    let loss = calibre.pinball_loss(bounds.all(.Truth), upper, 0.9)?
-    let open = upper.filter({ x => x.is_infinite() }).len().to_f64() / upper.len().to_f64()
-    std.sys.Stdio.write_out("$name  ${std.text.fmt_f64_fixed(100.0 * bounds.coverage(), 1)}%      ${std.text.fmt_f64_fixed(loss, 2)}           ${std.text.fmt_f64_fixed(100.0 * open, 1)}%\n")?
+/// One line of the table. A good bound covers 90% of the weeks, with a low loss.
+priv fn report(name: str, bounds: calibre.Bounds) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("$name  ${percent(bounds.coverage())}%      ${std.text.fmt_f64_fixed(bounds.loss(), 2)}          ${percent(bounds.unbounded())}%\n")?
 }
+
+priv fn percent(share: f64) -> str { std.text.fmt_f64_fixed(100.0 * share, 1) }
 
 /// Daily sales with a weekly shape. On day 200, half of the shops start to sell twice as much.
 priv fn simulate(shops: u64, days: u64) -> calibre.Panel fails { calibre.Invalid } {

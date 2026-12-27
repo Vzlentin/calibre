@@ -46,7 +46,10 @@ pub fn replay<S, M: Calibrator<S>>(forecasts: Forecasts, method: M, truth: Panel
     let censored = censored_targets(work, cells)
     if law is .Some(shared) { slices = calibrate_law(work, method, shared, censored, mut cells) }
     let claim = claim_of(setup, law, slices, censored.contains(true))
-    Bounds { cells: move cells, points: move points, censored: move censored, count: forecasts.count, columns, origins: forecasts.origins.clone(), claim }
+    Bounds {
+        cells: move cells, points: move points, censored: move censored, count: forecasts.count, columns
+        origins: forecasts.origins.clone(), claim, levels: levels_of(how.score, levels)
+    }
 }
 
 /// What a replay reads, after the checks. Each node has a block of the fields `[fields, C, O]`, as in `Bounds.cells`.
@@ -201,6 +204,7 @@ priv fn check_inputs(f: Forecasts, truth: Panel, target: Target, score: Score) -
 priv fn check_method<S, M: Calibrator<S>>(m: M, levels: [f64], score: Score, law: Option<Law>, delays: [u64], columns: u64) -> Setup fails { Invalid } {
     m.check(levels, score, law)?
     let setup = m.setup()
+    if score is .Asymmetric && !has_interval(m, setup, levels) { check_single("this method", score)? }
     check_window(longest(setup.window))?
     check_loss(setup.loss)?
     if setup.target_risk is .Some(risk) { check_risk(risk)? }

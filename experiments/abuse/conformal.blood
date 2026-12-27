@@ -413,9 +413,15 @@ priv fn bounds_read(name: str, d: Dial) -> str needs { std.sys.Stdio, std.tasks.
             if found.len() != b.count * size { return "not one value for each node, column and origin" }
             if shrunk && !alike(found, whole.all(field)) { OTHER_CELLS } else { "" }
         }
+        "Bounds.loss" => {
+            let loss = b.loss()
+            if shrunk && loss != whole.loss() { return OTHER_CELLS }
+            if loss < 0.0 || loss.is_infinite() { "a loss below 0 or infinite" } else { "" }
+        }
         _ => {
-            let share = b.coverage()
-            if shrunk && share != whole.coverage() { return OTHER_CELLS }
+            let is_open = name == "Bounds.unbounded"
+            let share = if is_open { b.unbounded() } else { b.coverage() }
+            if shrunk && share != (if is_open { whole.unbounded() } else { whole.coverage() }) { return OTHER_CELLS }
             if share.is_nan() || (share >= 0.0 && share <= 1.0) { "" } else { "a share outside of 0 and 1" }
         }
     }

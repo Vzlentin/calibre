@@ -5,6 +5,8 @@ namespace calibre
 ///     bounds.last(0, .Upper)      the bound of the first node at the last origin
 ///     bounds.of(0, .Upper)        those of all its columns and origins
 ///     bounds.coverage()           the share of the truths inside their bounds
+///     bounds.loss()               how good the bounds are, to compare methods
+///     bounds.unbounded()          the share of the targets that have no bound
 ///
 /// With a span and point forecasts, `bounds.points[(s * C + c) * O + o]` is the forecast behind the bound of node `s` in
 /// column `c` at origin number `o`.
@@ -23,6 +25,9 @@ pub struct Bounds {
     pub columns: u64
     pub origins: Vec<u64>
     pub claim: Claim
+    /// Level of the upper bound of each node `[N]`, or `[N, 2]` for intervals: that of the lower bound, then of the upper
+    /// one. An interval at 0.9 has 0.05 and 0.95. Without them, `loss` is NaN.
+    pub levels: Vec<f64> = []
 }
 
 /// What `Bounds` holds of each target.
@@ -89,6 +94,105 @@ pub fn Bounds.coverage(b: Bounds) -> f64 {
         }
     }
     inside.to_f64() / known.to_f64()
+}
+
+/// Mean pinball loss of the bounds, each at its own level. Lower is better. NaN when no target has a truth and a forecast.
+///
+/// A target without a bound costs as much as the worst bound there. That one is above or below the forecast, as far as the
+/// furthest truth of the node was from its own. A method never gains by giving no bound when its bounds stay within that
+/// distance, and those from the past errors of the node do. So all the methods on the same forecasts have a loss on the same
+/// targets. `pinball_loss` judges the targets with a bound only.
+///
+/// The forecast is the point, or the outer quantile on the side of the bound. The two bounds of an interval count alike, each
+/// at the level of its tail. Compare an interval with other intervals only.
+pub fn Bounds.loss(b: Bounds) -> f64 {
+    let sides: u64 = if is_interval(b) { 2 } else { 1 }
+    if b.levels.len() != b.count * sides { return std.f64.NAN }
+    let size = b.columns * b.origins.len()
+    let sum: f64 = 0.0
+    let count: u64 = 0
+    for node in 0..b.count {
+        let truth = b.of(node, .Truth)
+        let errors = errors_of(b, node, sides)
+        let reach: f64 = 0.0
+        for error in errors {
+            if error.is_finite() { reach = std.f64.max(reach, std.f64.abs(error)) }
+        }
+        for side in 0..sides {
+            let bound = b.of(node, if side + 1 == sides { .Upper } else { .Lower })
+            let level = b.levels[node * sides + side]
+            for i in 0..size {
+                let error = errors[side * size + i]
+                if !error.is_finite() { continue }
+                sum += if bound[i].is_finite() {
+                    tilted_gap(truth[i].to_f64(), bound[i].to_f64(), level)
+                } else {
+                    // The loss is convex in the bound, so the worst one is at an end.
+                    std.f64.max(tilted_gap(error, -reach, level), tilted_gap(error, reach, level))
+                }
+                count += 1
+            }
+        }
+    }
+    if count == 0 { std.f64.NAN } else { sum / count.to_f64() }
+}
+
+/// How far the truths of a node are above their forecasts `[sides, C, O]`: the point, or the outer quantile of each side. Not
+/// finite without one of the two.
+///
+/// With an absolute score and no `points`, the sign is lost. The two bounds are then missing together, and their total cost is
+/// the same for both signs.
+priv fn errors_of(b: Bounds, node: u64, sides: u64) -> Vec<f64> {
+    let truth = b.of(node, .Truth)
+    let score = b.of(node, .Score)
+    let size = truth.len()
+    let depth = b.points.len() / std.num.max(b.count * size, 1)
+    let out = Vec.with_capacity<f64>(sides * size)
+    for side in 0..sides {
+        for i in 0..size {
+            if depth > 1 && score[i].is_finite() {
+                let outer = if side + 1 == sides { depth - 1 } else { 0 }
+                out.push(truth[i].to_f64() - b.points[(node * size + i) * depth + outer].to_f64())
+            } else {
+                out.push(score[i].to_f64())
+            }
+        }
+    }
+    out
+}
+
+/// Share of the targets with a forecast that have no bound, also where the truth is not known yet. An interval needs both of
+/// its bounds. NaN without a forecast.
+pub fn Bounds.unbounded(b: Bounds) -> f64 {
+    let open: u64 = 0
+    let count: u64 = 0
+    for node in 0..b.count {
+        let score = b.of(node, .Score)
+        let lower = b.of(node, .Lower)
+        let upper = b.of(node, .Upper)
+        for i in 0..upper.len() {
+            // A target without a forecast has neither.
+            if lower[i].is_nan() && score[i].is_nan() { continue }
+            count += 1
+            if !upper[i].is_finite() || (is_interval(b) && !lower[i].is_finite()) { open += 1 }
+        }
+    }
+    open.to_f64() / count.to_f64()
+}
+
+/// True when each target has a lower bound too.
+priv fn is_interval(b: Bounds) -> bool { b.levels.len() > b.count }
+
+/// The levels of the bounds, from the level of each node.
+priv fn levels_of(score: Score, levels: [f64]) -> Vec<f64> {
+    if !has_lower(score) { return levels.to_vec() }
+    let out = Vec.with_capacity<f64>(2 * levels.len())
+    for level in levels {
+        let upper = tail_level(level, true)
+        out.push(1.0 - upper)
+        out.push(upper)
+    }
+    out
 }
 
 /// Write the thresholds `[O]` of a column, or the lower and the upper ones `[2, O]` of a `pair`.

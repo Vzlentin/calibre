@@ -29,6 +29,7 @@ pub struct Unknown {}
 priv fn call(name: str, d: Dial) -> str needs { std.tasks.Tasks, std.sys.Stdio } fails { calibre.Invalid, Unknown } {
     match name {
         "Panel.new" | "Panel.complete" => panel_new(name, d)?
+        "Panel.from_rows" => panel_rows(d)?
         "Panel.with_censored" => panel_flagged(d)?
         "Panel.count" | "Panel.periods" | "Panel.data" | "Panel.series" | "Panel.starts" | "Panel.censored" | "Panel.last_periods" | "Panel.values" => panel_read(name, d)?
         "Hierarchy.from_attributes" => tree_new(d)?
@@ -37,6 +38,7 @@ priv fn call(name: str, d: Dial) -> str needs { std.tasks.Tasks, std.sys.Stdio }
         "forecast" => model_forecast(d)?
         "BootstrapEnsemble.draw" | "BootstrapEnsemble.forecast" => bags(name, d)?
         "Forecasts.new" => forecasts_new(d)?
+        "Forecasts.from_rows" => forecasts_rows(d)?
         "Forecasts.count" | "Forecasts.horizon" | "Forecasts.origins" | "Forecasts.points" | "Forecasts.quantiles" | "Forecasts.series" => forecasts_read(name, d)?
         "Forecasts.append" | "Forecasts.to_bytes" | "Forecasts.from_bytes" => forecasts_read(name, d)?
         "Table.from_rows" => table_from(d)?
@@ -53,7 +55,7 @@ priv fn call(name: str, d: Dial) -> str needs { std.tasks.Tasks, std.sys.Stdio }
         "selected_errors" => errors_selected(d)?
         "replay" | "Scores.quantile" | "rollout_closed_loop" => calibrated(name, d)?
         "CalibratorStepper.new" | "CalibratorStepper.record" | "CalibratorStepper.step" | "CalibratorStepper.finish" => calibrated(name, d)?
-        "Bounds.of" | "Bounds.last" | "Bounds.all" | "Bounds.coverage" => bounds_read(name, d)?
+        "Bounds.of" | "Bounds.last" | "Bounds.all" | "Bounds.coverage" | "Bounds.unbounded" | "Bounds.loss" => bounds_read(name, d)?
         "pinball" | "pinball_loss" => losses(name, d)?
         "UnitCosts.critical_ratio" => ratio(d)?
         "InventoryState.new" | "InventoryState.count" | "InventoryState.on_hand" | "InventoryState.in_transit" => state_of(d)?.1

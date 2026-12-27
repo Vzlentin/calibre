@@ -26,9 +26,9 @@ pub trait Calibrator<S> {
     /// Learn from a target that is now complete, once.
     fn learn(m: Self, mut now: S, seen: Outcome) -> () {}
 
-    /// The lower and the upper threshold, for `Score.Asymmetric`. A method that has them also writes `check`,
-    /// which refuses that score by default.
-    fn interval(m: Self, mut now: S, known: Scores) -> (f64, f64) { (std.f64.NEG_INFINITY, m.threshold(mut now, known)) }
+    /// The lower and the upper threshold, for `Score.Asymmetric`. Minus infinity is no lower bound. The library refuses that
+    /// score for a method that does not write `interval`, and asks for one pair before the first score to know it.
+    fn interval(m: Self, mut now: S, known: Scores) -> (f64, f64) { (NOT_WRITTEN, m.threshold(mut now, known)) }
 
     /// The threshold of the first of some columns, for a method of the library that also looks at the next ones. See
     /// `Setup.candidates`.
@@ -38,10 +38,7 @@ pub trait Calibrator<S> {
     priv fn is_saturated(m: Self, now: S) -> bool { false }
 
     /// Refuse settings, levels, a score or a law that the method cannot take. There is one level per node.
-    ///
-    /// The default refuses `Score.Asymmetric`, and a `check` of your own replaces it. So refuse that score there too, or
-    /// write `interval`. Else the lower bound is minus infinity.
-    fn check(m: Self, levels: [f64], score: Score, law: Option<Law>) -> () fails { Invalid } { check_single("this method", score)? }
+    fn check(m: Self, levels: [f64], score: Score, law: Option<Law>) -> () fails { Invalid } {}
 
     /// Refuse a run where no node can ever get a finite bound. `seeded` is true when a finite score of a seed is known
     /// at the first origin.
@@ -50,6 +47,11 @@ pub trait Calibrator<S> {
     /// What the library must know of the method.
     fn setup(m: Self) -> Setup { Setup {} }
 }
+
+/// The lower threshold of the default `interval`, which `has_interval` looks for. Before the first score, a method can
+/// give an infinity, as `Scores.quantile` does, or NaN or `std.f64.MIN` for no bound. So this is the next number above
+/// `std.f64.MIN`, which no method gives.
+priv const NOT_WRITTEN: f64 = -1.7976931348623155e308
 
 /// What the library must know of a method. The defaults fit a method that ranks every known score.
 pub struct Setup {
@@ -383,6 +385,14 @@ priv fn follow<S, M: Calibrator<S>>(m: M, mut now: S, mut known: Scores, when: S
 priv fn cell_at(t: Targets, o: u64) -> [f32] {
     let depth = depth_of(t.quantiles)
     t.cells[o * depth..(o + 1) * depth]
+}
+
+/// True when the method writes `interval`.
+priv fn has_interval<S, M: Calibrator<S>>(m: M, setup: Setup, levels: [f64]) -> bool {
+    let known = new_scores(setup, levels.len(), 0)
+    aim(mut known, 0, levels[0], true)
+    let now = m.initial_state(1.0 - known.level)
+    m.interval(mut now, known).0 != NOT_WRITTEN
 }
 
 /// Refuse a pair of thresholds. A method that is `monotone` needs a score that increases with the truth.

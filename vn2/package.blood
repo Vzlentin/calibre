@@ -3,5 +3,5 @@ Package {
     name: "vn2"
     entry: "vn2.main"
     caps: [.Fs, .Env, .Stdio, .Scheduler]
-    deps: [Dep { name: "calibre", caps: [] }]
+    deps: [Dep { name: "calibre", caps: [.Scheduler] }]
 }

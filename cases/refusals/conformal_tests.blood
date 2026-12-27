@@ -255,6 +255,74 @@ test "a method that needs one threshold on a law only proposes a score that it t
     }
 }
 
+/// A user's method with a check of its own, which says nothing about the score.
+@derive(Copy)
+priv struct Checked { gamma: f64 = 0.1 }
+
+impl calibre.Calibrator<f64> for Checked {
+    fn initial_state(m: Self, alpha: f64) -> f64 { alpha }
+    fn threshold(m: Self, mut rate: f64, known: calibre.Scores) -> f64 { known.quantile(1.0 - rate) }
+    fn learn(m: Self, mut rate: f64, seen: calibre.Outcome) { rate -= m.gamma * seen.error }
+    fn check(m: Self, levels: [f64], score: calibre.Score, law: Option<calibre.Law>) -> () fails { calibre.Invalid } {
+        if m.gamma <= 0.0 { fail calibre.Invalid { reason: "gamma must be above 0" } }
+    }
+}
+
+/// The same with a lower threshold too.
+@derive(Copy)
+priv struct Sided { inner: Checked }
+
+impl calibre.Calibrator<f64> for Sided {
+    fn initial_state(m: Self, alpha: f64) -> f64 { alpha }
+    fn threshold(m: Self, mut rate: f64, known: calibre.Scores) -> f64 { known.quantile(1.0 - rate) }
+    fn interval(m: Self, mut rate: f64, known: calibre.Scores) -> (f64, f64) { (-known.quantile(1.0 - rate), known.quantile(1.0 - rate)) }
+    fn check(m: Self, levels: [f64], score: calibre.Score, law: Option<calibre.Law>) -> () fails { calibre.Invalid } { m.inner.check(levels, score, law)? }
+}
+
+/// The same with a lower threshold that says no bound in its own way, before the first score.
+@derive(Copy)
+priv struct Tailed { inner: Checked, lower: Lower }
+
+@derive(Copy)
+priv enum Lower { Quantile, Fixed { at: f64 } }
+
+impl calibre.Calibrator<f64> for Tailed {
+    fn initial_state(m: Self, alpha: f64) -> f64 { alpha }
+    fn threshold(m: Self, mut rate: f64, known: calibre.Scores) -> f64 { known.quantile(1.0 - rate) }
+    fn interval(m: Self, mut rate: f64, known: calibre.Scores) -> (f64, f64) {
+        (match m.lower { .Quantile => known.quantile(rate), .Fixed { at } => at }, known.quantile(1.0 - rate))
+    }
+    fn check(m: Self, levels: [f64], score: calibre.Score, law: Option<calibre.Law>) -> () fails { calibre.Invalid } { m.inner.check(levels, score, law)? }
+}
+
+test "a method that writes interval runs with a pair of thresholds, whatever its lower one is before the first score" {
+    provide { std.tasks.PoolTasks } {
+        // Without a score, a quantile is +inf at every level.
+        for lower in [Lower.Quantile, .Fixed { at: INF.to_f64() }, .Fixed { at: -INF.to_f64() }, .Fixed { at: std.f64.NAN }, .Fixed { at: std.f64.MIN }, .Fixed { at: std.f64.MAX }] {
+            let m = Tailed { inner: Checked {}, lower }
+            for law in [Option<calibre.Law>.None, .Some(calibre.Law {})] {
+                assert tried(m, score: .Asymmetric, law: law.clone())? == "no refusal"
+            }
+            refused(try calibre.CalibratorStepper.new(next_periods(2, [7, 8]), m, [0.5], .Asymmetric), "no refusal")
+        }
+    }
+}
+
+test "the library refuses a pair of thresholds for a method without interval, also when the method has its own check" {
+    provide { std.tasks.PoolTasks } {
+        let want = "this method moves one threshold, and the score Asymmetric has two: use Signed or Absolute"
+        for law in [Option<calibre.Law>.None, .Some(calibre.Law {})] {
+            assert tried(Checked {}, score: .Asymmetric, law: law.clone())? == want
+            assert tried(Sided { inner: Checked {} }, score: .Asymmetric, law: law.clone())? == "no refusal"
+            assert tried(Checked {}, law: law.clone())? == "no refusal"
+        }
+        refused(try calibre.CalibratorStepper.new(next_periods(2, [7, 8]), Checked {}, [0.5], .Asymmetric), want)
+        refused(try calibre.CalibratorStepper.new(next_periods(2, [7, 8]), Sided { inner: Checked {} }, [0.5], .Asymmetric), "no refusal")
+        // The method's own reason comes first.
+        assert tried(Checked { gamma: 0.0 }, score: .Asymmetric)? == "gamma must be above 0"
+    }
+}
+
 test "a setting per node says which one it is, and how many values or which value it has" {
     provide { std.tasks.PoolTasks } {
         assert tried(calibre.Bci { cost_weights: [1.0, 2.0, 3.0] })? == "cost_weights has 3 values for 2 nodes: give one per node"

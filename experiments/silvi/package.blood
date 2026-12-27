@@ -4,7 +4,7 @@ Package {
     entry: "versus.main"
     caps: [.Fs, .Env, .Stdio, .Scheduler]
     deps: [
-        Dep { name: "calibre", caps: [] }
+        Dep { name: "calibre", caps: [.Scheduler] }
         Dep { name: "cases", caps: [.Fs, .Env, .Stdio, .Scheduler] }
         Dep { name: "silvi", caps: [.Fs, .Scheduler] }
     ]

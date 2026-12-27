@@ -46,8 +46,9 @@ The bounds come from the errors of the past forecasts. That is conformal predict
 | You have | Start from |
 |---|---|
 | sales | the program above |
+| a file with a row per product and day | `calibre.Panel.from_rows`, which takes the rows in any order |
+| forecasts from another tool | `calibre.Forecasts.from_rows`, then `replay` as above |
 | sales and a stock, and you want to know what to order | [Order every Monday](#order-every-monday) |
-| forecasts from another tool | `blood show --docs calibre.Forecasts.new`, then `replay` as above |
 | a method of your own | [Add a method](#add-a-method) |
 
 The whole pipeline is five verbs: `forecast`, `combine`, `reconcile`, `replay` and `rollout`.
@@ -55,26 +56,23 @@ The whole pipeline is five verbs: `forecast`, `combine`, `reconcile`, `replay` a
 [`vn2/pipeline.blood`](vn2/pipeline.blood) runs all five, from the sales to the orders.
 [`experiments/m5_orders`](experiments/m5_orders) does the same on all of M5.
 
-This starts a program of your own from the first one, then lists what the library has:
+Your own program needs no clone of this repository. Start it in any folder, and put the code above in its `main.blood`, with
+`namespace my_shop`:
 
 ```sh
-blood new examples/my_shop
-(cd examples/my_shop && blood pkg add ../../core --name calibre)
-sed 's/^namespace first/namespace my_shop/' examples/first/first.blood > examples/my_shop/main.blood
-blood run my_shop.main
-blood map core --docs
+blood new my_shop && cd my_shop
+blood pkg add github:Vzlentin/calibre --branch blood --path core --name calibre --caps Scheduler
+blood run
+blood map calibre --docs      # what the library has
 ```
+
+`Scheduler` lets the library run its tasks in parallel. The library asks for nothing else, so it can't read a file or the
+network.
+`package.lock` keeps the commit, until `blood pkg update calibre`.
 
 `blood show calibre.RollingSplit` gives the settings of a method and their defaults, and `blood show --docs calibre.replay`
 the doc of a function. The map leaves out the functions of a contract, such as `policy.order`: `blood show calibre.Policy`
 has them.
-
-To keep your program outside of this repository, put a `workspace.blood` in the folder that holds both. Then run
-`blood pkg add` with the path from your program to `core`:
-
-```text
-Workspace { members: ["my_shop", "calibre/core"] }
-```
 
 This branch is a rewrite of the Python library on `main`. It's early, and Blood itself is pre-alpha.
 
@@ -146,14 +144,15 @@ blood run new_method.main
 
 ```text
 method         coverage   pinball loss   no bound
-SettlingAci    88.3%      8.59           17.2%
-Aci            89.6%      8.12           38.5%
-RollingSplit   89.1%      8.51           7.5%
-ConformalPid   86.9%      7.65           7.5%
+SettlingAci    88.3%      32.30          17.2%
+Aci            89.6%      55.03          38.5%
+RollingSplit   89.1%      16.87          7.5%
+ConformalPid   86.9%      16.07          7.5%
 ```
 
-A bound at 90% should cover 90% of the weeks, with a low loss. A week without a bound counts as covered and has no loss,
-so read the last column first: `Aci` has the second lowest loss, but only on 61% of the weeks.
+A bound at 90% should cover 90% of the weeks, with a low loss. A week without a bound costs as much as the worst bound that
+the errors of its shop could give. So the four losses are over the same weeks, and `Aci` pays for the 38.5% where it gives
+none.
 
 The other steps of the pipeline have a contract too:
 

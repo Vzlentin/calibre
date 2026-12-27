@@ -3,5 +3,5 @@ Package {
     name: "abuse"
     entry: "abuse.main"
     caps: [.Env, .Stdio, .Scheduler]
-    deps: [Dep { name: "calibre", caps: [] }]
+    deps: [Dep { name: "calibre", caps: [.Scheduler] }]
 }

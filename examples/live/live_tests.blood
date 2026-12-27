@@ -8,25 +8,48 @@ const MONDAYS: u64 = 6
 const ON_HAND: [f32; 3] = [20.0, 35.0, 5.0]
 const IN_TRANSIT: [f32; 6] = [12.0, 8.0, 0.0, 9.0, 14.0, 14.0]
 
-/// A line per product: its name, then a number per column.
-priv fn csv(header: str, columns: u64, cell: (u64, u64) -> f32) -> str {
-    let text = "product"
-    for c in 0..columns { text.push(",$header$c") }
-    for s in 0..PRODUCTS {
-        text.push("\np$s")
-        for c in 0..columns { text.push(",${cell(s, c)}") }
+/// The sales of the first `known` weeks, with the last week first. The first 5 weeks are too old, and are not in the file.
+priv fn sales_file(sold: [f32], weeks: u64, known: u64) -> str {
+    let text = "product,week,units"
+    for back in 1..=known - 5 {
+        // 1970-01-05 is a Monday.
+        let monday = std.time.civil_from_days(4 + 7 * (2900 + known - back).to_i64())
+        for s in 0..PRODUCTS { text.push("\np$s,$monday,${sold[s * weeks + known - back]}") }
     }
     text
 }
 
-/// True when the library refuses the week.
-priv fn is_refused() -> bool needs { std.sys.Fs, std.tasks.Tasks } {
+/// The stock of each product, then what arrives in the next two weeks.
+priv fn stock_file(stock: [f32], transit: [f32]) -> str {
+    let text = "product,stock,this_week,next_week"
+    for s in 0..PRODUCTS { text.push("\np$s,${stock[s]},${transit[2 * s]},${transit[2 * s + 1]}") }
+    text
+}
+
+/// Why the shop gets no orders this week, empty when it gets them.
+priv fn refusal() -> str needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
     try {
         order_week("/shop")?
-        false
+        ""
     } catch {
-        calibre.Invalid { .. } => true
-        std.sys.IoError { .. } | BadFile { .. } => false
+        calibre.Invalid { reason } => reason
+        _ => ?
+    }
+}
+
+test "a product can start late, and it needs a row for the last week" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/shop")?
+        std.sys.write_text("/shop/stock.csv", stock_file(ON_HAND, IN_TRANSIT))?
+        // The rows of the last week come first.
+        let lines = sales_file([(i % 7).to_f32() for i in 0..PRODUCTS * 60], 60, 60).lines()
+        for (gone, start) in [(2u64, "/shop/sales.csv: p1 has no row for the last week"), (lines.len() - 2, "")] {
+            assert lines[gone].starts_with("p1,")
+            std.sys.write_text("/shop/sales.csv", std.text.join([lines[i].clone() for i in 0..lines.len() if i != gone], "\n"))?
+            let why = refusal()?
+            assert why.starts_with(start) && why.is_empty() == start.is_empty()
+            assert std.sys.Fs.exists("/shop/orders.csv")? == why.is_empty() && std.sys.Fs.exists("/shop/forecasts.bin")? == why.is_empty()
+        }
     }
 }
 
@@ -55,8 +78,8 @@ test "six Mondays give the orders of one backtest, and no Monday orders twice" {
         let transit = IN_TRANSIT.to_vec()
         for monday in 0..MONDAYS {
             let known = FIRST_MONDAY + monday + 1
-            std.sys.write_text("/shop/sales.csv", csv("w", known) { s, c => sold[s * weeks + c] })?
-            std.sys.write_text("/shop/stock.csv", csv("s", 1 + LEAD_TIME) { s, c => if c == 0 { stock[s] } else { transit[s * LEAD_TIME + c - 1] } })?
+            std.sys.write_text("/shop/sales.csv", sales_file(sold, weeks, known))?
+            std.sys.write_text("/shop/stock.csv", stock_file(stock, transit))?
             order_week("/shop")?
             let written = std.sys.Fs.read_text("/shop/orders.csv")?
             let lines = written.lines()
@@ -74,7 +97,7 @@ test "six Mondays give the orders of one backtest, and no Monday orders twice" {
                 transit[s * LEAD_TIME + 1] = order
             }
             // The same Monday again: the week already has its orders.
-            assert is_refused()
+            assert refusal()?.contains("already has forecasts")
             assert std.sys.Fs.read_text("/shop/orders.csv")? == written
         }
     }

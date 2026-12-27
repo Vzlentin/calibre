@@ -1,49 +1,45 @@
-// The files of `live`: one line per product, its name first, then a number per column. No quotes.
+// The files of `live`: a header, then a line per row with commas between its cells. No quotes.
 namespace live
 
-/// A file with another layout.
-pub struct BadFile { pub path: str, pub reason: str }
-
-priv struct Rows { names: Vec<str>, values: Vec<f32> }
-
-/// The numbers of each product, after a header.
-priv fn read_rows(path: str) -> Rows needs { std.sys.Fs } fails { std.sys.IoError, BadFile } {
+/// The lines of a file, each in `width` cells. The first one is the header.
+priv fn read_rows(path: str, width: u64) -> Vec<Vec<str>> needs { std.sys.Fs } fails { std.sys.IoError, calibre.Invalid } {
     let text = std.sys.Fs.read_text(path) catch {
-        std.Malformed { .. } => fail BadFile { path: path.clone(), reason: "the file is not UTF-8" }
+        std.Malformed { .. } => fail calibre.Invalid { reason: "$path: the file is not UTF-8" }
         _ => ?
     }
-    let lines = text.lines()
-    if lines.len() < 2 { fail BadFile { path: path.clone(), reason: "it needs a header and a product" } }
-    let width = lines[0].split(",").len()
-    let out = Rows { names: [], values: [] }
-    for i in 1..lines.len() {
-        let cells = lines[i].split(",")
-        if cells.len() != width { fail BadFile { path: path.clone(), reason: "line ${i + 1} has ${cells.len()} cells for $width columns" } }
-        out.names.push(cells[0].clone())
-        for c in 1..width {
-            let x = std.num.parse_f32(cells[c]) ?? std.f32.NAN
-            if !x.is_finite() { fail BadFile { path: path.clone(), reason: "line ${i + 1} has '${cells[c]}' in column ${c + 1}, and it must be a number: each line is a product, then a number per column" } }
-            out.values.push(x)
-        }
+    let rows = [line.split(",") for line in text.lines()]
+    if rows.len() < 2 { fail calibre.Invalid { reason: "$path: it needs a header and a product" } }
+    for i in 0..rows.len() {
+        if rows[i].len() != width { fail calibre.Invalid { reason: "$path: line ${i + 1} has ${rows[i].len()} cells for $width columns" } }
     }
-    out
+    rows
 }
 
-/// A column per week, from the first week of the shop to yesterday. The weeks never leave the file:
-/// the saved forecasts count them from the first one.
-priv fn read_sales(path: str) -> calibre.Panel needs { std.sys.Fs } fails { std.sys.IoError, BadFile, calibre.Invalid } {
-    let Rows { names, values } = read_rows(path)?
-    calibre.Panel.complete(move names, move values)?
+/// The number in the column `c` of the row `i`.
+priv fn number(path: str, rows: [Vec<str>], i: u64, c: u64) -> f32 fails { calibre.Invalid } {
+    let x = std.num.parse_f32(rows[i][c]) ?? std.f32.NAN
+    if !x.is_finite() { fail calibre.Invalid { reason: "$path: line ${i + 1} has '${rows[i][c]}' in column ${c + 1}, and it must be a number" } }
+    x
 }
 
-/// The stock, then the units that arrive in the week after the last sales, in the week after that one, and so on.
-priv fn read_stock(path: str, products: [str]) -> calibre.InventoryState needs { std.sys.Fs } fails { std.sys.IoError, BadFile, calibre.Invalid } {
-    let Rows { names, values } = read_rows(path)?
-    if !names.view_of().eq(products) { fail BadFile { path: path.clone(), reason: "it needs the products of the sales, in the same order" } }
-    let width = values.len() / names.len()
-    let on_hand = [values[s * width] for s in 0..names.len()]
-    let in_transit = [values[i] for i in 0..values.len() if i % width > 0]
-    calibre.InventoryState.new(move on_hand, move in_transit)?
+/// A row per product and week. The weeks count from 1970, so the saved forecasts keep theirs when old rows leave the file.
+priv fn read_sales(path: str) -> calibre.Panel needs { std.sys.Fs } fails { std.sys.IoError, calibre.Invalid } {
+    let rows = read_rows(path, 3)?
+    let mondays = [std.time.parse_date(rows[i][1]) catch { _ => fail calibre.Invalid { reason: "$path: line ${i + 1} has '${rows[i][1]}' in column 2, and it must be a date, such as 2026-06-01" } } for i in 1..rows.len()]
+    let weeks = [std.time.days_from_civil(monday).to_u64() / 7 for monday in mondays]
+    let sales = calibre.Panel.from_rows([rows[i][0].clone() for i in 1..rows.len()], weeks, [number(path, rows, i, 2)? for i in 1..rows.len()])?
+    // A panel takes a product that ends early, and the order would then come from old sales.
+    let units = sales.values(sales.periods() - 1..sales.periods())?
+    if units.find_index({ x => x.is_nan() }) is .Some(s) { fail calibre.Invalid { reason: "$path: ${sales.series()[s]} has no row for the last week: write 0 for a week without a sale, or take the product out of both files and delete forecasts.bin" } }
+    sales
+}
+
+/// A row per product: the stock, then the units that arrive in the week after the last sales, and in the week after that one.
+priv fn read_stock(path: str, products: [str]) -> calibre.InventoryState needs { std.sys.Fs } fails { std.sys.IoError, calibre.Invalid } {
+    let rows = read_rows(path, 2 + LEAD_TIME)?
+    if [rows[i][0].clone() for i in 1..rows.len()] != products.to_vec() { fail calibre.Invalid { reason: "$path: it needs the products of the sales, sorted by name" } }
+    let in_transit = [number(path, rows, 1 + k / LEAD_TIME, 2 + k % LEAD_TIME)? for k in 0..LEAD_TIME * products.len()]
+    calibre.InventoryState.new([number(path, rows, i, 1)? for i in 1..rows.len()], move in_transit)?
 }
 
 /// The orders, each with the bound that it comes from: `inf` while the past errors are too few for one.

@@ -255,6 +255,6 @@ priv fn stepped_bounds<S, M: Calibrator<S>>(s: CalibratorStepper<S, M>, truths: 
     }
     Bounds {
         cells: move cells, points: s.book.targets.points.clone(), censored: s.book.censored.clone(), count, columns: s.book.targets.columns
-        origins: origins.to_vec(), claim: claim_so_far(s)
+        origins: origins.to_vec(), claim: claim_so_far(s), levels: levels_of(score, s.book.levels)
     }
 }

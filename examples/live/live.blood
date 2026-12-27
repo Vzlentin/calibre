@@ -9,7 +9,7 @@ const COSTS: calibre.UnitCosts = calibre.UnitCosts { holding: 0.2, shortage: 1.0
 /// A bound comes from the past errors, and an error is a sale minus its forecast. The sales are in the
 /// books of the shop, so the forecasts are all that this program must remember. When the products change, delete
 /// `forecasts.bin`: the next run makes the forecasts of the last year again.
-pub fn order_week(folder: str) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, BadFile, calibre.Invalid } {
+pub fn order_week(folder: str) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, calibre.Invalid } {
     let sales = read_sales("$folder/sales.csv")?
     let stock = read_stock("$folder/stock.csv", sales.series())?
     let last_week = sales.periods() - 1
@@ -39,20 +39,20 @@ priv fn forecast_from(sales: calibre.Panel, origins: [u64]) -> calibre.Forecasts
 }
 
 /// `blood run live.main -- FOLDER`, once a week. A second run in the same week is refused, so it never orders twice.
-/// The folder has two files, with the products in the same order, and gets the orders in a third one:
+/// The folder has two files, and gets the orders in a third one:
 ///
-///     sales.csv     product,w1,w2,w3                   the units of each week, from the first one to last week
-///                   coffee,52,47,55
-///     stock.csv     product,stock,this_week,next_week  the stock, then what arrives this week and next week
-///                   coffee,20,12,8
+///     sales.csv     product,week,units                 a row per product and week, in any order: the Monday of the week,
+///                   coffee,2026-06-01,52               then the units, 0 in a week without a sale
+///     stock.csv     product,stock,this_week,next_week  the stock, then what arrives this week and next week, with the
+///                   coffee,20,12,8                     products sorted by name
 ///     orders.csv    product,order,at_most              the order, and the most that the product should sell in the
 ///                                                      week it is for
 ///
-/// This week starts on the Monday of the run. A truck that came before the run is already in the stock.
+/// This week starts on the Monday of the run. A truck that came before the run is already in the stock. A product can start
+/// late in `sales.csv`, but it needs a row for the last week.
 ///
 /// The order is `at_most` minus the stock that should be left when it arrives, as a whole number. An order needs 13 weeks
-/// of sales, and a bound needs 20. Each product needs a number for each week: `calibre.Panel.new` takes products that
-/// start late.
+/// of sales, and a bound needs 20. When the library refuses the sales, it counts the weeks from 1970.
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     let args = std.os.args()
     if args.len() != 1 {
@@ -63,7 +63,6 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
         provide { std.tasks.PoolTasks } { order_week(args[0])? }
         0
     } catch {
-        BadFile { path, reason } => { std.sys.Stdio.eprintln("live: $path: $reason"); 1 }
         calibre.Invalid { reason } => { std.sys.Stdio.eprintln("live: $reason"); 1 }
         std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("live: $path: $kind"); 1 }
     }

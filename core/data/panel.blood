@@ -22,7 +22,7 @@ priv fn product_of(sizes: [u64]) -> Option<u64> {
 /// The histories of `S` series on one calendar of `T` periods. A series can start late and end early, but it has a value
 /// in each period between: write 0 where nothing happened.
 ///
-/// `Panel.complete` and `Panel.new` are the only ways in, so every other function trusts the arrays.
+/// `Panel.from_rows` and `Panel.complete` go through `Panel.new`, the only way in, so every other function trusts the arrays.
 pub struct Panel {
     /// Name of each series. No two are the same.
     priv series: Vec<str>

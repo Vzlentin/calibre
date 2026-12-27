@@ -3,5 +3,5 @@ Package {
     name: "m5"
     entry: "m5.main"
     caps: [.Fs, .Env, .Stdio, .Scheduler]
-    deps: [Dep { name: "calibre", caps: [] }]
+    deps: [Dep { name: "calibre", caps: [.Scheduler] }]
 }

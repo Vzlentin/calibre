@@ -24,9 +24,10 @@
 ///     C targets per node   L periods until an order arrives
 ///
 /// So `[S, H, O]` has all the values of the first series first, and the origins of a step next to each other. NaN is an
-/// unknown value. The library reads no file, clock or environment.
+/// unknown value. The library reads no file, clock or environment: `Panel.from_rows` and `Forecasts.from_rows` take the rows
+/// that you read.
 ///
 /// A `Law` is an option of `replay`, next to any method: nodes then share their scores, or a value is only a lower limit.
 /// Papers have other names for two of these pairs: `RollingSplit` with a Kaplan-Meier law is KMSplit, and `Aci` with one is
 /// KMACI.
-Package { name: "calibre", caps: [], test_caps: [.Scheduler] }
+Package { name: "calibre", caps: [.Scheduler] }

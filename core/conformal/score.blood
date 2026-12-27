@@ -43,6 +43,9 @@ priv fn reads_quantiles(score: Score) -> bool { score is .Cqr | .UpperQuantiles 
 /// True for a score whose threshold is a probability on the quantile curve.
 priv fn on_curve(score: Score) -> bool { score is .UpperQuantiles | .NestedQuantiles }
 
+/// True for a score whose bounds have a lower one.
+priv fn has_lower(score: Score) -> bool { !(score is .Signed | .UpperQuantiles) }
+
 /// True for a score that never decreases when the truth increases. A censored truth is then a lower
 /// limit of the score too.
 priv fn is_monotone(score: Score) -> bool { score is .Signed | .Asymmetric | .UpperQuantiles }

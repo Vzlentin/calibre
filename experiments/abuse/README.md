@@ -190,11 +190,11 @@ What each public type takes. The fields of a type marked * are public and only c
 
 | Type | What it takes |
 |---|---|
-| `Panel` | From `Panel.new` or `Panel.complete`: unique ids, one or more finite values per series, inside the calendar |
+| `Panel` | From `Panel.new`, `Panel.complete` or `Panel.from_rows`: unique ids, one or more finite values per series, inside the calendar |
 | `Attribute` *, `HierarchyOptions` * | One text per series, levels that name attributes |
 | `Group` * | A name that no other node has, and one or more positions of series, each one once |
 | `Hierarchy` | From `from_attributes` or `Hierarchy.new`: bottom series first, members in increasing order |
-| `Forecasts` | From `Forecasts.new` or `from_bytes`: unique names, a value per series, step, origin and quantile, NaN for none, origins and quantiles in strict order |
+| `Forecasts` | From `Forecasts.new`, `from_rows` or `from_bytes`: unique names, a value per series, step, origin and quantile, NaN for none, origins and quantiles in strict order |
 | `FitErrors` | From `FitErrors.new`: unique names, a value per series, step and origin, finite or NaN, origins in strict order |
 | `ForecastOptions` * | A `max_history` that the model can use, or none |
 | `SeasonalNaive` *, `WindowAverage` *, `Ar1` *, `SeasonalArima` * | A season or a window from 1, `min_samples` up to the window, a slope limit in (0, 1) |
@@ -252,7 +252,9 @@ and fewer refusals than here give status 1. "Faults" are the numbers above.
 | `Bounds.all` | Bounds with all their cells, not checked | 55 | 0 | 7 |
 | `Bounds.coverage` | The same | 55 | 0 | 7 |
 | `Bounds.last` | The same, and a node below the count | 58 | 3 | 7 |
+| `Bounds.loss` | The same. Without a level per bound, it is NaN | 55 | 0 | 7 |
 | `Bounds.of` | The same, and a node below the count | 58 | 3 | 7 |
+| `Bounds.unbounded` | The same | 55 | 0 | 7 |
 | `Scores.quantile` | Any level. NaN gives no bound | 223 | 95 |  |
 | `pinball` | Any numbers, and a level in (0, 1) | 74 | 9 |  |
 | `pinball_loss` | A bound per truth, a level in (0, 1) | 82 | 17 |  |
@@ -294,6 +296,8 @@ and fewer refusals than here give status 1. "Faults" are the numbers above.
 | `Panel.starts` | Nothing | 53 | 0 |  |
 | `Panel.values` | A range of the calendar | 65 | 4 |  |
 | `Panel.with_censored` | One flag for each value | 57 | 3 |  |
+| `Forecasts.from_rows` | Columns of one length, each period after its origin, every step up to the last one, a series, an origin and a period only once together | 78 | 22 |  |
+| `Panel.from_rows` | Columns of one length, finite values, one row for each period from the first to the last one of a series | 69 | 19 |  |
 | `Boosted.predict` | A table with the columns of the fit | 594 | 203 | 5 |
 | `Booster.fit` | A row per target, finite targets, from 0 and one above 0 for Poisson and Tweedie | 583 | 196 | 5 |
 | `BootstrapEnsemble.draw` | Origins in strict order, a history limit that holds the lags and 2 more, or none | 174 | 36 | 5 |

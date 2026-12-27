@@ -1,0 +1,163 @@
+namespace calibre
+
+/// Gives these thresholds, one per origin, to every node.
+priv struct Written { lowers: Vec<f64> = [], uppers: Vec<f64> }
+
+impl Calibrator<u64> for Written {
+    fn initial_state(m: Self, alpha: f64) -> u64 { 0 }
+
+    fn threshold(m: Self, mut now: u64, known: Scores) -> f64 {
+        now += 1
+        m.uppers[now - 1]
+    }
+
+    fn interval(m: Self, mut now: u64, known: Scores) -> (f64, f64) {
+        now += 1
+        (m.lowers[now - 1], m.uppers[now - 1])
+    }
+}
+
+/// The bounds of `m` on the next period of each node, at the origins 0, 1 and so on. Every forecast is 10, and `truths` has
+/// a row per node from the period 1 on.
+priv fn bounds_with(m: Written, truths: [f32], level: [f64], score: Score) -> Bounds needs { std.tasks.Tasks } fails { Invalid } {
+    let count = level.len()
+    let width = truths.len() / count
+    let sales: Vec<f32> = []
+    for s in 0..count {
+        sales.push(0.0)
+        sales.append_copy(truths[s * width..(s + 1) * width].to_vec())
+    }
+    let n = m.uppers.len()
+    let f = Forecasts.new(named(count), Vec.filled<f32>(count * n, 10.0), 1, [o for o in 0..n])?
+    replay(f, m, full(sales, count)?, target: .Step, level: level, score: score)?
+}
+
+priv fn near_to(a: f64, b: f64) -> bool { std.f64.abs(a - b) < 1e-9 }
+
+const NONE: f64 = std.f64.INFINITY
+
+test "the loss is at the level of each node, and a target without a bound costs the worst bound" {
+    provide { std.tasks.PoolTasks } {
+        // The last target of each node has no truth yet, and it has a bound.
+        let b = bounds_with(Written { uppers: [NONE, 1.0, -NONE, 3.0] }, [12.0, 9.0, 14.0, 10.0, 8.0, 12.0], [0.75, 0.5], .Signed)?
+        // The furthest truth of the first node is 4 from its forecast, so its worst bounds are 6 and 14. At 0.75, it costs
+        // 0.75 * 6 above 6, 0.25 * 2 below 11, and 0.75 * 8 above 6. The worst bounds of the second node are 8 and 12. At 0.5,
+        // it costs 0.5 * 2 from both, 0.5 * 3 below 11, and 0.5 * 4 above 8.
+        assert near_to(b.loss(), (4.5 + 0.5 + 6.0 + 1.0 + 1.5 + 2.0) / 6.0)
+        // Two of the four bounds of each node, with the one that is not known yet.
+        assert b.unbounded() == 0.5
+        assert b.levels == [0.75, 0.5]
+        // Bounds that a user makes can have no level, or too few.
+        assert Bounds { levels: [], ..b.clone() }.loss().is_nan() && Bounds { levels: [0.75], ..b.clone() }.loss().is_nan()
+    }
+}
+
+/// The same bounds, without those of some targets of the first node.
+priv fn without(b: Bounds, targets: std.Range) -> Bounds {
+    let size = b.columns * b.origins.len()
+    let cells = b.cells.clone()
+    for i in targets {
+        cells[place_of(.Lower, size) + i] = std.f32.NEG_INFINITY
+        cells[place_of(.Upper, size) + i] = std.f32.INFINITY
+    }
+    Bounds { cells: move cells, ..b.clone() }
+}
+
+test "a method never gains by giving no bound, with each score and level" {
+    provide { std.tasks.PoolTasks } {
+        // The truths are whole numbers from 20 to 80 around a middle that moves, and the outer quantiles are good bounds at 0.9.
+        let n: u64 = 150
+        let random = std.rand.seeded(5)
+        let sales: Vec<f32> = [0.0]
+        let fans: Vec<f32> = []
+        for o in 0..n {
+            let shift = 10 * (o % 5)
+            sales.push((20 + shift + random.below(61)).to_f32())
+            for q in [23u64, 35, 50, 65, 77] { fans.push((q + shift).to_f32()) }
+        }
+        let origins = [o for o in 0..n]
+        let truth = full(sales, 1)?
+        let forecasts = [
+            Forecasts.new(named(1), [fans[5 * o + 2] for o in 0..n], 1, origins.clone())?
+            Forecasts.new(named(1), [fans[5 * (k / 2) + 4 * (k % 2)] for k in 0..2 * n], 1, origins.clone(), [0.05, 0.95])?
+            Forecasts.new(named(1), fans, 1, origins, [0.05, 0.25, 0.5, 0.75, 0.95])?
+        ]
+        for (score, at) in [(Score.Signed, 0u64), (.Absolute, 0), (.Asymmetric, 0), (.Cqr, 1), (.UpperQuantiles, 2), (.NestedQuantiles, 2)] {
+            for level in [0.5f64, 0.6, 0.9, 0.95] {
+                let found: Vec<Bounds> = [replay(forecasts[at], RollingSplit {}, truth, target: .Step, level: [level], score: score)?]
+                if !(score is .Asymmetric) { found.push(replay(forecasts[at], Aci {}, truth, target: .Step, level: [level], score: score)?) }
+                for b in found {
+                    let loss = b.loss()
+                    assert loss < without(b, 0..n).loss()
+                    for i in 0..n { assert loss <= without(b, i..i + 1).loss() }
+                }
+            }
+        }
+    }
+}
+
+test "without a missing bound, the loss has the bits of pinball_loss" {
+    provide { std.tasks.PoolTasks } {
+        let b = bounds_with(Written { uppers: [2.0, 2.0, 2.0, 2.0] }, [10.0, 11.0, 30.0, 12.0], [0.9], .Signed)?
+        assert b.unbounded() == 0.0 && b.loss() == pinball_loss(b.all(.Truth), b.all(.Upper), 0.9)?
+    }
+}
+
+test "an interval has a loss for each of its bounds, and needs both of them" {
+    provide { std.tasks.PoolTasks } {
+        let truths: [f32; 3] = [12.0, 9.0, 14.0]
+        let b = bounds_with(Written { lowers: [-1.0, -NONE, -2.0], uppers: [NONE, 3.0, 1.0] }, truths, [0.5], .Asymmetric)?
+        assert b.levels == [0.25, 0.75]
+        // The bounds are 9 and none, none and 13, 8 and 11. A lower bound costs 0.25 for a unit above it and 0.75 below it. The
+        // worst upper bound of 12 is 6, and the worst lower bound of 9 is 14.
+        assert near_to(b.loss(), (0.75 + 4.5 + 3.75 + 1.0 + 1.5 + 2.25) / 6.0)
+        assert near_to(b.unbounded(), 2.0 / 3.0)
+
+        // The worst bounds are 6 and 14. For the truths 12 and 7, the two sides of the first node cost 0.75 * 6 + 0.25 * 6 and
+        // 0.25 * 7 + 0.75 * 7, and those of the second one 0.875 * 6 + 0.875 * 2 and 0.125 * 7 + 0.875 * 7.
+        // Then the bounds are 5 and 15, at 0.25 and 0.75 for the first node, and at 0.125 and 0.875 for the second one.
+        let c = bounds_with(Written { uppers: [NONE, NONE, 5.0] }, [12.0, 7.0, 14.0, 12.0, 7.0, 14.0], [0.5, 0.75], .Absolute)?
+        assert near_to(c.loss(), (6.0 + 7.0 + 0.25 * 9.0 + 0.25 * 1.0 + 7.0 + 7.0 + 0.125 * 9.0 + 0.125 * 1.0) / 12.0)
+        assert near_to(c.unbounded(), 2.0 / 3.0)
+    }
+}
+
+test "without a bound, quantile forecasts have their worst bounds around the outer quantiles" {
+    provide { std.tasks.PoolTasks } {
+        let sales = full([0.0, 12.0, 1.0], 1)?
+        let f = Forecasts.new(named(1), [2.0, 5.0, 9.0, 2.0, 5.0, 9.0], 1, [0, 1], [0.1, 0.5, 0.9])?
+        let silent = Written { uppers: [NONE, NONE] }
+        // The truth 1 is 8 below the upper quantile 9. So the worst bounds are 1 and 17: 11 below 12, and 16 above 1.
+        let upper = replay(f, silent, sales, target: .Step, level: [0.5], score: .UpperQuantiles)?
+        assert near_to(upper.loss(), (0.5 * 11.0 + 0.5 * 16.0) / 2.0) && upper.unbounded() == 1.0
+        // The truth 12 is 10 above the lower quantile 2. So the worst upper bounds are -1 and 19, and the lower ones -8 and 12.
+        let nested = replay(f, silent, sales, target: .Step, level: [0.5], score: .NestedQuantiles)?
+        assert near_to(nested.loss(), (0.75 * 13.0 + 0.25 * 18.0 + 0.25 * 20.0 + 0.75 * 11.0) / 4.0) && nested.unbounded() == 1.0
+        let two = Forecasts.new(named(1), [2.0, 9.0, 2.0, 9.0], 1, [0, 1], [0.1, 0.9])?
+        let cqr = replay(two, silent, sales, target: .Step, level: [0.5], score: .Cqr)?
+        assert cqr.loss() == nested.loss() && cqr.unbounded() == 1.0
+    }
+}
+
+test "bounds without a truth have no loss, and a target without a forecast is not one without a bound" {
+    provide { std.tasks.PoolTasks } {
+        let sales = full([1.0, 2.0, 3.0, 4.0], 2)?
+        // The next period is after the panel.
+        let ahead = replay(Forecasts.new(named(2), [5.0, std.f32.NAN], 1, [1])?, RollingSplit {}, sales, target: .Step, level: [0.5])?
+        assert ahead.loss().is_nan() && ahead.unbounded() == 1.0
+        let none = replay(Forecasts.new(named(2), [std.f32.NAN, std.f32.NAN], 1, [0])?, RollingSplit {}, sales, target: .Step, level: [0.5])?
+        assert none.loss().is_nan() && none.unbounded().is_nan()
+    }
+}
+
+test "the bounds of a closed loop have a loss too" {
+    provide { std.tasks.PoolTasks } {
+        let f = Forecasts.new(named(2), Vec.filled<f32>(12, 4.0), 1, [o for o in 0..6u64])?
+        let demand: Vec<f32> = [3.0, 5.0, 4.0, 6.0, 2.0, 4.0, 8.0, 1.0, 4.0, 7.0, 3.0, 5.0]
+        let costs = UnitCosts { holding: 0.2, shortage: 1.0 }
+        // This method always has a bound.
+        let b = rollout_closed_loop(InventoryState.new([4.0, 4.0], [])?, OrderUpTo { lead_time: 0 }, f, QuantileTracker { lr: 1.0, start: 1.0 }, demand, costs, level: [0.75])?.bounds
+        assert b.levels == [0.75, 0.75] && b.unbounded() == 0.0
+        assert b.loss() > 0.0 && b.loss() == pinball_loss(b.all(.Truth), b.all(.Upper), 0.75)?
+    }
+}

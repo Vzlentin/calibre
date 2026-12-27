@@ -31,6 +31,41 @@ priv fn panel_new(name: str, d: Dial) -> str needs { std.sys.Stdio } fails { cal
     panel_fault(calibre.Panel.new(move series, periods, move data, move indptr, move starts)?)
 }
 
+/// The names of the rows of a table: `size` rows for each usual series.
+priv fn row_names(d: Dial, size: u64) -> Vec<str> needs { std.sys.Stdio } {
+    let names = usual_names()
+    match d.turn("names", ["short", "equal", "mixed"]) {
+        "short" => [names[i / size].clone() for i in 1..3 * size]
+        "equal" => ["a" for _ in 0..3 * size]
+        "mixed" => [names[i % 3].clone() for i in 0..3 * size]
+        _ => [names[i / size].clone() for i in 0..3 * size]
+    }
+}
+
+priv fn panel_rows(d: Dial) -> str needs { std.sys.Stdio } fails { calibre.Invalid } {
+    let names = row_names(d, PERIODS)
+    let periods = d.places("periods", [i % PERIODS for i in 0..3 * PERIODS], PERIODS)
+    let values = d.reals("values", sales(d, 3 * PERIODS))
+    // One empty column is refused for its length.
+    if d.turn("arrays", ["empty"]) == "empty" { names.clear(); periods.clear(); values.clear() }
+    let p = calibre.Panel.from_rows(names, periods, values)?
+    if p.data().len() != names.len() { return "a panel does not have one value for each row" }
+    panel_fault(p)
+}
+
+priv fn forecasts_rows(d: Dial) -> str needs { std.sys.Stdio } fails { calibre.Invalid } {
+    let size = usual_origins().len() * STEPS
+    let names = row_names(d, size)
+    let origins = d.places("origins", [FIRST + i % size / STEPS for i in 0..3 * size], LAST)
+    let periods = d.places("periods", [FIRST + i % size / STEPS + i % STEPS + 1 for i in 0..3 * size], LAST + STEPS)
+    let points = d.reals("points", sales(d, 3 * size))
+    if d.turn("arrays", ["empty"]) == "empty" { names.clear(); origins.clear(); periods.clear(); points.clear() }
+    let f = calibre.Forecasts.from_rows(names, origins, periods, points)?
+    let given = points.filter({ x => !x.is_nan() }).len()
+    if f.points().to_vec().filter({ x => !x.is_nan() }).len() != given { return "forecasts lost a row" }
+    forecasts_fault(f)
+}
+
 priv fn panel_flagged(d: Dial) -> str needs { std.sys.Stdio } fails { calibre.Invalid } {
     let p = panel_of(d, "panel")?
     let size = p.data().len()
