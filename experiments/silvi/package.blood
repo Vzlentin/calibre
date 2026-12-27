@@ -1,0 +1,11 @@
+/// Fits the boosted trees of calibre and of silvi on the same rows. `run.py` builds it, next to a copy of silvi.
+Package {
+    name: "versus"
+    entry: "versus.main"
+    caps: [.Fs, .Env, .Stdio, .Scheduler]
+    deps: [
+        Dep { name: "calibre", caps: [] }
+        Dep { name: "cases", caps: [.Fs, .Env, .Stdio, .Scheduler] }
+        Dep { name: "silvi", caps: [.Fs, .Scheduler] }
+    ]
+}

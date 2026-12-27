@@ -1,0 +1,50 @@
+namespace versus.features
+
+priv fn put(mut out: std.bytes.Bytes, values: [f32]) { for v in values { out.push_u32_le(v.to_bits()) } }
+
+/// Write the number of values of a table, then its columns one after another.
+priv fn put_table(mut out: std.bytes.Bytes, x: calibre.Table) {
+    out.push_u32_le((x.rows() * x.columns()).to_u32())
+    for c in 0..x.columns() { put(mut out, x.column(c)) }
+}
+
+/// Write the tables that `GlobalForecaster` makes for one fit and for a one-day forecast at each origin.
+priv fn put_tables(mut w: cases.Words, mut out: std.bytes.Bytes) needs { std.tasks.Tasks } fails { calibre.Invalid } {
+    let days: Vec<i64> = [d.to_i64() for d in w.counts()]
+    let starts = w.counts()
+    let lengths = w.counts()
+    let data = w.reals()
+    let origins = w.counts()
+    let covariates = w.reals()
+    let n = starts.len()
+    let indptr: Vec<u64> = [0]
+    for s in 0..n { indptr.push(indptr[s] + lengths[s]) }
+    let panel = calibre.Panel.new(["s$s" for s in 0..n], days.len() - 1, move data, move indptr, move starts)?
+    let means: Vec<calibre.LagMean> = [
+        .Rolling { lag: 1, window: 7 }, .Rolling { lag: 1, window: 28 }, .Rolling { lag: 7, window: 7 }, .Rolling { lag: 7, window: 28 }
+        .Rolling { lag: 28, window: 28 }
+    ]
+    let global = calibre.GlobalForecaster {
+        calendar: calibre.Calendar.new(move days).with_covariates(move covariates)
+        features: calibre.Features { lags: [1, 7, 14, 28], means: move means, dates: [.DayOfWeek, .Month, .Day] }
+        refit_every: origins.len()
+    }
+    // Two closures cannot write to the same buffer.
+    let fresh = std.bytes.Bytes.new()
+    let _ = global.forecast_with<bool>(panel, origins, 1, 1, { x, y =>
+        put_table(mut out, x)
+        out.push_u32_le(y.len().to_u32())
+        put(mut out, y)
+        let fits: Vec<bool> = [true]
+        .Ok(fits)
+    }, { _, x =>
+        put_table(mut fresh, x)
+        .Ok(Vec.filled<f32>(x.rows(), 0.0))
+    })?
+    out.push_bytes(fresh)
+}
+
+/// `versus.features INPUT OUTPUT`: the M5 tables of `run.py`.
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    provide { std.tasks.PoolTasks } { cases.over_cases() { mut w, mut out => try put_tables(mut w, mut out) } }
+}

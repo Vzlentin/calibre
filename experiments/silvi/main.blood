@@ -1,0 +1,219 @@
+namespace versus
+
+/// Why a run stops.
+priv struct Refused { reason: str }
+
+/// What to fit: a library, or one of them with a setting that the other does not have.
+@derive(Copy)
+priv enum Library {
+    Calibre
+    /// On 70% of the rows and columns for each tree.
+    CalibreDrawn
+    CalibreTweedie
+    Silvi
+    /// Print the time of each step of the fit.
+    SilviParts
+    /// Fit nothing, and give `repeats_of` in the place of the predictions.
+    SilviRepeats
+    SilviStopped
+    /// Split on names.
+    SilviText
+}
+
+priv fn library_of(name: str) -> Library fails { Refused } {
+    match name {
+        "calibre" => .Calibre
+        "calibre-drawn" => .CalibreDrawn
+        "calibre-tweedie" => .CalibreTweedie
+        "silvi" => .Silvi
+        "silvi-parts" => .SilviParts
+        "silvi-repeats" => .SilviRepeats
+        "silvi-stopped" => .SilviStopped
+        "silvi-text" => .SilviText
+        _ => fail Refused { reason: "there is no library $name" }
+    }
+}
+
+/// What both libraries fit.
+@derive(Copy)
+priv struct Settings { trees: u64, leaves: u64, min_leaf: u64, rate: f64 }
+
+/// Little-endian values of 4 bytes, one after another.
+priv fn read_reals(path: str) -> Vec<f32> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read(path)?
+    [std.f32.from_bits(std.bytes.load_u32_le(bytes, 4 * i)) for i in 0..bytes.len() / 4]
+}
+
+/// Say what is done, and wait for a line: `run.py` reads the memory in between.
+priv fn pause(done: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("$done\n")?
+    let line = std.bytes.Bytes.new()
+    let _ = std.sys.Stdio.read_in(mut line)?
+}
+
+/// Time the fit and the prediction of `Booster`.
+priv fn run_calibre(booster: calibre.Booster, x: calibre.Table, y: [f32], fresh: calibre.Table) -> Vec<f32>
+    needs { std.sys.Stdio, std.tasks.Tasks } fails { calibre.Invalid, std.sys.IoError } {
+    pause("ready")?
+    let start = std.perf.now_ns()
+    let model = booster.fit(x, y)?
+    pause("fit ${std.perf.now_ns() - start}")?
+    let middle = std.perf.now_ns()
+    let points = model.predict(fresh)?
+    pause("predict ${std.perf.now_ns() - middle}")?
+    points
+}
+
+/// A column of names, from their codes.
+priv fn names_of(values: [f32]) -> silvi.Values fails { Refused } {
+    let codes: Vec<Option<u32>> = []
+    let count: u64 = 0
+    for x in values {
+        // silvi leaves out a column with more names than that, and only says so in its result.
+        if !(x >= 0.0 && x < 255.0 && x == x.floor()) { fail Refused { reason: "a text column holds codes from 0 to 254, and not $x" } }
+        codes.push(.Some(x.to_u32()))
+        count = std.num.max(count, x.to_u64() + 1)
+    }
+    .Text { codes: move codes, levels: ["level $k" for k in 0..count] }
+}
+
+/// The columns of silvi, from values that lie row by row. Those of `text` hold names.
+priv fn columns_of(values: [f32], names: [str], text: [u64]) -> Vec<silvi.Column> fails { Refused } {
+    let width = names.len()
+    let rows = values.len() / width
+    let columns: Vec<silvi.Column> = []
+    for c in 0..width {
+        if text.any({ t => t == c }) {
+            let codes: Vec<f32> = [values[r * width + c] for r in 0..rows]
+            columns.push(silvi.Column { name: names[c].clone(), values: names_of(codes)?, missing: 0 })
+            continue
+        }
+        let numbers: Vec<f64> = [values[r * width + c].to_f64() for r in 0..rows]
+        let missing = numbers.count { x => x.is_nan() }
+        columns.push(silvi.Column { name: names[c].clone(), values: .Numbers(move numbers), missing })
+    }
+    columns
+}
+
+priv fn rows_of(column: silvi.Column) -> u64 {
+    match column.values {
+        .Numbers(numbers) => numbers.len()
+        .Text { codes, .. } => codes.len()
+    }
+}
+
+/// For each column, the share of the rows that have the code of the row before.
+priv fn repeats_of(columns: [silvi.Column], bins: [silvi.Bins]) -> Vec<f32> {
+    let shares: Vec<f32> = []
+    for c in 0..bins.len() {
+        let codes = bins[c].codes(columns[c])
+        let same: u64 = 0
+        for r in 1..codes.len() { if codes[r] == codes[r - 1] { same += 1 } }
+        shares.push(same.to_f32() / codes.len().to_f32())
+    }
+    shares
+}
+
+/// Time the fit and the prediction of silvi. With `parts`, print the time of each step of the fit.
+priv fn run_silvi(table: silvi.Table, options: silvi.Fit.Options, fresh: silvi.Table, parts: bool) -> Vec<f32>
+    needs { std.sys.Stdio, std.tasks.Tasks } fails { silvi.Error, std.sys.IoError } {
+    pause("ready")?
+    if parts { return time_parts(table, options)? }
+    let start = std.perf.now_ns()
+    let model = move table.fit("y", options)?.model
+    pause("fit ${std.perf.now_ns() - start}")?
+    let middle = std.perf.now_ns()
+    let points = model.predict(fresh, model.ensemble.trees.len())?
+    pause("predict ${std.perf.now_ns() - middle}")?
+    [p.to_f32() for p in points]
+}
+
+/// The steps of `silvi.Table.fit`, each with its time.
+priv fn time_parts(table: silvi.Table, options: silvi.Fit.Options) -> Vec<f32>
+    needs { std.sys.Stdio, std.tasks.Tasks } fails { silvi.Error, std.sys.IoError } {
+    let from = std.perf.now_ns()
+    let training = table.training("y", options.outcome_options(), .None)?
+    let bins = std.perf.now_ns() - from
+    let grow: u64 = 0
+    let learn: u64 = 0
+    let loss: u64 = 0
+    for _ in 0..options.trees {
+        let a = std.perf.now_ns()
+        let grown = training.grow(options.max_leaves, options.min_rows).scaled(options.step_size)
+        let b = std.perf.now_ns()
+        training.learn(grown)
+        let c = std.perf.now_ns()
+        let _ = training.loss()
+        grow += b - a
+        learn += c - b
+        loss += std.perf.now_ns() - c
+    }
+    let last = std.perf.now_ns()
+    let _ = table.digest()
+    std.sys.Stdio.write_out("bins $bins\ngrow $grow\nlearn $learn\nloss $loss\ndigest ${std.perf.now_ns() - last}\n")?
+    []
+}
+
+priv fn number(text: str) -> u64 fails { Refused } { std.num.parse_u64(text) catch { _ => fail Refused { reason: "$text is no number" } } }
+
+/// `versus LIBRARY FOLDER COLUMNS TREES LEAVES MIN_LEAF RATE SEED TEXT...`
+///
+/// LIBRARY is a name of `library_of`. SEED picks the rows that place the bins of `Booster`, the rows and columns of
+/// `calibre-drawn`, and the rows that `silvi-stopped` holds out. Each TEXT is a column that holds the codes of names, for `silvi-text`.
+/// FOLDER holds `train_x`, `train_y` and `test_x`, and gets the predictions as `points`.
+priv fn run(args: [str]) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Refused, calibre.Invalid, silvi.Error, std.sys.IoError } {
+    if args.len() < 8 { fail Refused { reason: "usage: versus LIBRARY FOLDER COLUMNS TREES LEAVES MIN_LEAF RATE SEED TEXT..." } }
+    let library = library_of(args[0])?
+    let folder = args[1]
+    let width = number(args[2])?
+    let rate = std.num.parse_f64(args[6]) catch { _ => fail Refused { reason: "the rate is no number" } }
+    let set = Settings { trees: number(args[3])?, leaves: number(args[4])?, min_leaf: number(args[5])?, rate }
+    let seed = number(args[7])?
+    let y = read_reals("$folder/train_y")?
+    let share = if library is .CalibreDrawn { 0.7 } else { 1.0 }
+    let booster = calibre.Booster {
+        loss: if library is .CalibreTweedie { .Tweedie { power: 1.1 } } else { .Squared }
+        trees: set.trees, rate: set.rate, leaves: set.leaves, depth: 0, min_leaf: set.min_leaf, row_share: share, column_share: share, l2: 0.0, seed
+    }
+    let points = if library is .Calibre | .CalibreDrawn | .CalibreTweedie {
+        let x = calibre.Table.from_rows(read_reals("$folder/train_x")?, width)?
+        run_calibre(booster, x, y, calibre.Table.from_rows(read_reals("$folder/test_x")?, width)?)?
+    } else {
+        let names: Vec<str> = ["x$c" for c in 0..width]
+        let text: Vec<u64> = []
+        if library is .SilviText { for word in args[8..] { text.push(number(word)?) } }
+        let columns = columns_of(read_reals("$folder/train_x")?, names, text)?
+        let fresh = columns_of(read_reals("$folder/test_x")?, names, text)?
+        if library is .SilviRepeats {
+            let bins = [column.bins(255) catch { _ => fail Refused { reason: "silvi has no bins for a column" } } for column in columns]
+            repeats_of(columns, bins)
+        } else {
+            columns.push(silvi.Column { name: "y", values: .Numbers([v.to_f64() for v in y]), missing: 0 })
+            let stops = library is .SilviStopped
+            let options = silvi.Fit.Options {
+                trees: set.trees, step_size: set.rate, max_leaves: set.leaves, min_rows: set.min_leaf, family: .Some(.Normal)
+                held_out: if stops { .Some(silvi.HeldOut { share: 0.2, seed }) } else { .None }
+                patience: if stops { .Some(20) } else { .None }
+            }
+            let rows = rows_of(fresh[0])
+            run_silvi(silvi.Table { rows: y.len(), columns: move columns }, options, silvi.Table { rows, columns: move fresh }, library is .SilviParts)?
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(4 * points.len())
+    for p in points { out.push_u32_le(p.to_bits()) }
+    std.sys.Fs.write("$folder/points", std.bytes.Bytes.into_vec(move out))?
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    provide { std.tasks.PoolTasks } {
+        try {
+            run(std.os.args())?
+            0
+        } catch {
+            Refused { reason } => { std.sys.Stdio.eprintln(reason); 1 }
+            calibre.Invalid { reason } => { std.sys.Stdio.eprintln(reason); 1 }
+            silvi.Error { message, .. } => { std.sys.Stdio.eprintln(message); 1 }
+            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("${path}: ${kind}"); 1 }
+        }
+    }
+}
