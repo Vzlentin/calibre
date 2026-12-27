@@ -1,0 +1,82 @@
+namespace versus
+
+/// Bounds of each step from the errors of the past origins, around `SeasonalNaive` or around reconciled nodes.
+@derive(std.Json)
+priv struct Bounding {
+    sales: str
+    labels: Vec<str>
+    /// The labels that each level crosses, for the nodes.
+    levels: Vec<Vec<u64>>
+    /// The folder of `Base`, for the nodes.
+    base: str
+    season: u64
+    horizon: u64
+    /// The last origins, which get the bounds.
+    origins: u64
+    /// Errors that a bound reads.
+    windows: u64
+    /// Periods between two origins.
+    step: u64
+    level: f64
+    calls: u64
+    /// Where the answers go. Empty for no files.
+    out: str
+}
+
+/// Forecast each series, and give symmetric bounds.
+priv fn run_bounds(s: Bounding) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, calibre.Invalid, Refused } {
+    let start = std.perf.now_ns()
+    let sales = read_sales(s.sales, s.labels.len())?
+    let Sales { names, units, .. } = move sales
+    let panel = calibre.Panel.complete(move names, move units)?
+    lap("load", start)?
+
+    let count = s.windows + s.origins
+    let last = panel.periods() - 1 - s.horizon
+    let origins = [last - (count - 1 - i) * s.step for i in 0..count]
+    let found: Vec<(calibre.Forecasts, calibre.Bounds)> = []
+    for _ in 0..s.calls {
+        found.clear()
+        let from = std.perf.now_ns()
+        let points = calibre.forecast(panel, calibre.SeasonalNaive { season: s.season }, origins, s.horizon)?
+        let bounds = calibre.replay(points, calibre.RollingSplit { window: s.windows }, panel, target: .Step, level: [s.level], score: .Absolute)?
+        found.push((move points, move bounds))
+        lap("call", from)?
+    }
+    finish()?
+    if !s.out.is_empty() { write_bounds(s.out, found[0].0, found[0].1)? }
+}
+
+/// Reconcile the one-step forecasts of `Base`, and give each node a bound for each tail.
+priv fn run_node_bounds(s: Bounding) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, calibre.Invalid, Refused } {
+    let start = std.perf.now_ns()
+    let sales = read_sales(s.sales, s.labels.len())?
+    let points = read_reals(std.path.join(s.base, "base.f32"))?
+    let tree = tree_of(sales, s.levels)?
+    let Sales { names, units, .. } = move sales
+    let truth = tree.aggregate(calibre.Panel.complete(move names, move units)?)?
+    let base = calibre.Forecasts.new(tree.nodes().to_vec(), move points, 1, [o for o in 0..s.windows + s.origins])?
+    lap("load", start)?
+
+    let found: Vec<(calibre.Forecasts, calibre.Bounds)> = []
+    for _ in 0..s.calls {
+        found.clear()
+        let from = std.perf.now_ns()
+        let nodes = calibre.reconcile(base, calibre.WlsStruct {}, tree)?
+        lap("reconcile", from)?
+        let middle = std.perf.now_ns()
+        let bounds = calibre.replay(nodes, calibre.RollingSplit { window: s.windows }, truth, target: .Step, level: [s.level], score: .Asymmetric)?
+        lap("bound", middle)?
+        found.push((move nodes, move bounds))
+        lap("call", from)?
+    }
+    finish()?
+    if !s.out.is_empty() { write_bounds(s.out, found[0].0, found[0].1)? }
+}
+
+priv fn write_bounds(folder: str, points: calibre.Forecasts, bounds: calibre.Bounds) needs { std.sys.Fs } fails { std.sys.IoError } {
+    write_reals(std.path.join(folder, "point.f32"), points.points())?
+    write_reals(std.path.join(folder, "truth.f32"), bounds.all(.Truth))?
+    write_reals(std.path.join(folder, "lower.f32"), bounds.all(.Lower))?
+    write_reals(std.path.join(folder, "upper.f32"), bounds.all(.Upper))?
+}

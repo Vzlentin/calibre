@@ -1,0 +1,97 @@
+namespace versus
+
+/// One fit of a global model, and one forecast from its origin, on the files of `prepare_trees` in `run.py`.
+@derive(std.Json)
+priv struct Trees {
+    /// The folder with the values, the starts and the covariates.
+    base: str
+    periods: u64
+    horizon: u64
+    /// Days since 1970-01-01, for the periods and the horizon.
+    days: Vec<i64>
+    lags: Vec<u64>
+    /// Lag and window of each rolling mean.
+    means: Vec<Vec<u64>>
+    trees: u64
+    rate: f64
+    leaves: u64
+    min_leaf: u64
+    row_share: f64
+    column_share: f64
+    l2: f64
+    power: f64
+    seed: u64
+    calls: u64
+    /// Write the table of the fit, and train nothing.
+    table: bool
+    /// Where the answers go.
+    out: str
+}
+
+/// The table and the targets of a fit, one column after another.
+priv struct Kept { columns: Vec<f32>, targets: Vec<f32> }
+
+priv fn run_trees(s: Trees) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, calibre.Invalid } {
+    let start = std.perf.now_ns()
+    let starts = [x.to_u64() for x in read_reals(std.path.join(s.base, "starts.f32"))?]
+    let indptr: Vec<u64> = [0]
+    for i in 0..starts.len() { indptr.push(indptr[i] + s.periods - starts[i]) }
+    let names = ["$i" for i in 0..starts.len()]
+    let panel = calibre.Panel.new(move names, s.periods, read_reals(std.path.join(s.base, "values.f32"))?, move indptr, move starts)?
+    let calendar = calibre.Calendar.new(s.days.clone()).with_covariates(read_reals(std.path.join(s.base, "covariates.f32"))?)
+    lap("load", start)?
+
+    let model = calibre.GlobalForecaster {
+        calendar: move calendar
+        features: calibre.Features { lags: s.lags.clone(), means: [.Rolling { lag: m[0], window: m[1] } for m in s.means], dates: [.DayOfWeek, .Month, .Day] }
+        counts: true
+    }
+    let booster = calibre.Booster {
+        loss: .Tweedie { power: s.power }, trees: s.trees, rate: s.rate, leaves: s.leaves, min_leaf: s.min_leaf
+        row_share: s.row_share, column_share: s.column_share, l2: s.l2, seed: s.seed
+    }
+    let origin = s.periods - 1
+    if s.table {
+        let Kept { columns, targets } = table_of(model, panel, origin)?
+        finish()?
+        write_reals(std.path.join(s.out, "table.f32"), columns)?
+        write_reals(std.path.join(s.out, "targets.f32"), targets)?
+        return
+    }
+
+    let found: Vec<calibre.Forecasts> = []
+    for _ in 0..s.calls {
+        found.clear()
+        let from = std.perf.now_ns()
+        let fitted = model.fit_with<calibre.Boosted>(panel, origin, 1, { x, y => try { [booster.fit(x, y)?] } })?
+        lap("fit", from)?
+        let middle = std.perf.now_ns()
+        found = model.predict_with<calibre.Boosted>(fitted, panel, [origin], s.horizon, { trees, x => try trees.predict(x) })?
+        lap("predict", middle)?
+        lap("call", from)?
+        if std.perf.now_ns() - from > SLOW { break }
+    }
+    finish()?
+    write_reals(std.path.join(s.out, "0.f32"), found[0].points())?
+}
+
+/// What a regressor gets from a fit at `origin`.
+priv fn table_of(model: calibre.GlobalForecaster, panel: calibre.Panel, origin: u64) -> Kept needs { std.tasks.Tasks } fails { calibre.Invalid } {
+    let kept = std.sync.Mutex.new(Kept { columns: [], targets: [] })
+    let fitted = try {
+        model.fit_with<bool>(panel, origin, 1, { x, y =>
+            keep_table(kept, x, y)
+            .Ok([true])
+        })?
+    }
+    let found = std.sync.Mutex.into_inner(move kept)
+    let _ = fitted?
+    found
+}
+
+priv fn keep_table(kept: view std.sync.Mutex<Kept>, x: calibre.Table, y: [f32]) {
+    kept.with { mut k =>
+        for c in 0..x.columns() { k.columns.append_copy(x.column(c).to_vec()) }
+        k.targets.append_copy(y.to_vec())
+    }
+}

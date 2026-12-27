@@ -1,0 +1,120 @@
+// `plan SALES OUT HORIZON wls|mint`: forecast every product and every group, make them add up, and bound each one.
+//
+// SALES has a line per series: its labels, then its units on each date. OUT gets a line per node and date.
+namespace versus.plan
+
+/// A bound holds 9 times out of 10.
+priv const LEVEL: f64 = 0.9
+
+/// Daily sales keep their last days, and weekly sales all their weeks.
+priv const DAYS: u64 = 400
+
+/// The labels of each series, the dates, and the units `[S, dates]`.
+priv struct Book { attributes: Vec<calibre.Attribute>, days: Vec<i64>, units: Vec<f32> }
+
+/// What changes between daily and weekly sales.
+priv struct Rhythm {
+    features: calibre.Features
+    /// Periods whose errors give the bounds.
+    calibration: u64
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let args = std.os.args()
+    if args.len() != 4 {
+        std.sys.Stdio.eprintln("usage: plan SALES OUT HORIZON wls|mint")
+        return 2
+    }
+    provide { std.tasks.PoolTasks } {
+        try {
+            make_plan(args[0], args[1], std.num.parse_u64(args[2])?, args[3] == "mint")?
+            0
+        } catch {
+            calibre.Invalid { reason } => { std.sys.Stdio.eprintln("plan: $reason"); 1 }
+            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("plan: $path: $kind"); 1 }
+            _ => { std.sys.Stdio.eprintln("plan: a cell is not a number"); 1 }
+        }
+    }
+}
+
+priv fn make_plan(source: str, target: str, horizon: u64, mint: bool)
+    needs { std.sys.Fs, std.tasks.Tasks }
+    fails { std.sys.IoError, std.Malformed, calibre.Invalid }
+{
+    let Book { attributes, days, units } = read_book(source)?
+    let names = [std.text.join([a.values[s].clone() for a in attributes], "/") for s in 0..attributes[0].values.len()]
+    let sales = calibre.Panel.complete(move names, move units)?
+    let tree = calibre.Hierarchy.from_attributes(sales.series(), attributes)?
+    let truth = tree.aggregate(sales)?
+
+    // One model for all the nodes. It is trained before the calibration, then again on everything.
+    let rhythm = rhythm_of(days)
+    let every = days[1] - days[0]
+    let dates = days.clone()
+    for h in 1..=horizon { dates.push(days[days.len() - 1] + h.to_i64() * every) }
+    let calendar = calibre.Calendar.new(move dates)
+    let model = calibre.GlobalForecaster { calendar: move calendar, features: rhythm.features, refit_every: rhythm.calibration }
+    let booster = calibre.Booster { trees: 200, rate: 0.05, row_share: 0.8, column_share: 0.8 }
+    let origins = truth.last_periods(rhythm.calibration + 1)
+    let forecasts = model.forecast(truth, booster, origins, horizon)?
+
+    // The groups become the sums of their series.
+    let nodes = if mint {
+        let errors = calibre.one_step_errors(forecasts, truth, origins[..rhythm.calibration])?
+        calibre.reconcile(forecasts, calibre.MinTShrink { errors: move errors }, tree)?
+    } else {
+        calibre.reconcile(forecasts, calibre.WlsStruct {}, tree)?
+    }
+
+    // The past errors of each node and step give its bounds.
+    let method = calibre.RollingSplit { window: rhythm.calibration }
+    let bounds = calibre.replay(nodes, method, truth, target: .Step, level: [LEVEL], score: .Asymmetric)?
+    write_plan(target, nodes, bounds, days[days.len() - 1], every)?
+}
+
+priv fn rhythm_of(days: [i64]) -> Rhythm {
+    if days[1] - days[0] == 7 {
+        let means: Vec<calibre.LagMean> = [.Rolling { lag: 1, window: 4 }, .Rolling { lag: 1, window: 13 }]
+        let features = calibre.Features { lags: [1, 2, 3, 4, 8, 13, 52], means: move means, dates: [.Week, .Month], scaled: true }
+        return Rhythm { features: move features, calibration: 51 }
+    }
+    let means: Vec<calibre.LagMean> = [.Rolling { lag, window } for (lag, window) in [(1u64, 7u64), (1, 28), (7, 7), (7, 28)]]
+    let features = calibre.Features { lags: [1, 7, 14, 28], means: move means, dates: [.DayOfWeek, .Month], scaled: true }
+    Rhythm { features: move features, calibration: 56 }
+}
+
+/// The columns before the first date are labels.
+priv fn read_book(path: str) -> Book needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let text = std.sys.Fs.read_text(path)?
+    let lines = text.lines()
+    let header = lines[0].split(",")
+    let labels = header.find_index({ name => name.starts_with("20") }) ?? header.len()
+    let days = [std.time.days_from_civil(std.time.parse_date(header[c])?) for c in labels..header.len()]
+    let first = if days[1] - days[0] == 1 && days.len() > DAYS { header.len() - DAYS } else { labels }
+    let attributes = [calibre.Attribute { name: header[c].clone(), values: [] } for c in 0..labels]
+    let book = Book { attributes: move attributes, days: days[first - labels..].to_vec(), units: [] }
+    for i in 1..lines.len() {
+        let cells = lines[i].split(",")
+        for c in 0..labels { book.attributes[c].values.push(cells[c].clone()) }
+        for c in first..cells.len() { book.units.push(std.num.parse_f32(cells[c])?) }
+    }
+    book
+}
+
+/// The bounds from the last origin.
+priv fn write_plan(path: str, nodes: calibre.Forecasts, bounds: calibre.Bounds, last: i64, every: i64)
+    needs { std.sys.Fs }
+    fails { std.sys.IoError }
+{
+    let (horizon, width) = (nodes.horizon(), nodes.origins().len())
+    let dates = [std.time.format_date(std.time.civil_from_days(last + (h + 1).to_i64() * every)) for h in 0..horizon]
+    let text = "node,date,lower,forecast,upper\n"
+    for n in 0..nodes.count() {
+        for h in 0..horizon {
+            let at = h * width + width - 1
+            let (lower, point, upper) = (bounds.of(n, .Lower)[at], nodes.points()[n * horizon * width + at], bounds.of(n, .Upper)[at])
+            text.push("${nodes.series()[n]},${dates[h]},$lower,$point,$upper\n")
+        }
+    }
+    std.sys.write_text(path, text)?
+}

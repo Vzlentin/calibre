@@ -55,6 +55,7 @@ The whole pipeline is five verbs: `forecast`, `combine`, `reconcile`, `replay` a
 [`core/package.blood`](core/package.blood) says what each one does, and defines the words and the letters of the docs.
 [`vn2/pipeline.blood`](vn2/pipeline.blood) runs all five, from the sales to the orders.
 [`experiments/m5_orders`](experiments/m5_orders) does the same on all of M5.
+[`experiments/nixtla`](experiments/nixtla) compares the speed, the memory and the answers with the Nixtla stack.
 [`examples/weekly`](examples/weekly/weekly.blood) is a backtest of a shop that sells each day and orders every Monday.
 
 Your own program needs no clone of this repository. Start it in any folder, and put the code above in its `main.blood`, with

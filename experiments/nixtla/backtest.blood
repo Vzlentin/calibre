@@ -1,0 +1,51 @@
+namespace versus
+
+/// Forecasts of each series from its last origins that leave a whole horizon of sales.
+@derive(std.Json)
+priv struct Backtest {
+    sales: str
+    labels: Vec<str>
+    /// `simple` for the seasonal naive and the window average, or `arima`.
+    models: str
+    season: u64
+    window: u64
+    horizon: u64
+    origins: u64
+    calls: u64
+    /// Where the forecasts `[S, H, O]` go, one file per model. Empty for no files.
+    out: str
+}
+
+priv fn run_backtest(s: Backtest) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, calibre.Invalid, Refused } {
+    let start = std.perf.now_ns()
+    let sales = read_sales(s.sales, s.labels.len())?
+    let Sales { names, units, .. } = move sales
+    let panel = calibre.Panel.complete(move names, move units)?
+    lap("load", start)?
+
+    let origins = last_origins(panel, s.origins, s.horizon)?
+    let found: Vec<calibre.Forecasts> = []
+    for _ in 0..s.calls {
+        found.clear()
+        let from = std.perf.now_ns()
+        match s.models {
+            "simple" => {
+                found.push(calibre.forecast(panel, calibre.SeasonalNaive { season: s.season }, origins, s.horizon)?)
+                found.push(calibre.forecast(panel, calibre.WindowAverage { window: s.window }, origins, s.horizon)?)
+            }
+            "arima" => found.push(calibre.forecast(panel, calibre.SeasonalArima { season: s.season }, origins, s.horizon)?)
+            models => fail Refused { reason: "there are no models $models" }
+        }
+        lap("call", from)?
+    }
+    finish()?
+    if s.out.is_empty() { return }
+    for m in 0..found.len() { write_reals(std.path.join(s.out, "${m}.f32"), found[m].points())? }
+}
+
+/// The last `count` origins with `horizon` periods after them.
+priv fn last_origins(panel: calibre.Panel, count: u64, horizon: u64) -> Vec<u64> fails { Refused } {
+    if panel.periods() < count + horizon { fail Refused { reason: "$count origins and $horizon steps need more than ${panel.periods()} periods" } }
+    let end = panel.periods() - horizon
+    [t for t in end - count..end]
+}

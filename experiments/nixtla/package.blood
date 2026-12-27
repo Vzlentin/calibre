@@ -1,0 +1,7 @@
+/// The calibre side of the comparison with the Nixtla stack. `run.py` builds it and runs it.
+Package {
+    name: "versus"
+    entry: "versus.main"
+    caps: [.Fs, .Env, .Stdio, .Scheduler]
+    deps: [Dep { name: "calibre", caps: [.Scheduler] }]
+}

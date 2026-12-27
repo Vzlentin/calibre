@@ -1,0 +1,107 @@
+namespace versus
+
+/// Forecasts and errors of every node, for both stacks to reconcile.
+@derive(std.Json)
+priv struct Base {
+    sales: str
+    labels: Vec<str>
+    /// The labels that each level crosses, without the level of the series.
+    levels: Vec<Vec<u64>>
+    horizon: u64
+    origins: u64
+    /// Periods whose one-step error the reconcilers read.
+    dates: Vec<u64>
+    out: str
+}
+
+/// Reconcile the forecasts of `Base`.
+@derive(std.Json)
+priv struct Reconcile {
+    /// The sales at the `dates` of `Base`.
+    sales: str
+    labels: Vec<str>
+    levels: Vec<Vec<u64>>
+    /// The folder of `Base`.
+    base: str
+    /// The file with the errors `[N, dates]`.
+    errors: str
+    method: str
+    horizon: u64
+    origins: u64
+    calls: u64
+    /// Where the forecasts `[N, H, O]` go. Empty for no file.
+    out: str
+}
+
+/// `Ar1` on every node. It is not linear, so its forecasts do not add up before the reconciliation.
+priv fn run_base(s: Base) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, calibre.Invalid, Refused } {
+    let sales = read_sales(s.sales, s.labels.len())?
+    let tree = tree_of(sales, s.levels)?
+    let truth = tree.aggregate(calibre.Panel.complete(sales.names.clone(), sales.units.clone())?)?
+    let model = calibre.Ar1 { slope_limit: 0.99 }
+    let base = calibre.forecast(truth, model, last_origins(truth, s.origins, s.horizon)?, s.horizon)?
+    let before = [date - 1 for date in s.dates]
+    let errors = calibre.one_step_errors(calibre.forecast(truth, model, before, 1)?, truth, before)?
+    finish()?
+    write_reals(std.path.join(s.out, "base.f32"), base.points())?
+    write_reals(std.path.join(s.out, "errors.f32"), errors.errors())?
+    write_reals(std.path.join(s.out, "truth.f32"), truth.values(truth.periods() - s.origins - s.horizon + 1..truth.periods())?)?
+    std.sys.write_text(std.path.join(s.out, "nodes.txt"), std.text.join(tree.nodes().to_vec(), "\n"))?
+}
+
+priv fn run_reconcile(s: Reconcile) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, calibre.Invalid, Refused } {
+    let start = std.perf.now_ns()
+    let sales = read_sales(s.sales, s.labels.len())?
+    let panel = calibre.Panel.complete(sales.names.clone(), sales.units.clone())?
+    let points = read_reals(std.path.join(s.base, "base.f32"))?
+    let past = read_reals(s.errors)?
+    lap("load", start)?
+
+    let building = std.perf.now_ns()
+    let tree = tree_of(sales, s.levels)?
+    let _ = tree.aggregate(panel)?
+    lap("aggregate", building)?
+
+    let base = calibre.Forecasts.new(tree.nodes().to_vec(), move points, s.horizon, [o for o in 0..s.origins])?
+    let errors = calibre.FitErrors.new(tree.nodes().to_vec(), move past, 1, [t for t in 0..panel.periods()])?
+    let found: Vec<calibre.Forecasts> = []
+    for _ in 0..s.calls {
+        found.clear()
+        let history = errors.clone()
+        let from = std.perf.now_ns()
+        let fitted = match s.method {
+            "ols" => calibre.fit_reconciler(calibre.Ols {}, tree)?
+            "wls_struct" => calibre.fit_reconciler(calibre.WlsStruct {}, tree)?
+            "wls_var" => calibre.fit_reconciler(calibre.WlsVar { errors: move history }, tree)?
+            "mint_shrink" => calibre.fit_reconciler(calibre.MinTShrink { errors: move history }, tree)?
+            method => fail Refused { reason: "there is no method $method" }
+        }
+        lap("fit", from)?
+        let middle = std.perf.now_ns()
+        found.push(fitted.reconcile(base)?)
+        lap("reconcile", middle)?
+        lap("call", from)?
+        if std.perf.now_ns() - from > SLOW { break }
+    }
+    finish()?
+    if !s.out.is_empty() { write_reals(std.path.join(s.out, "0.f32"), found[0].points())? }
+}
+
+/// Every group of each level. `Hierarchy.from_attributes` leaves out a group of one series and a group that comes twice, and
+/// hierarchicalforecast keeps them: both stacks need the same nodes.
+priv fn tree_of(sales: Sales, levels: [Vec<u64>]) -> calibre.Hierarchy fails { calibre.Invalid } {
+    let groups: Vec<calibre.Group> = []
+    for l in 0..levels.len() {
+        let places: Map<str, u64> = Map.new()
+        for s in 0..sales.names.len() {
+            let name = std.text.join([sales.labels[c][s].clone() for c in levels[l]], "/")
+            let at = places.lookup(name) ?? groups.len()
+            if at == groups.len() {
+                groups.push(calibre.Group { name: name.clone(), level: l.to_u32() + 1, series: [] })
+                places.insert(move name, at)
+            }
+            groups[at].series.push(s.to_u32())
+        }
+    }
+    calibre.Hierarchy.new(sales.names, groups)?
+}

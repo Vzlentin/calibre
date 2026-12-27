@@ -1,0 +1,52 @@
+namespace versus
+
+/// `versus TASK SETTINGS`: run a task with its settings in JSON, and print the seconds of each step.
+///
+/// The first line is `ready`, when the process has started. After `done` the program waits for a line, so that `run.py` reads the
+/// memory before the answers are written.
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let args = std.os.args()
+    if args.len() != 2 {
+        std.sys.Stdio.eprintln("usage: versus backtest|trees|base|reconcile|bounds|node_bounds SETTINGS")
+        return 2
+    }
+    provide { std.tasks.PoolTasks } {
+        try {
+            std.sys.Stdio.write_out("ready\n")?
+            match args[0] {
+                "backtest" => run_backtest(std.json.decode<Backtest>(args[1])?)?
+                "trees" => run_trees(std.json.decode<Trees>(args[1])?)?
+                "base" => run_base(std.json.decode<Base>(args[1])?)?
+                "reconcile" => run_reconcile(std.json.decode<Reconcile>(args[1])?)?
+                "bounds" => run_bounds(std.json.decode<Bounding>(args[1])?)?
+                "node_bounds" => run_node_bounds(std.json.decode<Bounding>(args[1])?)?
+                task => fail Refused { reason: "there is no task $task" }
+            }
+            0
+        } catch {
+            Refused { reason } => { std.sys.Stdio.eprintln("versus: $reason"); 1 }
+            calibre.Invalid { reason } => { std.sys.Stdio.eprintln("versus: $reason"); 1 }
+            std.json.Bad { .. } => { std.sys.Stdio.eprintln("versus: these are not the settings of ${args[0]}"); 1 }
+            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("versus: $path: $kind"); 1 }
+        }
+    }
+}
+
+/// A call above that many nanoseconds runs once, as in `theirs.py`.
+priv const SLOW: u64 = 20_000_000_000
+
+/// Why a run stops.
+priv struct Refused { reason: str }
+
+/// Print the seconds since `start` for a step.
+priv fn lap(step: str, start: u64) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let spent = std.perf.now_ns() - start
+    std.sys.Stdio.write_out("$step ${std.text.fmt_f64_fixed(spent.to_f64() / 1e9, 6)}\n")?
+}
+
+/// Say that the timed part is over, and wait for `run.py`.
+priv fn finish() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("done\n")?
+    let line = std.bytes.Bytes.new()
+    let _ = std.sys.Stdio.read_in(mut line)?
+}
