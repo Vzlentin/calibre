@@ -1,0 +1,7 @@
+/// Which past errors `MinTShrink` should learn its weights from, on VN2 and all of M5, down to the cost of the orders.
+Package {
+    name: "mint"
+    entry: "mint.main"
+    caps: [.Fs, .Env, .Stdio, .Scheduler]
+    deps: [Dep { name: "calibre", caps: [.Scheduler] }]
+}

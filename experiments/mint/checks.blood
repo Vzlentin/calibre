@@ -1,0 +1,70 @@
+namespace mint
+
+priv fn count_changes(a: [f32], b: [f32]) -> u64 {
+    let n: u64 = 0
+    for i in 0..a.len() { n += if a[i] == b[i] { 0 } else { 1 } }
+    n
+}
+
+priv fn say(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("$line\n")? }
+
+/// The two proofs, on the last early block. True when both hold.
+priv fn check(s: Study, folder: str) -> bool needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, calibre.Invalid } {
+    let blocks = blocks_of(false)
+    let first = blocks[blocks.len() - 1]
+    let same = check_same(s, folder, first)?
+    check_later(s, folder, first)? && same
+}
+
+/// Errors of one step around 0 give the forecasts of `MinTShrink` with `calibre.one_step_errors`.
+priv fn check_same(s: Study, folder: str, first: u64) -> bool needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, calibre.Invalid } {
+    let passed = true
+    for name in FORECASTERS {
+        let f = read_forecasts(folder, name)?
+        let given = part_of(f, first..first + ORDERS)?
+        let places = taught_by(Lesson { recent: true }, first)
+        let own = calibre.one_step_errors(f, s.truth, f.origins()[places.cur..places.end].to_vec())?
+        let want = calibre.reconcile(given, calibre.MinTShrink { errors: move own }, s.tree)?
+        let counts: Vec<u64> = []
+        for lesson in [Lesson { recent: true }, Lesson { recent: true, centred: true }] {
+            let .Some(p) = fit_method(s, f, .MinT(lesson), first)? else { continue }
+            counts.push(count_changes(want.points(), p.reconcile(given)?.points()))
+        }
+        say("$name: ${counts[0]} of ${want.points().len()} forecasts differ from MinTShrink with one_step_errors. Around the mean, ${counts[1]} do")?
+        passed = passed && counts[0] == 0
+    }
+    passed
+}
+
+/// Other sales after an order change neither its weights nor its quantity, for the four versions. The forecasts are those of
+/// `Ar1`, made again from the other sales.
+priv fn check_later(s: Study, folder: str, first: u64) -> bool needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, calibre.Invalid } {
+    let f = forecast_nodes(s, folder, "ar1")?
+    let names: Vec<str> = ["step_zero", "step_mean", "covered_zero", "covered_mean"]
+    let four = versions().filter { v => names.contains(v.name) }
+    let weights: u64 = 0
+    let orders: u64 = 0
+    let later: u64 = 0
+    let before = [settle_block(s, f, v.method, first)?.orders.clone() for v in four]
+    for k in 0..ORDERS {
+        let origin = s.origins[first + k]
+        let units = s.units.clone()
+        for i in 0..units.len() { if i % s.periods > origin { units[i] = 3.0 * units[i] + 7.0 } }
+        let design = Design { week: s.design.week, final_order: s.design.final_order, levels: s.design.levels.clone() }
+        let other = study_of(move design, move units, s.codes.clone())?
+        let g = forecast_nodes(other, folder, "ar1")?
+        // The same forecasts through both weights: these move when the weights do.
+        let probe = covered_forecast(s, f, first)?
+        for v in 0..four.len() {
+            if fit_method(s, f, four[v].method, first + k)? is .Some(p) && fit_method(other, g, four[v].method, first + k)? is .Some(q) {
+                weights += count_changes(p.reconcile(probe)?.points(), q.reconcile(probe)?.points())
+            }
+            let after = settle_block(other, g, four[v].method, first)?.orders
+            for i in 0..after.len() {
+                if after[i] != before[v][i] { if i % ORDERS <= k { orders += 1 } else { later += 1 } }
+            }
+        }
+    }
+    say("other sales after each of the $ORDERS orders: $weights changes through the weights, $orders in the orders up to it, and $later in later orders")?
+    weights == 0 && orders == 0 && later > 0
+}

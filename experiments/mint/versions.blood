@@ -1,0 +1,122 @@
+namespace mint
+
+/// The past errors that a reconciler learns from.
+@derive(Copy)
+priv struct Lesson {
+    /// Errors of the sum of the steps that an order covers, and not of the next period.
+    covered: bool = false
+    /// Errors around the mean of their node, and not around 0.
+    centred: bool = false
+    /// Also the last origins, whose covered week is not over. Only the errors of the next period know them.
+    recent: bool = false
+}
+
+@derive(Copy)
+priv enum Method {
+    /// The forecasts as they are.
+    Nothing,
+    Ols,
+    WlsStruct,
+    WlsVar { of: Lesson },
+    MinT { of: Lesson },
+}
+
+priv struct Version { name: str, method: Method }
+
+priv fn versions() -> Vec<Version> {
+    [
+        Version { name: "none", method: .Nothing },
+        Version { name: "ols", method: .Ols },
+        Version { name: "wls_struct", method: .WlsStruct },
+        Version { name: "wls_var", method: .WlsVar(Lesson { recent: true }) },
+        Version { name: "today", method: .MinT(Lesson { recent: true }) },
+        Version { name: "today_mean", method: .MinT(Lesson { recent: true, centred: true }) },
+        Version { name: "step_zero", method: .MinT(Lesson {}) },
+        Version { name: "step_mean", method: .MinT(Lesson { centred: true }) },
+        Version { name: "covered_zero", method: .MinT(Lesson { covered: true }) },
+        Version { name: "covered_mean", method: .MinT(Lesson { covered: true, centred: true }) },
+    ]
+}
+
+/// Places of the origins that can teach the weights of the order at place `at`: those of the last year.
+///
+/// The covered week of an origin ends `HORIZON_WEEKS` later, so the order does not know that of the last ones.
+priv fn taught_by(lesson: Lesson, at: u64) -> std.Range { at - YEAR..at + 1 - (if lesson.recent { 1 } else { HORIZON_WEEKS }) }
+
+/// Errors of one step for `MinTShrink` and `WlsVar`, from the origins at `places` of the forecasts. A node counts as 0
+/// outside its history, as in `calibre.one_step_errors`.
+priv fn past_errors(s: Study, f: calibre.Forecasts, places: std.Range, lesson: Lesson) -> calibre.FitErrors needs { std.tasks.Tasks } fails { calibre.Invalid } {
+    let t = places.end - places.cur
+    let first = places.cur
+    let out = Vec.filled<f32>(f.count() * t, 0.0)
+    std.tasks.par_for_chunks_mut(mut out, t) { node, mut row =>
+        let errors = [error_of(s, f, node, first + i, lesson.covered) for i in 0..t]
+        let mean: f64 = 0.0
+        if lesson.centred { for x in errors { mean += x / t.to_f64() } }
+        for i in 0..t { row[i] = (errors[i] - mean).to_f32() }
+    }
+    calibre.FitErrors.new(f.series().to_vec(), move out, 1, f.origins()[first..first + t].to_vec())?
+}
+
+/// The sales less the forecast at place `at`: of the next period, or of the week that the order there covers.
+priv fn error_of(s: Study, f: calibre.Forecasts, node: u64, at: u64, covered: bool) -> f64 {
+    let steps = if covered { covered_steps(s.design.week) } else { 1u64..2u64 }
+    let error: f64 = 0.0
+    for h in steps { error += s.sums[node * s.periods + f.origins()[at] + h].to_f64() - point_at(f, node, h, at) }
+    error
+}
+
+/// The steps that an order covers, from 1 for the period after it.
+priv fn covered_steps(week: u64) -> std.Range { LEAD_WEEKS * week + 1..HORIZON_WEEKS * week + 1 }
+
+priv fn point_at(f: calibre.Forecasts, node: u64, h: u64, at: u64) -> f64 { f.points()[(node * f.horizon() + h - 1) * f.origins().len() + at].to_f64() }
+
+/// The weights of a method for the order at place `at`. `.None` for the forecasts as they are.
+priv fn fit_method(s: Study, f: calibre.Forecasts, method: Method, at: u64) -> Option<calibre.Projection> from { s } needs { std.tasks.Tasks } fails { calibre.Invalid } {
+    match method {
+        .Nothing => .None
+        .Ols => .Some(calibre.fit_reconciler(calibre.Ols {}, s.tree)?)
+        .WlsStruct => .Some(calibre.fit_reconciler(calibre.WlsStruct {}, s.tree)?)
+        .WlsVar { of } => .Some(calibre.fit_reconciler(calibre.WlsVar { errors: past_errors(s, f, taught_by(of, at), of)? }, s.tree)?)
+        .MinT { of } => .Some(calibre.fit_reconciler(calibre.MinTShrink { errors: past_errors(s, f, taught_by(of, at), of)? }, s.tree)?)
+    }
+}
+
+/// The forecasts of the origins at `places`.
+priv fn part_of(f: calibre.Forecasts, places: std.Range) -> calibre.Forecasts fails { calibre.Invalid } {
+    let width = f.origins().len()
+    let points = Vec.with_capacity<f32>(f.count() * f.horizon() * (places.end - places.cur))
+    for row in 0..f.count() * f.horizon() {
+        for i in places { points.push(f.points()[row * width + i]) }
+    }
+    calibre.Forecasts.new(f.series().to_vec(), move points, f.horizon(), f.origins()[places.cur..places.end].to_vec())?
+}
+
+/// The forecast of the week that the order at place `at` covers, as one step.
+priv fn covered_forecast(s: Study, f: calibre.Forecasts, at: u64) -> calibre.Forecasts fails { calibre.Invalid } {
+    let points: Vec<f32> = []
+    for node in 0..f.count() {
+        let sum: f64 = 0.0
+        for h in covered_steps(s.design.week) { sum += point_at(f, node, h, at) }
+        points.push(sum.to_f32())
+    }
+    calibre.Forecasts.new(f.series().to_vec(), move points, 1, [f.origins()[at]])?
+}
+
+/// Errors `[N, K]` on the week that each order covers. The weights are fitted again for each order.
+priv fn errors_of(s: Study, f: calibre.Forecasts, method: Method, places: [u64]) -> Vec<f32> needs { std.tasks.Tasks } fails { calibre.Invalid } {
+    let out = Vec.filled<f32>(f.count() * places.len(), 0.0)
+    let learns = method is .WlsVar { .. } || method is .MinT { .. }
+    let fitted = fit_method(s, f, method, places[0])?
+    for k in 0..places.len() {
+        if learns && k > 0 { fitted = fit_method(s, f, method, places[k])? }
+        let wanted = covered_forecast(s, f, places[k])?
+        let found = if fitted is .Some(p) { p.reconcile(wanted)? } else { move wanted }
+        for node in 0..f.count() {
+            let sold: f64 = 0.0
+            for h in covered_steps(s.design.week) { sold += s.sums[node * s.periods + s.origins[places[k]] + h].to_f64() }
+            out[node * places.len() + k] = (sold - found.points()[node].to_f64()).to_f32()
+        }
+    }
+    out
+}

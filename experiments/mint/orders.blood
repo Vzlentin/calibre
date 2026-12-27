@@ -1,0 +1,78 @@
+namespace mint
+
+/// Cost of a unit in stock at the end of a week, and of a unit of lost sales, as in both pipelines.
+priv const COSTS: calibre.UnitCosts = calibre.UnitCosts { holding: 0.2, shortage: 1.0, holding_each: .Review }
+
+/// Each series starts as if it had ordered its mean week each week: one week in stock, one that arrives in the next
+/// period, and one a week later. The mean is that of the last 4 weeks.
+priv fn opening_state(s: Study, origin: u64) -> calibre.InventoryState fails { calibre.Invalid } {
+    let week = s.design.week
+    let lead = LEAD_WEEKS * week
+    let on_hand: Vec<f32> = []
+    let in_transit = Vec.filled<f32>(s.count * lead, 0.0)
+    for i in 0..s.count {
+        let sum: f64 = 0.0
+        for x in s.units.view_of()[i * s.periods + origin + 1 - 4 * week..i * s.periods + origin + 1] { sum += x.to_f64() }
+        let mean = std.f64.round_ties_even(sum / 4.0).to_f32()
+        on_hand.push(mean)
+        for slot in 0..LEAD_WEEKS { in_transit[i * lead + slot * week] = mean }
+    }
+    calibre.InventoryState.new(move on_hand, move in_transit)?
+}
+
+/// Numbers of a series in `Settled.costs`.
+priv const FACTS: u64 = 7
+
+/// What a block of orders gives for each series.
+priv struct Settled {
+    /// `[S, FACTS]`: the holding cost, the shortage cost, the number of bounds that hold, then the sum of the squared errors on
+    /// the covered weeks and their number, for the year before the orders and for the orders.
+    costs: Vec<f32>
+    /// `[S, ORDERS]`
+    orders: Vec<f32>
+}
+
+/// The path of both pipelines from the forecasts of every node to the cost: the weights are fitted at the first order, which
+/// is at place `first`, for the year before it too. The errors of that year then set the bounds.
+priv fn settle_block(s: Study, f: calibre.Forecasts, method: Method, first: u64) -> Settled needs { std.tasks.Tasks } fails { calibre.Invalid } {
+    let week = s.design.week
+    let given = part_of(f, first - YEAR..first + ORDERS)?
+    let nodes = if fit_method(s, f, method, first)? is .Some(p) { p.reconcile(given)? } else { move given }
+    let policy = policy_of(s)
+    let bounds = calibre.replay(nodes, calibre.ConformalPid {}, s.truth, target: policy.target(), level: [COSTS.critical_ratio(policy)?])?
+
+    let from = s.origins[first] + 1
+    let settled = (LEAD_WEEKS + ORDERS) * week
+    let out = Settled { costs: Vec.filled<f32>(FACTS * s.count, 0.0), orders: [] }
+    let demand = Vec.with_capacity<f32>(s.count * settled)
+    for i in 0..s.count {
+        let sold = s.units.view_of()[i * s.periods + from..i * s.periods + from + settled]
+        demand.append_copy(sold.to_vec())
+        let upper = bounds.of(i, .Upper)
+        for k in 0..ORDERS {
+            let sum: f64 = 0.0
+            for x in sold[(LEAD_WEEKS + k) * week..(LEAD_WEEKS + k + 1) * week] { sum += x.to_f64() }
+            out.costs[FACTS * i + 2] += if sum <= upper[YEAR + k].to_f64() { 1.0 } else { 0.0 }
+        }
+        let errors = bounds.of(i, .Score)
+        for o in 0..YEAR + ORDERS {
+            // The order does not know the covered weeks of the last origins before it.
+            if !errors[o].is_finite() || (o >= YEAR + 1 - HORIZON_WEEKS && o < YEAR) { continue }
+            let at = FACTS * i + (if o < YEAR { 3 } else { 5 })
+            out.costs[at] += errors[o] * errors[o]
+            out.costs[at + 1] += 1.0
+        }
+    }
+    let last = s.origins[first + ORDERS - 1]
+    let orders = calibre.PolicyStepper.new(move policy, nodes, bounds, from - 1..last + 1)?
+    let r = calibre.rollout(opening_state(s, from - 1)?, mut orders, demand, COSTS)?
+    // From the first arrival on.
+    for i in 0..s.count {
+        for t in LEAD_WEEKS * week..settled {
+            out.costs[FACTS * i] += r.holding_cost[i * settled + t]
+            out.costs[FACTS * i + 1] += r.shortage_cost[i * settled + t]
+        }
+        for k in 0..ORDERS { out.orders.push(r.orders[i * settled + k * week]) }
+    }
+    out
+}

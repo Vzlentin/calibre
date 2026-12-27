@@ -1,0 +1,47 @@
+namespace mint
+
+/// Two series on days: one sells the number of the day, the other one unit a day. The first origin is the day 2.
+priv fn two_series() -> Study needs { std.tasks.Tasks } fails { calibre.Invalid } {
+    let design = Design { week: 7, final_order: 730, levels: [[0]] }
+    let units: Vec<f32> = [i.to_f32() for i in 0..801]
+    units.append_move(Vec.filled<f32>(801, 1.0))
+    study_of(move design, move units, Vec.filled<u32>(10, 0))?
+}
+
+/// The errors of a forecast of 1 unit a day for the first order that can learn from a year.
+priv fn learned(s: Study, lesson: Lesson) -> Vec<f32> needs { std.tasks.Tasks } fails { calibre.Invalid } {
+    let count = s.tree.count()
+    let ones = Vec.filled<f32>(count * horizon_of(s) * s.origins.len(), 1.0)
+    let f = calibre.Forecasts.new(s.tree.nodes().to_vec(), move ones, horizon_of(s), s.origins.clone())?
+    past_errors(s, f, taught_by(lesson, YEAR), lesson)?.errors().to_vec()
+}
+
+test "the errors are those of the next day, or of the sum of the days 15 to 21" {
+    provide { std.tasks.PoolTasks } {
+        let s = two_series()?
+        // The series, then their total.
+        assert s.tree.count() == 3
+        let step = learned(s, Lesson { recent: true })?
+        assert step.len() == 3 * 52
+        // The day 3, less 1.
+        assert step[0] == 2.0
+        assert step[52] == 0.0
+        assert step[104] == 3.0
+        let covered = learned(s, Lesson { covered: true })?
+        assert covered.len() == 3 * 50
+        // The days 17 to 23, less 7, then a week later.
+        assert covered[0] == 133.0
+        assert covered[1] == 182.0
+        assert covered[100] == 140.0
+    }
+}
+
+test "around the mean, the errors of a node add up to 0" {
+    provide { std.tasks.PoolTasks } {
+        let errors = learned(two_series()?, Lesson { covered: true, centred: true })?
+        // They grow by 49 a week, over 50 weeks.
+        assert errors[0] == -1200.5
+        assert errors[49] == 1200.5
+        assert errors[50] == 0.0
+    }
+}

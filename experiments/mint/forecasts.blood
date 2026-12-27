@@ -1,0 +1,118 @@
+namespace mint
+
+/// The forecasters. The forecasts of their nodes do not add up.
+priv const FORECASTERS: [str; 4] = ["averages", "seasonal", "ar1", "trees"]
+
+/// Forecast every node from every origin with one of the `FORECASTERS`. A node without a forecast gets 0, as in `m5_orders`.
+priv fn forecast_nodes(s: Study, folder: str, name: str) -> calibre.Forecasts needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, calibre.Invalid } {
+    let daily = s.design.week == 7
+    let found = match name {
+        "averages" => forecast_averages(s)?
+        "seasonal" => {
+            let series = calibre.forecast(s.truth, calibre.SeasonalNaive { season: if daily { 7 } else { 52 } }, s.origins, horizon_of(s))?
+            let groups = calibre.forecast(s.truth, average_of(if daily { 28 } else { 13 }, daily), s.origins, horizon_of(s))?
+            let cells = s.count * horizon_of(s) * s.origins.len()
+            let points = series.points()[0..cells].to_vec()
+            points.append_copy(groups.points()[cells..].to_vec())
+            calibre.Forecasts.new(s.tree.nodes().to_vec(), move points, horizon_of(s), s.origins.clone())?
+        }
+        "ar1" => calibre.forecast(s.truth, calibre.Ar1 { slope_limit: 0.99 }, s.origins, horizon_of(s))?
+        _ => if daily { forecast_daily_trees(s, folder)? } else { forecast_weekly_trees(s, folder)? }
+    }
+    calibre.Forecasts.new(found.series().to_vec(), [if x.is_nan() { 0.0 } else { x } for x in found.points()], found.horizon(), found.origins().to_vec())?
+}
+
+/// On M5, a young series averages what it has.
+priv fn average_of(window: u64, daily: bool) -> calibre.WindowAverage { calibre.WindowAverage { window, min_samples: if daily { .Some(0) } else { .None } } }
+
+/// The averages of the two pipelines: each level takes one of two windows.
+priv fn forecast_averages(s: Study) -> calibre.Forecasts needs { std.tasks.Tasks } fails { calibre.Invalid } {
+    let daily = s.design.week == 7
+    let windows: [u64; 2] = if daily { [28, 91] } else { [4, 13] }
+    let models = [calibre.forecast(s.truth, average_of(window, daily), s.origins, horizon_of(s))? for window in windows]
+    if daily { return calibre.combine(models, calibre.BestPerStratum { loss: .Rmse }, s.truth, s.tree.level())? }
+    // The week of 2023-04-03, before the first order of the first block.
+    calibre.combine(models, calibre.FrozenBestPerStratum { validation_end: 103, window: 51 }, s.truth, s.tree.level())?
+}
+
+/// The trees of `vn2/pipeline.blood`.
+priv fn forecast_weekly_trees(s: Study, folder: str) -> calibre.Forecasts needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, calibre.Invalid } {
+    let booster = calibre.Booster { loss: .Tweedie { power: 1.3 }, trees: 100, rate: 0.05, row_share: 0.8, column_share: 0.8 }
+    let features = calibre.Features {
+        lags: [1, 2, 3, 4, 8, 13, 52]
+        means: [.Rolling { lag: 1, window: 4 }, .Rolling { lag: 1, window: 13 }, .Expanding { lag: 1 }]
+        dates: [.Week, .Month]
+    }
+    let forecaster = calibre.GlobalForecaster { calendar: read_calendar(folder)?, features: move features, refit_every: 13, counts: true }
+    forecaster.forecast(s.truth, booster, s.origins, horizon_of(s))?
+}
+
+/// The trees of `experiments/m5_orders`.
+priv fn forecast_daily_trees(s: Study, folder: str) -> calibre.Forecasts needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, calibre.Invalid } {
+    let booster = calibre.Booster {
+        loss: .Tweedie { power: 1.1 }, trees: 50, rate: 0.3, leaves: 128, min_leaf: 100
+        row_share: 0.7, column_share: 0.7, l2: 0.1, seed: 1
+    }
+    let features = calibre.Features {
+        lags: [1, 7, 14, 28]
+        means: [.Rolling { lag: 1, window: 7 }, .Rolling { lag: 1, window: 28 }, .Rolling { lag: 7, window: 7 }, .Rolling { lag: 7, window: 28 }, .Rolling { lag: 28, window: 28 }]
+        dates: [.DayOfWeek, .Month, .Day]
+    }
+    let known = read_calendar(folder)?.with_covariates(covariates_of(s, folder)?)
+    let forecaster = calibre.GlobalForecaster { calendar: move known, features: move features, refit_every: 26, fit_periods: .Some(400), counts: true }
+    forecaster.forecast(s.truth, booster, s.origins, horizon_of(s))?
+}
+
+/// First day of each period.
+priv fn read_calendar(folder: str) -> calibre.Calendar needs { std.sys.Fs } fails { std.sys.IoError } { calibre.Calendar.new([day.to_i64() for day in read_counts(folder, "days")?]) }
+
+/// The covariates `[K, N, T]` of `experiments/m5_orders`: the price, the event, the food stamp days, then the attributes.
+priv fn covariates_of(s: Study, folder: str) -> Vec<f32> needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    let prices = read_floats(folder, "prices")?
+    let week = read_counts(folder, "price_week")?
+    let events = read_floats(folder, "events")?
+    // A row of days for each state, in the order of their codes.
+    let snap = read_floats(folder, "snap")?
+    let days = s.periods
+    let nodes = s.tree.count()
+    let weeks = prices.len() / s.count
+    let values = Vec.filled<f32>((3 + s.codes.len() / s.count) * nodes * days, 0.0)
+    std.tasks.par_for_chunks_mut(mut values, days) { i, mut row =>
+        let members = s.tree.children(i % nodes)
+        match i / nodes {
+            0 => {
+                let price: Vec<f32> = [mean_price(prices, weeks, members, w) for w in 0..weeks]
+                for t in 0..days { row[t] = price[week[t].to_u64()] }
+            }
+            1 => { let _ = std.slice.copy_from(mut row, events) }
+            2 => {
+                for m in members {
+                    let state = s.codes[4 * s.count + m.to_u64()].to_u64()
+                    for t in 0..days { row[t] += snap[state * days + t] }
+                }
+                for t in 0..days { row[t] /= members.len().to_f32() }
+            }
+            k => {
+                let from = (k - 3) * s.count
+                let code = s.codes[from + members[0].to_u64()]
+                // The nodes that mix some values share one code.
+                std.slice.fill(mut row, if members.all({ m => s.codes[from + m.to_u64()] == code }) { code.to_f32() } else { -1.0 })
+            }
+        }
+    }
+    values
+}
+
+/// Mean price of the series on sale in a week.
+priv fn mean_price(prices: [f32], weeks: u64, members: [u32], week: u64) -> f32 {
+    let sum: f64 = 0.0
+    let sold: f64 = 0.0
+    for m in members {
+        let price = prices[m.to_u64() * weeks + week]
+        if price > 0.0 {
+            sum += price.to_f64()
+            sold += 1.0
+        }
+    }
+    if sold > 0.0 { (sum / sold).to_f32() } else { 0.0 }
+}
