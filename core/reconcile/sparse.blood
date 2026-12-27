@@ -1,0 +1,216 @@
+namespace calibre
+
+/// A row of the factor stays out of the tiles when it holds at most `FEW` values, or one in `SPARSE` of the columns
+/// after it. A tile multiplies its zeros too, but faster, and on every thread. The sparse rows run on one thread, so the
+/// limit is low: with 5 parts that share no series, a row holds 1/5 of the columns, and the tiles are faster.
+priv const FEW: u64 = 64
+priv const SPARSE: u64 = 16
+
+/// The matrix `C diag(own) C'`, with `C` by row, then by node.
+priv struct Gram {
+    rows: Vec<Vec<Term>>
+    columns: Vec<Vec<Term>>
+    own: Vec<f64>
+}
+
+/// The first rows of the factor `U` of a matrix `M = U' diag(pivots) U`, where `U[i, i] = 1`.
+priv struct Lead {
+    /// `-U` after the diagonal, by row, with only the values that are not 0.
+    rows: Vec<Vec<Term>>
+    /// The same values by column, for every column of `M`.
+    columns: Vec<Vec<Term>>
+    pivots: Vec<f64>
+    /// Smallest pivot, as a share of the diagonal of `M`.
+    least: f64
+}
+
+/// The factor of a matrix where most values are 0: its sparse rows, then the others in tiles.
+priv struct Sparse {
+    lead: Lead
+    rest: Cholesky
+}
+
+/// Rows that `solve_sparse` reads and writes. The last tile is full, so there can be more than in the matrix.
+priv fn height_of(f: Sparse) -> u64 { f.lead.rows.len() + f.rest.upper.rows.len() * TILE }
+
+/// Smallest pivot of the matrix, scaled to a unit diagonal.
+priv fn least_of(f: Sparse) -> f64 { std.f64.min(f.lead.least, f.rest.least) }
+
+/// No row of a factor of size `n`.
+priv fn no_lead(n: u64) -> Lead { Lead { rows: [], columns: [[] for _ in 0..n], pivots: [], least: std.f64.INFINITY } }
+
+/// One row of a matrix in the making. Between two rows, the values are 0.
+priv struct Scatter {
+    values: Vec<f64>
+    held: Vec<bool>
+    /// The columns that the row holds and that were not `held` before it.
+    found: Vec<u64>
+}
+
+/// An empty row of `n` columns.
+priv fn new_scatter(n: u64) -> Scatter { Scatter { values: Vec.filled<f64>(n, 0.0), held: Vec.filled<bool>(n, false), found: [] } }
+
+/// Add `share * weight` for each term from the column `k` on.
+priv fn scatter_terms(mut row: Scatter, share: f64, terms: [Term], k: u64) {
+    let i = terms.len()
+    while i > 0 && terms[i - 1].at >= k {
+        i -= 1
+        let term = terms[i]
+        if !row.held[term.at] {
+            row.held[term.at] = true
+            row.found.push(term.at)
+        }
+        row.values[term.at] += share * term.weight
+    }
+}
+
+/// Fill `row` with the values `[k, k..]` of the matrix, less their product with the rows of `lead`.
+priv fn scatter_row(mut row: Scatter, m: Gram, lead: Lead, k: u64) {
+    for term in m.rows[k] { scatter_terms(mut row, term.weight * m.own[term.at], m.columns[term.at], k) }
+    for above in lead.columns[k] { scatter_terms(mut row, -above.weight * lead.pivots[above.at], lead.rows[above.at], k) }
+}
+
+/// Factor the rows from the first one, up to one that holds too many values. It fails when a pivot, as a share of the
+/// diagonal of `M`, is not above `limit`.
+priv fn factor_lead(m: Gram, limit: f64) -> Lead fails { Invalid } {
+    let n = m.rows.len()
+    let lead = no_lead(n)
+    let row = new_scatter(n)
+    for k in 0..n {
+        scatter_row(mut row, m, lead, k)
+        if row.found.len() - 1 > std.num.max(FEW, (n - k) / SPARSE) { break }
+        std.slice.sort_u64(mut row.found)
+        let pivot = row.values[k]
+        let share = pivot / square_of(m, k)
+        // A NaN fails here: `min` would drop it.
+        if !(share > limit) { fail Invalid { reason: "the covariance of the errors is singular" } }
+        lead.least = std.f64.min(lead.least, share)
+        let terms = [Term { at: j, weight: -row.values[j] / pivot } for j in row.found.view_of()[1..]]
+        for term in terms { lead.columns[term.at].push(Term { at: k, weight: term.weight }) }
+        lead.rows.push(move terms)
+        lead.pivots.push(pivot)
+        for j in row.found {
+            row.values[j] = 0.0
+            row.held[j] = false
+        }
+        row.found.clear()
+    }
+    lead
+}
+
+/// The value `[k, k]` of the matrix.
+priv fn square_of(m: Gram, k: u64) -> f64 {
+    let sum = 0.0
+    for term in m.rows[k] { sum += term.weight * term.weight * m.own[term.at] }
+    sum
+}
+
+/// The rows after `lead` of the matrix, less their product with those of `lead`.
+priv fn rest_tiles(m: Gram, lead: Lead) -> Tiles needs { std.tasks.Tasks } {
+    let first = lead.rows.len()
+    let rest = new_tiles(m.rows.len() - first)
+    // Node by node: row by row, a large group reads the columns of all its series from memory for each row.
+    std.tasks.par_for_chunks_mut(mut rest.rows, 1) { i, mut tiles =>
+        let start = first + i * TILE
+        for node in 0..m.columns.len() { add_square(mut tiles[0], m.columns[node], m.own[node], start) }
+        for k in 0..first { add_square(mut tiles[0], lead.rows[k], -lead.pivots[k], start) }
+    }
+    rest
+}
+
+/// Add `share * x x'` to the tiles of the `TILE` rows from `start`, where `x` has these terms.
+priv fn add_square(mut tiles: [f64], terms: [Term], share: f64, start: u64) {
+    let from = std.slice.partition_point(terms) { term => term.at < start }
+    for i in from..terms.len() {
+        let r = terms[i].at - start
+        if r >= TILE { return }
+        let w = share * terms[i].weight
+        for term in terms[i..] {
+            let c = term.at - start
+            tiles[(c / TILE * TILE + r) * TILE + c % TILE] += w * term.weight
+        }
+    }
+}
+
+/// The rows after `lead`, with the same `limit` as `factor_lead`.
+priv fn factor_sparse(m: Gram, move lead: Lead, limit: f64) -> Sparse needs { std.tasks.Tasks } fails { Invalid } {
+    let rest = rest_tiles(m, lead)
+    let first = lead.rows.len()
+    let scale = [if first + i < m.rows.len() { 1.0 / square_of(m, first + i).sqrt() } else { 1.0 } for i in 0..rest.rows.len() * TILE]
+    Sparse { lead: move lead, rest: factor_scaled(move rest, move scale, limit)? }
+}
+
+/// Solve `M X = X` in place for `x [height, columns]`. `columns` is a multiple of `LANES`.
+priv fn solve_sparse(f: Sparse, mut x: [f64], columns: u64) {
+    let lead = f.lead
+    let first = lead.rows.len()
+    let row = Vec.filled<f64>(columns, 0.0)
+    for k in 0..lead.columns.len() {
+        if lead.columns[k].is_empty() { continue }
+        let _ = std.slice.copy_from(mut row, x[k * columns..(k + 1) * columns])
+        add_terms(mut row, 1.0, lead.columns[k], x)
+        let _ = std.slice.copy_from(mut x[k * columns..(k + 1) * columns], row)
+    }
+    solve(f.rest, mut x[first * columns..], columns)
+    for back in 0..first {
+        let k = first - 1 - back
+        let share = 1.0 / lead.pivots[k]
+        for i in 0..columns { row[i] = x[k * columns + i] * share }
+        add_terms(mut row, 1.0, lead.rows[k], x)
+        let _ = std.slice.copy_from(mut x[k * columns..(k + 1) * columns], row)
+    }
+}
+
+/// Add `share * weight` times the row `at` of `x` to `to`, for each term. The length of `to` is that of a row, and a
+/// multiple of `LANES`.
+priv fn add_terms(mut to: [f64], share: f64, terms: [Term], x: [f64]) {
+    let columns = to.len()
+    let wide = columns / (4 * LANES)
+    for i in 0..wide { add_wide(mut to[i * 4 * LANES..(i + 1) * 4 * LANES], share, terms, x, columns, i * 4 * LANES) }
+    for i in wide * 4..columns / LANES { add_lanes(mut to[i * LANES..(i + 1) * LANES], share, terms, x, columns, i * LANES) }
+}
+
+/// `add_terms` for the `4 * LANES` columns from `from`.
+@overflow(wrap)
+priv fn add_wide(mut to: [f64], share: f64, terms: [Term], x: [f64], columns: u64, from: u64) {
+    let (a, b) = (std.simd.f64x4.load_slice(to, 0), std.simd.f64x4.load_slice(to, 4))
+    let (c, d) = (std.simd.f64x4.load_slice(to, 8), std.simd.f64x4.load_slice(to, 12))
+    let (e, f) = (std.simd.f64x4.load_slice(to, 16), std.simd.f64x4.load_slice(to, 20))
+    let (g, h) = (std.simd.f64x4.load_slice(to, 24), std.simd.f64x4.load_slice(to, 28))
+    for term in terms {
+        let start = term.at * columns + from
+        let row = x[start..start + 4 * LANES]
+        let w = std.simd.f64x4.splat(share * term.weight)
+        a = std.simd.f64x4.fma(w, std.simd.f64x4.load_slice(row, 0), a)
+        b = std.simd.f64x4.fma(w, std.simd.f64x4.load_slice(row, 4), b)
+        c = std.simd.f64x4.fma(w, std.simd.f64x4.load_slice(row, 8), c)
+        d = std.simd.f64x4.fma(w, std.simd.f64x4.load_slice(row, 12), d)
+        e = std.simd.f64x4.fma(w, std.simd.f64x4.load_slice(row, 16), e)
+        f = std.simd.f64x4.fma(w, std.simd.f64x4.load_slice(row, 20), f)
+        g = std.simd.f64x4.fma(w, std.simd.f64x4.load_slice(row, 24), g)
+        h = std.simd.f64x4.fma(w, std.simd.f64x4.load_slice(row, 28), h)
+    }
+    std.simd.f64x4.store_slice(a, mut to, 0)
+    std.simd.f64x4.store_slice(b, mut to, 4)
+    std.simd.f64x4.store_slice(c, mut to, 8)
+    std.simd.f64x4.store_slice(d, mut to, 12)
+    std.simd.f64x4.store_slice(e, mut to, 16)
+    std.simd.f64x4.store_slice(f, mut to, 20)
+    std.simd.f64x4.store_slice(g, mut to, 24)
+    std.simd.f64x4.store_slice(h, mut to, 28)
+}
+
+/// `add_terms` for the `LANES` columns from `from`.
+@overflow(wrap)
+priv fn add_lanes(mut to: [f64], share: f64, terms: [Term], x: [f64], columns: u64, from: u64) {
+    let (a, b) = (std.simd.f64x4.load_slice(to, 0), std.simd.f64x4.load_slice(to, 4))
+    for term in terms {
+        let start = term.at * columns + from
+        let row = x[start..start + LANES]
+        let w = std.simd.f64x4.splat(share * term.weight)
+        a = std.simd.f64x4.fma(w, std.simd.f64x4.load_slice(row, 0), a)
+        b = std.simd.f64x4.fma(w, std.simd.f64x4.load_slice(row, 4), b)
+    }
+    std.simd.f64x4.store_slice(a, mut to, 0)
+    std.simd.f64x4.store_slice(b, mut to, 4)
+}

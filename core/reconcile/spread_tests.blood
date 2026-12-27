@@ -13,5 +13,21 @@ test "a spread needs one variance per node, finite and above 0" {
         assert reconciles([1.0, 2.0, 4.0], Given { variances: [1.0, 2.0, 1e-9] })
         for size in [0u64, 2, 4] { assert !reconciles([1.0, 2.0, 4.0], Given { variances: Vec.filled<f64>(size, 1.0) }) }
         for bad in [0.0f64, -1.0, std.f64.INFINITY, std.f64.NAN] { assert !reconciles([1.0, 2.0, 4.0], Given { variances: [1.0, bad, 1.0] }) }
+        // Each one is finite, but not their sum.
+        assert !reconciles([1.0, 2.0, 4.0], Given { variances: [1e308, 1e308, 1e308] })
+    }
+}
+
+test "equal variances of any size give the same forecasts, also for the rows in the tiles" {
+    provide { std.tasks.PoolTasks } {
+        let h = knot(700)
+        let count = h.count()
+        let f = Forecasts { series: named(h.count()), points: [((i * 37) % 101).to_f32() for i in 0..count * 3], count, horizon: 3, origins: [0] }
+        let expected = reconcile(f, Given { variances: Vec.filled<f64>(count, 1.0) }, h)?
+        for variance in [1e-16f64, 1e16] {
+            let variances = Vec.filled<f64>(count, variance)
+            assert !factored(h, diagonal_covariance(variances.clone()))?.factor.rest.upper.rows.is_empty()
+            assert close(reconcile(f, Given { variances: move variances }, h)?, expected)
+        }
     }
 }

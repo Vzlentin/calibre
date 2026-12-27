@@ -10,22 +10,122 @@ priv fn rings() -> Hierarchy {
     tree(members, n)
 }
 
-test "a reconciler moves the nodes by the least weighted squares, also over several tiles" {
+/// Three series in each of `small` groups that share none, and 130 groups that meet almost all of each other and a quarter of the small ones.
+priv fn knot(small: u64) -> Hierarchy {
+    let n = 3 * small
+    let members: Vec<Vec<u32>> = [[s.to_u32()] for s in 0..n]
+    for i in 0..small { members.push([(3 * i + j).to_u32() for j in 0..3u64]) }
+    for g in 0..130u64 { members.push([s.to_u32() for s in 0..n if (s * s + s * g + g * g * 7) % 1009 < 100]) }
+    tree(members, n)
+}
+
+/// The same series, and the same groups from the last one to the first.
+priv fn backwards(h: Hierarchy) -> Hierarchy {
+    let members: Vec<Vec<u32>> = [h.children(s).to_vec() for s in 0..h.bottoms]
+    for back in 0..h.count() - h.bottoms { members.push(h.children(h.count() - 1 - back).to_vec()) }
+    tree(members, h.bottoms)
+}
+
+test "a reconciler moves the nodes by the least weighted squares, with few zeros or many" {
     provide { std.tasks.PoolTasks } {
-        let h = rings()
-        let f = Forecasts { series: named(h.count()), points: [((i * 37) % 101).to_f32() for i in 0..h.count() * 3], count: h.count(), horizon: 3, origins: [0] }
-        for structural in [false, true] {
-            let nodes = if structural { reconcile(f, WlsStruct {}, h)? } else { reconcile(f, Ols {}, h)? }
-            // At the minimum, the weighted moves of the nodes that hold a series sum to 0.
-            for i in 0..3u64 {
-                let sums = Vec.filled<f64>(h.bottoms, 0.0)
-                for node in 0..h.count() {
-                    let weight = if structural { 1.0 / h.children(node).len().to_f64() } else { 1.0 }
-                    for s in h.children(node) { sums[s.to_u64()] += weight * (f.points[node * 3 + i].to_f64() - nodes.points[node * 3 + i].to_f64()) }
+        for h in [rings(), knot(700)] {
+            let f = Forecasts { series: named(h.count()), points: [((i * 37) % 101).to_f32() for i in 0..h.count() * 3], count: h.count(), horizon: 3, origins: [0] }
+            for structural in [false, true] {
+                let nodes = if structural { reconcile(f, WlsStruct {}, h)? } else { reconcile(f, Ols {}, h)? }
+                // At the minimum, the weighted moves of the nodes that hold a series sum to 0.
+                for i in 0..3u64 {
+                    let sums = Vec.filled<f64>(h.bottoms, 0.0)
+                    for node in 0..h.count() {
+                        let weight = if structural { 1.0 / h.children(node).len().to_f64() } else { 1.0 }
+                        for s in h.children(node) { sums[s.to_u64()] += weight * (f.points[node * 3 + i].to_f64() - nodes.points[node * 3 + i].to_f64()) }
+                    }
+                    for sum in sums { assert std.f64.abs(sum) < 1e-2 }
                 }
-                for sum in sums { assert std.f64.abs(sum) < 1e-2 }
             }
         }
+    }
+}
+
+test "the rows that hold few values stay out of the tiles" {
+    provide { std.tasks.PoolTasks } {
+        let few = factored(rings(), diagonal_covariance(Vec.filled<f64>(rings().count(), 1.0)))?.factor
+        assert few.lead.rows.len() == rings().count() - rings().bottoms
+        // More sparse rows than large groups: the small groups come first, in any order of the hierarchy.
+        for h in [knot(700), backwards(knot(700))] {
+            let both = factored(h, diagonal_covariance(Vec.filled<f64>(h.count(), 1.0)))?.factor
+            assert both.lead.rows.len() > 130
+            assert both.rest.upper.rows.len() > 1
+        }
+    }
+}
+
+/// Errors `[N, periods]` of one cause with a size for each node, and a noise. The smaller the noise, the closer the covariance is to
+/// a singular one.
+priv fn one_cause(nodes: u64, periods: u64, noise: f64) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for node in 0..nodes {
+        for t in 0..periods {
+            let sign = if t % 2 == 0 { 1.0 } else { -1.0 }
+            let own = ((node * 7 + t * t * 3 + node * t) % 13).to_f64() - 6.0
+            out.push((sign * (1.0 + (node % 5).to_f64()) * (1.0 + noise * own)).to_f32())
+        }
+    }
+    out
+}
+
+test "the common errors stay out of the matrix only when that is cheap and the answer is the same" {
+    provide { std.tasks.PoolTasks } {
+        // Only the whole trace shows that 2.5e-3 is not safe. In `knot(100)`, more than half of the rows are in the tiles.
+        // The common errors of 37 periods take three tasks.
+        for (h, periods, noise, apart) in [(rings(), 12u64, 1.0f64, true), (rings(), 37u64, 1.0f64, true), (rings(), 12u64, 2.5e-3f64, false), (rings(), 12u64, 1e-5f64, false), (knot(700), 12u64, 1.0f64, true), (knot(700), 12u64, 1e-3f64, false), (knot(100), 12u64, 1.0f64, false)] {
+            let count = h.count()
+            let f = Forecasts { series: named(h.count()), points: [((i * 37) % 101).to_f32() for i in 0..count * 3], count, horizon: 3, origins: [0] }
+            let history = one_step(one_cause(count, periods, noise), count)?
+            let w = shrunk_covariance(history)?
+            let rows = constraints(h, w.own)
+            let (terms, errors) = (rows.clone(), w.common.clone())
+            let found = factor_apart(h, mut w, mut rows)
+            if found.is_some() != apart { std.test.fail_msg("another way than expected for a noise of $noise and $count nodes") }
+            // Without a factorization, the rows and the common errors are still there for the other way.
+            if found.is_none() && (w.common != errors || rows != terms) { std.test.fail_msg("the rows or the common errors are lost for a noise of $noise and $count nodes") }
+            w.common = move errors
+            rows = move terms
+            let whole = project(h, factor_whole(h, move w, move rows)?, f.points, 3)
+            if !close(reconcile(f, MinTShrink { errors: move history }, h)?, Forecasts { points: move whole, ..f }) { std.test.fail_msg("another answer for a noise of $noise and $count nodes") }
+        }
+    }
+}
+
+test "common errors that stay out of a matrix with a small pivot give the same answer" {
+    provide { std.tasks.PoolTasks } {
+        let n: u64 = 80000
+        let members: Vec<Vec<u32>> = [[s.to_u32()] for s in 0..n]
+        // 200 parts, and all of the series twice.
+        for parts in [200u64, 1, 1] {
+            for g in 0..parts { members.push([s.to_u32() for s in g * (n / parts)..(g + 1) * (n / parts)]) }
+        }
+        let h = tree(members, n)
+        let count = h.count()
+        // The variance of the total is tiny next to the sum of those of its series. The common errors cancel in each sum.
+        let w = Covariance { own: [if node < n { 1.0 } else { 0.02 } for node in 0..count], common: [], columns: 2 }
+        for node in 0..count {
+            for t in 0..2u64 { w.common.push((if (node + t) % 2 == 0 { 1.0 } else { -1.0 }) * (if node < n { 1.0 } else { 0.1 })) }
+        }
+        // The forecast of a group is a few units off the sum of its series.
+        let points: Vec<f32> = []
+        for node in 0..count {
+            let sum: u64 = 0
+            for s in h.children(node) { sum += s.to_u64() * 37 % 101 }
+            points.push(sum.to_f32() + (if node < n { 0.0 } else { (node % 5).to_f32() - 2.0 }))
+        }
+        let rows = constraints(h, w.own)
+        let (terms, errors) = (rows.clone(), w.common.clone())
+        let .Some(apart) = factor_apart(h, mut w, mut rows) else { fail Invalid { reason: "the common errors are in the matrix" } }
+        assert least_of(apart.factor) < SAFE_PIVOT
+        let moved = project(h, apart, points, 1)
+        w.common = move errors
+        let whole = project(h, factor_whole(h, move w, move terms)?, points, 1)
+        for s in 0..n { assert std.f32.abs(moved[s] - whole[s]) <= 1e-5 }
     }
 }
 

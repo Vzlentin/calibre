@@ -7,7 +7,7 @@ priv const SPREAD: f64 = 100.0
 priv const LEAST_WEIGHT: f64 = 1e-9
 
 /// The term `weight * x[at]` of a sum.
-@derive(Copy)
+@derive(Copy, Eq)
 priv struct Term { at: u64, weight: f64 }
 
 /// Rows `C`, one per aggregate, where `C x = 0` says that `x [N]` is coherent. The terms are in
@@ -22,12 +22,13 @@ priv struct Term { at: u64, weight: f64 }
 priv fn constraints(h: Hierarchy, own: [f64]) -> Vec<Vec<Term>> {
     let rows: Vec<Vec<Term>> = []
     let fixed = [node for node in h.bottoms..h.count()]
-    // The rows that hold each node, and maybe some that do not any more.
-    let holders: Vec<Vec<u64>> = [[] for _ in 0..h.count()]
+    // The rows that hold each node, and maybe some that do not any more. Most of the time no row trades its node.
+    let holders: Vec<Vec<u64>> = []
     for node in fixed {
-        let row = [Term { at: s.to_u64(), weight: -1.0 } for s in h.children(node)]
+        let children = h.children(node)
+        let row = Vec.with_capacity<Term>(children.len() + 1)
+        for s in children { row.push(Term { at: s.to_u64(), weight: -1.0 }) }
         row.push(Term { at: node, weight: 1.0 })
-        for term in row { holders[term.at].push(rows.len()) }
         rows.push(move row)
     }
     let traded = true
@@ -38,6 +39,7 @@ priv fn constraints(h: Hierarchy, own: [f64]) -> Vec<Vec<Term>> {
             if node == fixed[i] { continue }
             traded = true
             fixed[i] = node
+            if holders.is_empty() { holders = holders_of(rows, h.count()) }
             let whole = weight_of(rows[i], node)
             let row = [Term { at: term.at, weight: term.weight / whole } for term in rows[i]]
             for r in std.mem.take(mut holders[node]) {
@@ -53,6 +55,15 @@ priv fn constraints(h: Hierarchy, own: [f64]) -> Vec<Vec<Term>> {
         }
     }
     rows
+}
+
+/// The rows that hold each of the `count` nodes.
+priv fn holders_of(rows: [Vec<Term>], count: u64) -> Vec<Vec<u64>> {
+    let out: Vec<Vec<u64>> = [[] for _ in 0..count]
+    for i in 0..rows.len() {
+        for term in rows[i] { out[term.at].push(i) }
+    }
+    out
 }
 
 /// Node of the row with the largest variance, when it is `SPREAD` times that of the node `fixed`.
@@ -97,7 +108,12 @@ priv fn subtract_terms(a: [Term], weight: f64, b: [Term]) -> Vec<Term> {
 
 /// The same matrix by column: the rows that hold each of the `count` nodes, in increasing order.
 priv fn transpose(rows: [Vec<Term>], count: u64) -> Vec<Vec<Term>> {
-    let out = [[] for _ in 0..count]
+    let sizes = Vec.filled<u64>(count, 0)
+    for row in rows {
+        for term in row { sizes[term.at] += 1 }
+    }
+    // A vector that grows can hold twice what it needs.
+    let out = [Vec.with_capacity<Term>(size) for size in sizes]
     for i in 0..rows.len() {
         for term in rows[i] { out[term.at].push(Term { at: i, weight: term.weight }) }
     }

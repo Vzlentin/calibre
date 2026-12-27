@@ -88,8 +88,11 @@ priv fn subtract_one(mut c: [f64], a: Strided, r: u64, b: [f64], columns: u64, a
     }
 }
 
+/// Rows of tiles that `n` rows need.
+priv fn tiles_for(n: u64) -> u64 { (n + TILE - 1) / TILE }
+
 priv fn new_tiles(n: u64) -> Tiles {
-    let count = (n + TILE - 1) / TILE
+    let count = tiles_for(n)
     let rows = [Vec.filled<f64>((count - i) * TILE * TILE, 0.0) for i in 0..count]
     let m = Tiles { n, rows: move rows }
     for i in n..count * TILE { add_at(mut m, i, i, 1.0) }
@@ -167,7 +170,15 @@ priv fn factor_tile(mut r: [f64], limit: f64) -> f64 {
 /// not finite and positive gives a pivot of NaN, which is refused too.
 priv fn factor_cholesky(move m: Tiles) -> Cholesky needs { std.tasks.Tasks } fails { Invalid } {
     let scale = [1.0 / x.sqrt() for x in diagonal(m)]
-    let limit = 10.0 * m.n.to_f64() * std.f64.EPSILON
+    let limit = pivot_limit(m.n)
+    factor_scaled(move m, move scale, limit)?
+}
+
+/// Largest pivot that is a rounding error, for a matrix of size `n` with a unit diagonal.
+priv fn pivot_limit(n: u64) -> f64 { 10.0 * n.to_f64() * std.f64.EPSILON }
+
+/// `factor_cholesky` with this scale of each row. It fails when a pivot is not above `limit`.
+priv fn factor_scaled(move m: Tiles, move scale: Vec<f64>, limit: f64) -> Cholesky needs { std.tasks.Tasks } fails { Invalid } {
     let least = std.f64.INFINITY
     let count = m.rows.len()
     std.tasks.par_for_chunks_mut(mut m.rows, 1) { i, mut row =>

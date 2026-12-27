@@ -69,7 +69,7 @@ pub fn Projection.reconcile(p: Projection, f: Forecasts) -> Forecasts needs { st
                 while f.points[at].is_finite() { at += 1 }
                 fail Invalid { reason: "the forecast of ${place_in(p.tree, f, at)} is ${f.points[at]}: give every node a finite forecast, or use BottomUp" }
             }
-            sum_bottoms(project(p.tree, found, f.points, size), size, p.tree, false)
+            project(p.tree, found, f.points, size)
         }
     }
     check_sums(p.tree, f, points, p.factored.is_none())?
@@ -91,7 +91,7 @@ pub fn Projection.reconcile_errors(p: Projection, e: FitErrors) -> FitErrors nee
         .Some(found) => {
             check_nodes(e.series, p.tree, false, "errors")?
             // The truth adds up already, so the errors move as the forecasts do.
-            let out = sum_bottoms(project(p.tree, found, e.errors, size), size, p.tree, false)
+            let out = project(p.tree, found, e.errors, size)
             let known = Vec.filled<bool>(size, true)
             for node in 0..e.count {
                 for i in 0..size { known[i] = known[i] && e.errors[node * size + i].is_finite() }

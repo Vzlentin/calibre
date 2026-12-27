@@ -3,9 +3,19 @@ namespace calibre
 /// Right sides that one task solves together. It is a multiple of `LANES`.
 priv const SIDES: u64 = 64
 
+/// Common errors that one task projects together. It is a multiple of `LANES`.
+priv const COMMON_SIDES: u64 = 16
+
 /// Below this pivot of the scaled matrix, a projection takes `PASSES` passes in the place of one.
 priv const SAFE_PIVOT: f64 = 1e-6
 priv const PASSES: u64 = 4
+
+/// Least share of its precision that `factor_apart` can keep. float64 has 16 digits, so 8 are left, and a forecast has 7.
+priv const SAFE_SHARE: f64 = 1e-8
+
+/// `factor_apart` can be in vain, so it takes at most one in `CHEAP` of the rows that `factor_whole` has. The work grows
+/// with the cube of the rows: a half is about 1/8 of it.
+priv const CHEAP: u64 = 2
 
 /// Least variance of a node, as in the Python calibre.
 priv const LEAST_VARIANCE: f64 = 1e-12
@@ -23,93 +33,242 @@ priv struct Covariance {
 /// Let `C` have the rows of `constraints`, so that `C x = 0` when `x` is coherent. The result is
 /// `y - W C' (C W C')^-1 C y`: the only matrix to factor has the size of the aggregates.
 priv struct Factored {
-    w: Covariance
-    /// `-(C common)'` as tiles `[T, TILE]`, one after the other.
-    gaps: Vec<f64>
-    factor: Cholesky
-    /// `C` by row, then by node.
-    rows: Vec<Vec<Term>>
-    columns: Vec<Vec<Term>>
+    gram: Gram
+    factor: Sparse
+    shared: Shared
 }
 
+/// How the common errors move the forecasts, from `z = M^-1 C y` for the matrix `M` of the factor.
+///
+/// Without a `core`, `M` is `C W C'`. The common errors are `q = (C common)' z`, and the forecasts lose `common q`.
+///
+/// With one, `M` is only `C diag(own) C'`, so it keeps its zeros. For `G = C common`, the identity of Woodbury gives
+/// the same common errors as `(I + G' M^-1 G)^-1 G' z`. The forecasts lose them times the projection of `common` by `M`.
+priv struct Shared {
+    /// `[N, T]`, or its projection `[S, T]` with a `core`.
+    common: Vec<f64>
+    columns: u64
+    /// `-(C common)'` as tiles `[T, TILE]`, one after the other.
+    gaps: Vec<f64>
+    /// `I + G' M^-1 G`
+    core: Option<Cholesky>
+}
+
+priv fn not_shared() -> Shared { Shared { common: [], columns: 0, gaps: [], core: .None } }
+
 priv fn factored(h: Hierarchy, move w: Covariance) -> Factored needs { std.tasks.Tasks } fails { Invalid } {
-    let count = h.count()
     let rows = constraints(h, w.own)
-    let columns = transpose(rows, count)
-    let m = new_tiles(rows.len())
-    for node in 0..count {
-        let column = columns[node].view_of()
-        for i in 0..column.len() {
-            for j in i..column.len() { add_at(mut m, column[i].at, column[j].at, column[i].weight * column[j].weight * w.own[node]) }
+    if w.columns == 0 {
+        let order = small_first(rows)
+        let gram = gram_of(h, take_rows(mut rows, order), w.own)
+        let limit = pivot_limit(gram.rows.len())
+        let lead = factor_lead(gram, limit)?
+        let factor = factor_sparse(gram, move lead, limit)?
+        return Factored { gram: move gram, factor: move factor, shared: not_shared() }
+    }
+    if factor_apart(h, mut w, mut rows) is .Some(found) { return found }
+    factor_whole(h, move w, move rows)?
+}
+
+/// The matrix `C diag(own) C'`, for these rows of `C`.
+priv fn gram_of(h: Hierarchy, move rows: Vec<Vec<Term>>, own: [f64]) -> Gram {
+    let columns = transpose(rows, h.count())
+    Gram { rows: move rows, columns: move columns, own: own.to_vec() }
+}
+
+/// The order of the rows with the small groups first. They meet few others, so the factor keeps most of the zeros.
+priv fn small_first(rows: [Vec<Term>]) -> Vec<u64> {
+    let order = [i for i in 0..rows.len()]
+    order.sort_by { a, b => rows[a].len().cmp(rows[b].len()) }
+    order
+}
+
+/// Move the rows out, in this order.
+priv fn take_rows(mut rows: [Vec<Term>], order: [u64]) -> Vec<Vec<Term>> { [std.mem.take(mut rows[i]) for i in order] }
+
+/// The factorization of `C W C'`, which the common errors fill.
+priv fn factor_whole(h: Hierarchy, move w: Covariance, move rows: Vec<Vec<Term>>) -> Factored needs { std.tasks.Tasks } fails { Invalid } {
+    let gram = gram_of(h, move rows, w.own)
+    let lead = no_lead(gram.rows.len())
+    let m = rest_tiles(gram, lead)
+    let gaps = common_gaps(w, gram.rows, m.rows.len())
+    let opposite = [-x for x in gaps]
+    let size = w.columns * TILE
+    std.tasks.par_for_chunks_mut(mut m.rows, 1) { i, mut row =>
+        let left = Strided { x: opposite.view_of()[i * size..(i + 1) * size], row: 1, inner: TILE }
+        for j in 0..row[0].len() / (TILE * TILE) {
+            subtract_product(mut row[0].slice_mut(j * TILE * TILE, (j + 1) * TILE * TILE), left, gaps.view_of()[(i + j) * size..(i + j + 1) * size], TILE)
         }
     }
-    let gaps = common_gaps(w, rows, m.rows.len())
-    if w.columns > 0 {
-        let opposite = [-x for x in gaps]
-        let size = w.columns * TILE
-        std.tasks.par_for_chunks_mut(mut m.rows, 1) { i, mut row =>
-            let left = Strided { x: opposite.view_of()[i * size..(i + 1) * size], row: 1, inner: TILE }
-            for j in 0..row[0].len() / (TILE * TILE) {
-                subtract_product(mut row[0].slice_mut(j * TILE * TILE, (j + 1) * TILE * TILE), left, gaps.view_of()[(i + j) * size..(i + j + 1) * size], TILE)
+    let factor = Sparse { lead: move lead, rest: factor_cholesky(move m)? }
+    let Covariance { common, columns, .. } = move w
+    Factored { gram: move gram, factor: move factor, shared: Shared { common: move common, columns, gaps: move gaps, core: .None } }
+}
+
+/// The factorization that keeps the common errors out of the matrix. There is none when it is not cheap next to
+/// `factor_whole`, or when it is not safe.
+///
+/// With a factorization, it takes the rows, and the common errors out of `w`. Without one, `w` and `rows` have no change.
+priv fn factor_apart(h: Hierarchy, mut w: Covariance, mut rows: Vec<Vec<Term>>) -> Option<Factored> needs { std.tasks.Tasks } {
+    if tiles_for(w.columns) >= tiles_for(rows.len()) { return .None }
+    // The rows move: with large groups, a copy of their terms would be the peak of the memory.
+    let order = small_first(rows)
+    let gram = gram_of(h, take_rows(mut rows, order), w.own)
+    let found = try { split_common(h, gram, mut w)? } catch { Invalid { .. } => .None }
+    if move found is .Some((factor, shared)) { return .Some(Factored { gram: move gram, factor: move factor, shared: move shared }) }
+    for i in 0..order.len() { rows[order[i]] = std.mem.take(mut gram.rows[i]) }
+    .None
+}
+
+/// The factor of `gram` and the common errors next to it, when that is cheap and safe.
+///
+/// The share of the precision that is left is at least the smallest pivot of `M` over the trace of `I + G' M^-1 G`. No
+/// pivot of `C W C'` is below this share either. So from `SAFE_SHARE` on, `factor_whole` would not refuse the history.
+///
+/// With a factorization, it takes the common errors out of `w` and projects them in place. Without one, `w` has no change.
+priv fn split_common(h: Hierarchy, gram: Gram, mut w: Covariance) -> Option<(Sparse, Shared)> needs { std.tasks.Tasks } fails { Invalid } {
+    let t = w.columns
+    let count = gram.rows.len()
+    let gaps = common_gaps(w, gram.rows, tiles_for(count))
+    // A pivot below this is not safe, whatever the trace is. So most tries that are not safe end at their first pivots.
+    let unsafe_pivot = SAFE_SHARE * least_trace(gram, gaps, t)
+    if !(unsafe_pivot < 1.0) { return .None }
+    let limit = std.f64.max(unsafe_pivot, pivot_limit(count))
+    let lead = factor_lead(gram, limit)?
+    // The rows of the tiles, and the `T` rows of the core.
+    if CHEAP * (count - lead.rows.len() + t) > count { return .None }
+    let factor = factor_sparse(gram, move lead, limit)?
+    let starts = [i * COMMON_SIDES for i in 0..(t + COMMON_SIDES - 1) / COMMON_SIDES]
+    // Some columns `[rows, COMMON_SIDES]` of `M^-1 G`, and their part of the trace.
+    let solved = std.tasks.par_map_dynamic(starts, 1) { from => solve_gaps(factor, gaps, count, t, from) }
+    let trace: f64 = t.to_f64()
+    for part in solved { trace += part.1 }
+    if !(least_of(factor) > SAFE_SHARE * trace) { return .None }
+    // The same columns `[T, COMMON_SIDES]` of `G' M^-1 G`.
+    let squares = std.tasks.par_map_dynamic(starts, 1) { from =>
+        let part = Vec.filled<f64>(t * COMMON_SIDES, 0.0)
+        add_gaps(mut part, gaps, solved[from / COMMON_SIDES].0, COMMON_SIDES)
+        part
+    }
+    let square = new_tiles(t)
+    for i in 0..t {
+        add_at(mut square, i, i, 1.0)
+        for j in i..t { add_at(mut square, i, j, squares[j / COMMON_SIDES][i * COMMON_SIDES + j % COMMON_SIDES]) }
+    }
+    let core = factor_cholesky(move square)?
+    // Nothing fails from here on, so `w` is still whole when there is no factorization.
+    let common = std.mem.take(mut w.common)
+    common.truncate(h.bottoms * t)
+    std.tasks.par_for_chunks_mut(mut common, t) { s, mut row =>
+        for i in 0..starts.len() {
+            let width = std.num.min(COMMON_SIDES, t - starts[i])
+            for term in gram.columns[s] {
+                let at = term.at * COMMON_SIDES
+                add_scaled(mut row[starts[i]..starts[i] + width], -gram.own[s] * term.weight, solved[i].0.view_of()[at..at + width])
             }
         }
     }
-    let factor = factor_cholesky(move m)?
-    Factored { w: move w, gaps: move gaps, factor: move factor, rows: move rows, columns: move columns }
+    .Some((move factor, Shared { common: move common, columns: t, gaps: move gaps, core: .Some(move core) }))
 }
 
-/// Reconciled values `[S, size]` of the bottom series from the values `[N, size]` of the nodes.
+/// The columns `[rows, COMMON_SIDES]` of `M^-1 G` from `from`, and the sum of their products with the same columns of `G`.
+priv fn solve_gaps(f: Sparse, gaps: [f64], rows: u64, t: u64, from: u64) -> (Vec<f64>, f64) {
+    let width = std.num.min(COMMON_SIDES, t - from)
+    let z = Vec.filled<f64>(height_of(f) * COMMON_SIDES, 0.0)
+    for row in 0..rows {
+        let at = row / TILE * t * TILE + row % TILE
+        for i in 0..width { z[row * COMMON_SIDES + i] = -gaps[at + (from + i) * TILE] }
+    }
+    solve_sparse(f, mut z, COMMON_SIDES)
+    let sum: f64 = 0.0
+    for row in 0..rows {
+        let at = row / TILE * t * TILE + row % TILE
+        for i in 0..width { sum -= gaps[at + (from + i) * TILE] * z[row * COMMON_SIDES + i] }
+    }
+    (move z, sum)
+}
+
+/// The trace of `I + G' M^-1 G` is at least this. A row `g` of `G` adds `g g'` over the diagonal value of `M`, or more.
+priv fn least_trace(m: Gram, gaps: [f64], t: u64) -> f64 {
+    let largest = 0.0
+    for row in 0..m.rows.len() {
+        let at = row / TILE * t * TILE + row % TILE
+        let square = 0.0
+        for i in 0..t { square += gaps[at + i * TILE] * gaps[at + i * TILE] }
+        largest = std.f64.max(largest, square / square_of(m, row))
+    }
+    1.0 + largest
+}
+
+/// Reconciled values `[N, size]` of the nodes, from their values.
 priv fn project(h: Hierarchy, p: Factored, values: [f32], size: u64) -> Vec<f32> needs { std.tasks.Tasks } {
     let starts = [i * SIDES for i in 0..(size + SIDES - 1) / SIDES]
     let parts = std.tasks.par_map_dynamic(starts, 1) { from => project_columns(h, p, values, size, from, std.num.min(SIDES, size - from)) }
-    let out = Vec.filled<f32>(h.bottoms * size, 0.0)
-    std.tasks.par_for_chunks_mut(mut out, size) { s, mut row =>
+    let out = Vec.filled<f32>(h.count() * size, 0.0)
+    std.tasks.par_for_chunks_mut(mut out, size) { node, mut row =>
         for i in 0..starts.len() {
-            let width = std.num.min(SIDES, size - starts[i])
-            let _ = std.slice.copy_from(mut row[starts[i]..starts[i] + width], parts[i].view_of()[s * width..(s + 1) * width])
+            let end = std.num.min(starts[i] + SIDES, size)
+            let width = end - starts[i]
+            if node < h.bottoms {
+                let _ = std.slice.copy_from(mut row[starts[i]..end], parts[i].view_of()[node * width..(node + 1) * width])
+            } else {
+                sum_rows(parts[i], h.children(node), mut row[starts[i]..end])
+            }
         }
     }
     out
 }
 
-/// `project` for the `width` columns from `from`.
+/// Reconciled values `[S, width]` of the series, for the `width` columns from `from`.
 priv fn project_columns(h: Hierarchy, p: Factored, values: [f32], size: u64, from: u64, width: u64) -> Vec<f32> {
-    let t = p.w.columns
-    let tiles = p.factor.upper.rows.len()
     // The columns after `width` stay 0.
-    let x = Vec.filled<f64>(h.count() * SIDES, 0.0)
+    let columns = (width + LANES - 1) / LANES * LANES
+    let t = p.shared.columns
+    let x = Vec.filled<f64>(h.count() * columns, 0.0)
     for node in 0..h.count() {
-        for i in 0..width { x[node * SIDES + i] = values[node * size + from + i].to_f64() }
+        let row = values[node * size + from..node * size + from + width]
+        let to = x.slice_mut(node * columns, node * columns + width)
+        for i in 0..width { to[i] = row[i].to_f64() }
     }
-    // Rounding leaves small gaps when the matrix is close to singular, and a next pass closes them.
-    for _ in 0..(if p.factor.least < SAFE_PIVOT { PASSES } else { 1 }) {
-        // The multipliers `(C W C')^-1 C x`, `[rows, SIDES]`.
-        let z = Vec.filled<f64>(tiles * TILE * SIDES, 0.0)
-        for i in 0..p.rows.len() {
-            let gap = z.slice_mut(i * SIDES, (i + 1) * SIDES)
-            for term in p.rows[i] { add_scaled(mut gap, term.weight, x.view_of()[term.at * SIDES..(term.at + 1) * SIDES]) }
-        }
-        solve(p.factor, mut z, SIDES)
-        if t > 0 {
-            // `(C common)' z`, `[T, SIDES]`.
-            let common = Vec.filled<f64>(t * SIDES, 0.0)
-            for i in 0..tiles {
-                let gaps = Strided { x: p.gaps.view_of()[i * t * TILE..(i + 1) * t * TILE], row: TILE, inner: 1 }
-                subtract_product(mut common, gaps, z.view_of()[i * TILE * SIDES..(i + 1) * TILE * SIDES], SIDES)
-            }
-            subtract_product(mut x, Strided { x: p.w.common, row: t, inner: 1 }, common, SIDES)
-        }
-        for node in 0..h.count() {
-            for term in p.columns[node] {
-                add_scaled(mut x.slice_mut(node * SIDES, (node + 1) * SIDES), -p.w.own[node] * term.weight, z.view_of()[term.at * SIDES..(term.at + 1) * SIDES])
-            }
-        }
+    // Rounding leaves small gaps when the matrix is close to singular, and a next pass closes them. With a core, one
+    // pass is enough: `factor_apart` checks it.
+    let passes: u64 = if p.shared.core.is_none() && least_of(p.factor) < SAFE_PIVOT { PASSES } else { 1 }
+    // One buffer for every pass: a new one per pass raises the peak of the memory.
+    let z = Vec.filled<f64>(height_of(p.factor) * columns, 0.0)
+    for pass in 1..=passes {
+        fill_multipliers(mut z, p, x, columns)
+        // The common errors, and 0 after `T`.
+        let q = Vec.filled<f64>(tiles_for(t) * TILE * columns, 0.0)
+        add_gaps(mut q.slice_mut(0, t * columns), p.shared.gaps, z, columns)
+        if p.shared.core is .Some(core) { solve(core, mut q, columns) }
+        // The last pass only moves the series.
+        move_nodes(mut x, p, z, q.view_of()[0..t * columns], if pass == passes { h.bottoms } else { h.count() }, columns)
     }
     let out = Vec.with_capacity<f32>(h.bottoms * width)
     for s in 0..h.bottoms {
-        for i in 0..width { out.push(x[s * SIDES + i].to_f32()) }
+        for i in 0..width { out.push(x[s * columns + i].to_f32()) }
     }
     out
+}
+
+/// Fill `z` with `M^-1 C x`, for `x [N, columns]` and the matrix `M` of the factor.
+priv fn fill_multipliers(mut z: [f64], p: Factored, x: [f64], columns: u64) {
+    std.slice.fill(mut z, 0.0)
+    for node in 0..x.len() / columns {
+        let row = x[node * columns..(node + 1) * columns]
+        for term in p.gram.columns[node] { add_scaled(mut z[term.at * columns..(term.at + 1) * columns], term.weight, row) }
+    }
+    solve_sparse(p.factor, mut z, columns)
+}
+
+/// Take `diag(own) C' z + common q` from the first `nodes` rows of `x [N, columns]`. Without common errors, `q` is empty.
+priv fn move_nodes(mut x: [f64], p: Factored, z: [f64], q: [f64], nodes: u64, columns: u64) {
+    let t = q.len() / columns
+    for i in 0..(nodes + TILE - 1) / TILE {
+        let (start, end) = (i * TILE, std.num.min((i + 1) * TILE, nodes))
+        for node in start..end { add_terms(mut x[node * columns..(node + 1) * columns], -p.gram.own[node], p.gram.columns[node], z) }
+        subtract_product(mut x[start * columns..end * columns], Strided { x: p.shared.common.view_of()[start * t..end * t], row: t, inner: 1 }, q, columns)
+    }
 }
 
 @inline
@@ -117,15 +276,26 @@ priv fn add_scaled(mut to: [f64], w: f64, x: [f64]) {
     for i in 0..std.slice.len(to) { to[i] += w * x[i] }
 }
 
+/// Add `(C common)' z` to `to [T, columns]`.
+priv fn add_gaps(mut to: [f64], gaps: [f64], z: [f64], columns: u64) {
+    let size = std.num.max(to.len() / columns * TILE, 1)
+    let block = TILE * columns
+    // The rows of `z` after the last tile of `gaps` are 0.
+    for i in 0..gaps.len() / size {
+        subtract_product(mut to, Strided { x: gaps[i * size..(i + 1) * size], row: TILE, inner: 1 }, z[i * block..std.num.min((i + 1) * block, z.len())], columns)
+    }
+}
+
 /// `-(C common)'` as tiles `[T, TILE]`.
 priv fn common_gaps(w: Covariance, rows: [Vec<Term>], tiles: u64) -> Vec<f64> {
     let t = w.columns
     let out = Vec.filled<f64>(tiles * t * TILE, 0.0)
+    let sum = Vec.filled<f64>(t, 0.0)
     for row in 0..rows.len() {
+        std.slice.fill(mut sum, 0.0)
+        for term in rows[row] { add_scaled(mut sum, -term.weight, w.common.view_of()[term.at * t..(term.at + 1) * t]) }
         let at = row / TILE * t * TILE + row % TILE
-        for term in rows[row] {
-            for i in 0..t { out[at + i * TILE] -= term.weight * w.common[term.at * t + i] }
-        }
+        for i in 0..t { out[at + i * TILE] = sum[i] }
     }
     out
 }
@@ -140,14 +310,21 @@ priv fn sum_bottoms(bottoms: [f32], size: u64, h: Hierarchy, skip: bool) -> Vec<
         } else if skip {
             sum_known(bottoms, h.children(node), mut out)
         } else {
-            let sum = Vec.filled<f64>(size, 0.0)
-            for s in h.children(node) { accumulate(mut sum, bottoms[s.to_u64() * size..(s.to_u64() + 1) * size]) }
-            for i in 0..size { out[i] = sum[i].to_f32() }
+            sum_rows(bottoms, h.children(node), mut out)
         }
     }
     nodes
 }
 
+/// Fill `out` with the sum of the rows `children` of `bottoms`.
+priv fn sum_rows(bottoms: [f32], children: [u32], mut out: [f32]) {
+    let size = out.len()
+    let sum = Vec.filled<f64>(size, 0.0)
+    for s in children { accumulate(mut sum, bottoms[s.to_u64() * size..(s.to_u64() + 1) * size]) }
+    for i in 0..size { out[i] = sum[i].to_f32() }
+}
+
+/// `sum_rows` without the NaN values. A sum of nothing is NaN.
 priv fn sum_known(bottoms: [f32], children: [u32], mut out: [f32]) {
     let size = out.len()
     for i in 0..size {
