@@ -1,4 +1,4 @@
-namespace cases
+namespace tests
 
 /// The variance of a node is the number of its series, as in `calibre.WlsStruct`.
 @derive(Copy)

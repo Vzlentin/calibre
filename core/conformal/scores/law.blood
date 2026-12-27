@@ -66,9 +66,6 @@ priv fn cost_of(l: Loss, shortfall: f64) -> f64 {
     }
 }
 
-/// True for a finite number above 0.
-priv fn is_positive(x: f64) -> bool { x.is_finite() && x > 0.0 }
-
 /// Refuse the labels of a pool that are not one per node.
 priv fn check_labels(labels: [u32], count: u64) fails { Invalid } {
     if labels.len() != count { fail Invalid { reason: "a pool needs one label per node" } }

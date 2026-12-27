@@ -78,11 +78,6 @@ priv fn history_limit(options: ForecastOptions) -> u64 fails { Invalid } {
     most
 }
 
-/// Why a forecast above float32 is refused.
-priv fn too_large(series: str, origin: u64, step: u64) -> Invalid {
-    Invalid { reason: "the forecast of series $series at the origin $origin and the step $step is too large for float32: give the values in a larger unit" }
-}
-
 /// Refuse an infinite value in the forecasts `[S, H, O]`. NaN stays, for no forecast.
 priv fn check_overflow(points: [f32], panel: Panel, origins: [u64], horizon: u64) fails { Invalid } {
     for at in 0..points.len() {

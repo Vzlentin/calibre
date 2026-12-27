@@ -7,7 +7,7 @@
 //
 // With a law, it is the first score with a mass of at most `1 - level * (n + 1) / n` above it. The mass of a
 // censored score goes to the larger ones. A target from before the first known score teaches nothing.
-namespace cases.new_method
+namespace tests.new_method
 
 /// Adaptive conformal inference with steps that shrink: it adapts fast at first, then it settles.
 ///

@@ -1,5 +1,5 @@
 // Series that must be the same ones in two places, and the trees and panels that a user makes himself.
-namespace cases
+namespace tests
 
 /// A forecast of 1 for each of these series, at the origin 0.
 priv fn one_each(series: [str]) -> calibre.Forecasts fails { calibre.Invalid } {

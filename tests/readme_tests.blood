@@ -1,6 +1,6 @@
 // The code of the README is the code of the examples. The paths start at the root of the repository, where
 // `./repro.py build` runs the tests.
-namespace cases
+namespace tests
 
 /// The lines inside each fence of the README, one text per fence.
 priv fn readme_blocks() -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {

@@ -1,4 +1,4 @@
-namespace cases
+namespace tests
 
 priv const PROGRAMS: [str; 4] = ["examples/first/first.blood", "examples/new_method/new_method.blood", "examples/live/live.blood", "examples/weekly/weekly.blood"]
 

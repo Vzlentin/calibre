@@ -16,14 +16,6 @@ priv struct Schedule {
 
 priv fn is_complete(origin: u64, delay: u64, now: u64) -> bool { origin < now && now - origin >= delay }
 
-/// True for values that increase strictly.
-priv fn is_increasing<T: std.Ord>(xs: [T]) -> bool {
-    for i in 1..xs.len() {
-        if xs[i] <= xs[i - 1] { return false }
-    }
-    true
-}
-
 /// One schedule per distinct delay, in increasing order. A delay is at least 1. The origins of a
 /// `pending` seed are all before the first origin.
 priv fn schedules(move delays: Vec<u64>, origins: [u64], seed_origins: [u64], pending: bool) -> Vec<Schedule> {

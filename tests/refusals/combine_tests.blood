@@ -1,5 +1,5 @@
 // The reasons of the functions that compare forecasts with a truth, or add them up.
-namespace cases
+namespace tests
 
 /// Two series that sell 1 and 90 in each of 4 periods, in the order of `names`.
 priv fn low_and_high(names: [str]) -> calibre.Panel fails { calibre.Invalid } {

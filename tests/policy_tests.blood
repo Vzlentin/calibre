@@ -1,4 +1,4 @@
-namespace cases
+namespace tests
 
 /// Orders the forecast of the period that the order arrives in, minus the stock that it expects to be left then.
 @derive(Copy)

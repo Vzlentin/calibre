@@ -1,5 +1,5 @@
 // The reasons of the models: those of one series, the global ones and the trees.
-namespace cases
+namespace tests
 
 /// One series that sells 1, 2, 3 and so on.
 priv fn climbing(periods: u64) -> calibre.Panel fails { calibre.Invalid } { lone([(t + 1).to_f32() for t in 0..periods])? }

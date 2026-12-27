@@ -1,24 +1,5 @@
 namespace calibre
 
-/// An input that breaks a rule of the library. A public function checks what comes in once, then trusts it.
-@derive(Eq, Show)
-pub struct Invalid { pub reason: str }
-
-/// Refuse a setting below the `least` value that makes sense.
-priv fn check_least(name: str, value: u64, least: u64) fails { Invalid } {
-    if value < least { fail Invalid { reason: "$name is $value: it must be at least $least" } }
-}
-
-/// The product of some sizes, `.None` when it is above `u64`.
-priv fn product_of(sizes: [u64]) -> Option<u64> {
-    let product: u64 = 1
-    for size in sizes {
-        if size > 0 && product > std.u64.MAX / size { return .None }
-        product *= size
-    }
-    .Some(product)
-}
-
 /// The histories of `S` series on one calendar of `T` periods. A series can start late and end early, but it has a value
 /// in each period between: write 0 where nothing happened.
 ///
@@ -37,31 +18,6 @@ pub struct Panel {
     /// True where a value is only a lower limit, for example because a sensor was full. `.None` when none is.
     priv censored: Option<Vec<bool>>
 }
-
-/// True when no value of `xs` comes twice.
-priv fn is_unique<T: std.Eq + std.Hash + std.Clone>(xs: [T]) -> bool {
-    let seen = Set.new<T>()
-    for x in xs {
-        if !seen.insert(x.clone()) { return false }
-    }
-    true
-}
-
-/// Largest magnitude bits of `xs`. Infinity is `0x7f80_0000` and every NaN is above it.
-priv fn largest_bits(xs: [f32]) -> u32 {
-    let worst: u32 = 0
-    for x in xs {
-        let bits = x.to_bits() & 0x7fff_ffff
-        worst = if bits > worst { bits } else { worst }
-    }
-    worst
-}
-
-/// True when a value of `xs` is NaN.
-priv fn has_nan(xs: [f32]) -> bool { largest_bits(xs) > 0x7f80_0000 }
-
-/// True when no value of `xs` is NaN or infinite.
-priv fn all_finite(xs: [f32]) -> bool { largest_bits(xs) < 0x7f80_0000 }
 
 /// Series that all have a value in every period: `data` is `[S, T]`, all of the first series first.
 pub fn Panel.complete(move series: Vec<str>, move data: Vec<f32>) -> Panel fails { Invalid } {
@@ -138,37 +94,4 @@ pub fn Panel.values(p: Panel, periods: std.Range) -> Vec<f32> fails { Invalid } 
         for t in periods { out.push(value_at(p, s, t)) }
     }
     out
-}
-
-/// The history of series `s`.
-priv fn row_of(p: Panel, s: u64) -> [f32] { p.data.view_of()[p.indptr[s]..p.indptr[s + 1]] }
-
-/// How many of `length` values, the first one at period `start`, come up to and including the period `origin`.
-@inline
-priv fn visible(start: u64, length: u64, origin: u64) -> u64 { if origin < start { 0 } else { std.num.min(origin + 1 - start, length) } }
-
-/// Number of values of series `s` up to and including the period `origin`.
-priv fn visible_in(p: Panel, s: u64, origin: u64) -> u64 { visible(p.starts[s], p.indptr[s + 1] - p.indptr[s], origin) }
-
-/// Value of a series at a period, NaN outside its history.
-@inline
-priv fn value_at(p: Panel, s: u64, period: u64) -> f32 {
-    let start = p.starts[s]
-    let from = p.indptr[s]
-    if period < start || period - start >= p.indptr[s + 1] - from { std.f32.NAN } else { p.data[from + period - start] }
-}
-
-/// True when the value of a series at a period is only a lower limit.
-@inline
-priv fn is_censored_at(p: Panel, s: u64, period: u64) -> bool {
-    let .Some(flags) = p.censored else { return false }
-    let start = p.starts[s]
-    let from = p.indptr[s]
-    period >= start && period - start < p.indptr[s + 1] - from && flags[from + period - start]
-}
-
-/// Origins must be strictly increasing periods of the calendar.
-priv fn check_origins(p: Panel, origins: [u64]) fails { Invalid } {
-    if origins.is_empty() { fail Invalid { reason: "at least one origin is needed" } }
-    if !is_increasing(origins) || origins[origins.len() - 1] >= p.periods { fail Invalid { reason: "origins must be strictly increasing periods of the panel" } }
 }

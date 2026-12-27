@@ -1,6 +1,6 @@
 // The contracts as a user of the library sees them. A program outside of `calibre` writes a model, a combiner, a
 // reconciler, a policy and a source of orders, and runs them with the verbs of the library.
-namespace cases
+namespace tests
 
 const NAN: f32 = std.f32.NAN
 
@@ -402,7 +402,7 @@ test "a user's policy orders at one origin, for the series of the stock" {
 /// Sales whose last periods are `demand [S, T]`, from the one after the origin `first_order` on. Those before it are huge, so
 /// that an order or a cost that reads one shows.
 priv fn sales_after(first_order: u64, demand: [f32], count: u64) -> calibre.Panel fails { calibre.Invalid } {
-    calibre.Panel.complete(["s$s" for s in 0..count], joined(Vec.filled<f32>(count * (first_order + 1), 100000.0), demand, count))?
+    calibre.Panel.complete(["s$s" for s in 0..count], cases.joined(Vec.filled<f32>(count * (first_order + 1), 100000.0), demand, count))?
 }
 
 test "a rollout follows a user's policy, and loses the sales of a stockout" {
@@ -594,7 +594,7 @@ test "a timeline stops at both ends of the calendar, and takes the horizon of th
     assert ranges(calibre.Timeline.new(25, 20, policy, orders: 4, calibration_origins: 5)?) == [(12, 20), (20, 24), (21, 27), (21, 25), (23, 25)]
     // The calibration would start before the period 1.
     assert ranges(calibre.Timeline.new(30, 4, policy, orders: 4, calibration_origins: 5)?) == [(1, 4), (4, 8), (5, 11), (5, 11), (7, 11)]
-    let far = calibre.Timeline.new(30, 20, Ahead { policy: move policy, horizon: 6 }, orders: 4, calibration_origins: 5)?
+    let far = calibre.Timeline.new(30, 20, cases.Ahead { policy: move policy, horizon: 6 }, orders: 4, calibration_origins: 5)?
     assert ends(far.calibration()) == (9, 20)
 }
 

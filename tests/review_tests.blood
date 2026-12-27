@@ -1,6 +1,6 @@
 // Decisions that are not on each period: a stock that sells in each period, and orders once per review. The policy gives
 // the lead time and the review, and nothing else repeats them.
-namespace cases
+namespace tests
 
 /// Half a unit of cost for a unit left, and 2 for a lost one. The units left count at the end of each period, or only at
 /// the end of each review: in the period before the next order.
@@ -87,7 +87,7 @@ test "a timeline that sells each day and orders each week" {
     assert calibre.Timeline.new(70, 15, policy, orders: 2, calibration_origins: 5)?.origins() == [1, 8, 15, 22]
     assert calibre.Timeline.new(70, 14, policy, orders: 2, calibration_origins: 5)?.origins() == [7, 14, 21]
     // More steps need one more week before the first order.
-    assert calibre.Timeline.new(70, 40, Ahead { policy: policy.clone(), horizon: 14 }, orders: 1, calibration_origins: 1)?.origins() == [19, 26, 33, 40]
+    assert calibre.Timeline.new(70, 40, cases.Ahead { policy: policy.clone(), horizon: 14 }, orders: 1, calibration_origins: 1)?.origins() == [19, 26, 33, 40]
 }
 
 test "a timeline of weeks refuses orders outside the calendar, and a horizon that ends before the next arrival" {
@@ -99,8 +99,8 @@ test "a timeline of weeks refuses orders outside the calendar, and a horizon tha
     assert (try calibre.Timeline.ending_at(70, 24, policy, orders: 3, calibration_origins: 2)).is_ok()
     assert (try calibre.Timeline.ending_at(70, 23, policy, orders: 3, calibration_origins: 2)).is_err()
     assert (try calibre.Timeline.ending_at(70, 5, policy, orders: 3, calibration_origins: 2)).is_err()
-    assert (try calibre.Timeline.new(70, 40, Ahead { policy: policy.clone(), horizon: 9 }, orders: 3, calibration_origins: 2)).is_ok()
-    assert (try calibre.Timeline.new(70, 40, Ahead { policy: policy.clone(), horizon: 8 }, orders: 3, calibration_origins: 2)).is_err()
+    assert (try calibre.Timeline.new(70, 40, cases.Ahead { policy: policy.clone(), horizon: 9 }, orders: 3, calibration_origins: 2)).is_ok()
+    assert (try calibre.Timeline.new(70, 40, cases.Ahead { policy: policy.clone(), horizon: 8 }, orders: 3, calibration_origins: 2)).is_err()
 }
 
 // The same simulation, written another way: one series at a time, with a list of orders and no state to move along.

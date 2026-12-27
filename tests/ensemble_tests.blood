@@ -1,4 +1,4 @@
-namespace cases
+namespace tests
 
 test "an ensemble takes the rows that it draws, and a seed always draws the same ones" {
     provide { std.tasks.PoolTasks } {

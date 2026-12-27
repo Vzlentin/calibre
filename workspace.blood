@@ -1,1 +1,1 @@
-Workspace { members: ["core", "m5", "cases", "vn2", "examples/*", "experiments/abuse", "experiments/conformal", "experiments/m5_orders", "experiments/mint", "experiments/nixtla"], toolchain: "0.0.22" }
+Workspace { members: ["core", "m5", "cases", "tests", "vn2", "examples/*", "experiments/abuse", "experiments/conformal", "experiments/m5_orders", "experiments/mint", "experiments/nixtla"], toolchain: "0.0.22" }

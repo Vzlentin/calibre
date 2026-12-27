@@ -1,6 +1,6 @@
 // What the library says when it refuses an input: the value, where it is, and what to change. These tests call it as a user
 // does. The first functions are for all the files of this folder.
-namespace cases
+namespace tests
 
 /// Why a call refuses its input.
 priv fn reason_of<T>(result: Result<T, calibre.Invalid>) -> str {

@@ -1,0 +1,9 @@
+/// The library as its users see it: what each verb gives, and why it refuses an input.
+Package {
+    name: "tests"
+    caps: [.Fs, .Env, .Stdio, .Scheduler]
+    deps: [
+        Dep { name: "calibre", caps: [.Scheduler] }
+        Dep { name: "cases", caps: [.Fs, .Env, .Stdio, .Scheduler] }
+    ]
+}

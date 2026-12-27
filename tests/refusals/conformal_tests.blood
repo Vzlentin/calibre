@@ -1,5 +1,5 @@
 // The reasons of the conformal methods, in a replay, one origin at a time and in a closed loop.
-namespace cases
+namespace tests
 
 // `ConformalPid` and the level that its window can reach.
 

@@ -1,5 +1,5 @@
 // The model that a combiner chose for each stratum, of the library or of a user.
-namespace cases
+namespace tests
 
 /// Three series that are always 10, and two models for 2 steps. The first model is right for `a`, and it is silent for `total`
 /// at the origins 7 and 9.

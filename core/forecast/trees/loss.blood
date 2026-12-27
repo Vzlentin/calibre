@@ -89,21 +89,6 @@ priv fn exp_each(mut xs: [f64]) {
     }
 }
 
-/// Quantile of sorted values, on the line between the two values around rank `level * (count - 1)` from 0.
-priv fn quantile(sorted: [f64], level: f64) -> f64 {
-    let last = sorted.len() - 1
-    let rank = level * last.to_f64()
-    let below = rank.to_u64()
-    let above = std.num.min(below + 1, last)
-    sorted[below] + (sorted[above] - sorted[below]) * (rank - below.to_f64())
-}
-
-/// Median of sorted values, the mean of the two in the middle for an even count.
-priv fn median(sorted: [f64]) -> f64 {
-    let n = sorted.len()
-    if n % 2 == 1 { sorted[n / 2] } else { (sorted[n / 2 - 1] + sorted[n / 2]) / 2.0 }
-}
-
 /// The best score that is the same for every row.
 priv fn start_of(loss: Objective, y: [f32]) -> f64 {
     let sum: f64 = 0.0

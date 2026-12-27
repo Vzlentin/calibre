@@ -40,31 +40,6 @@ pub struct HierarchyOptions {
     pub total: bool = true
 }
 
-/// Distinct values of an attribute in increasing order, and the rank of each series' value.
-priv struct Factor {
-    names: Vec<str>
-    codes: Vec<u32>
-}
-
-priv fn factorize(values: [str]) -> Factor {
-    let found: Map<str, u32> = Map.new()
-    let codes: Vec<u32> = Vec.with_capacity(values.len())
-    for value in values {
-        let next = found.len().to_u32()
-        let code = found.lookup(value) ?? next
-        if code == next { found.insert(value.clone(), next) }
-        codes.push(code)
-    }
-    let names: Vec<str> = found.keys_view().to_vec()
-    names.sort()
-    let rank = Vec.filled<u32>(names.len(), 0)
-    for i in 0..names.len() {
-        let code = found.lookup(names[i]) ?? 0
-        rank[code.to_u64()] = i.to_u32()
-    }
-    Factor { names: move names, codes: [rank[c.to_u64()] for c in codes] }
-}
-
 /// Number of nodes.
 pub fn Hierarchy.count(h: Hierarchy) -> u64 { h.nodes.len() }
 
@@ -201,15 +176,6 @@ priv fn cross_factors(factors: [Factor], columns: [u64]) -> Vec<u64> {
 /// `column=value` for each column of a level, joined with `/`, from a series of the group.
 priv fn node_name(attributes: [Attribute], columns: [u64], series: u64) -> str {
     std.text.join(["${attributes[c].name}=${attributes[c].values[series]}" for c in columns], "/")
-}
-
-/// Add `x` to the running float64 sum.
-@inline
-priv fn accumulate(mut sum: [f64], x: [f32]) {
-    let n = x.len()
-    let to = std.slice.len(sum)
-    assert to == n
-    for i in 0..n { sum[i] += x[i].to_f64() }
 }
 
 /// Turn rows of `width` values into rows that hold only the observations, which come first in each row.

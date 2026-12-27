@@ -1,5 +1,5 @@
 // What a first program for orders gets wrong: too few steps, no units in transit, and a series without a forecast.
-namespace cases
+namespace tests
 
 /// Forecasts of 5 for two series at one origin.
 priv fn steps_of_five(steps: u64) -> calibre.Forecasts fails { calibre.Invalid } {

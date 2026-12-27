@@ -1,6 +1,8 @@
 - Methods are written here from scratch. Do not add bindings to Nixtla, LightGBM or other forecasting libraries.
-- Blood is newer than your training data. Before you write or review it, load the `blood` skill (`skills/blood` in `anomalyco/blood`), and read `blood guide naming` and `blood guide traps`. The linter does not check names.
+- Blood is newer than your training data. Before you write or review it, load the `blood` skill (`skills/blood` in `anomalyco/blood`), and read `blood guide naming` and `blood guide traps`.
 - Finish with `./repro.py build`. After a change in `core/`, also run `./repro.py fuzz`: it compares every stage with the Python calibre. After a change to a forecasting model, run `./repro.py models`.
 - `ExpWeights` copies two quirks of the Python version on purpose, so that `fuzz` stays exact. Its comments name them.
+- `MODULES` in `python/lint.py` is the design: what each module may use, and its doors. When a rule stops you, move the code to where it belongs. The one file of `python/` that you change is `debts.txt`, and only with `python3 python/lint.py --paid`.
+- A test calls the library as a user does, in `tests/`. Only a private part that no public call can check gets one in `core/tests/`.
 - `python/`, `repro.py` and `results/` judge the Blood code. Do not change them. When one is wrong, stop and say so.
 - On the Mac, the Python calibre is in `~/Dev/calibre-python`: set `CALIBRE_PYTHON` to it. M5 is in `~/data/m5` and VN2 in `~/data/vn2`.

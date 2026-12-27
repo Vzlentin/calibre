@@ -42,7 +42,7 @@ impl calibre.Policy for Rule {
 
 /// A policy with a horizon of its own, as the timelines of the Python calibre take one.
 @derive(Copy)
-priv struct Ahead<P> { policy: P, horizon: u64 }
+pub struct Ahead<P> { pub policy: P, pub horizon: u64 }
 
 impl<P: calibre.Policy> calibre.Policy for Ahead<P> {
     fn lead_time(p: Self) -> u64 { p.policy.lead_time() }
@@ -87,7 +87,7 @@ priv fn read_rule(mut w: Words, lead_time: u64) -> Rule {
 priv fn none_if_empty<T>(move xs: Vec<T>) -> Option<Vec<T>> { if xs.is_empty() { .None } else { .Some(move xs) } }
 
 /// The rows `[count, _]` of `a`, each one followed by that of `b`.
-priv fn joined<T: std.Copy>(a: [T], b: [T], count: u64) -> Vec<T> {
+pub fn joined<T: std.Copy>(a: [T], b: [T], count: u64) -> Vec<T> {
     let (width, more) = (a.len() / count, b.len() / count)
     let out: Vec<T> = []
     for s in 0..count {

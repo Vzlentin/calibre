@@ -182,12 +182,13 @@ The other steps of the pipeline have a contract too:
 | a policy, `Policy` | `lead_time`, `review`, `target`, `act` | `order` for one period, and `rollout` through a `PolicyStepper` |
 | another source of orders, `OrderStepper` | `lead_time`, `decisions`, `step`, maybe `review` and `record` | `rollout` |
 
-[`cases/contracts_tests.blood`](cases/contracts_tests.blood) has a small one of each.
+[`tests/contracts_tests.blood`](tests/contracts_tests.blood) has a small one of each.
 
 ## The folders
 
 | Folder | What is in it |
 |---|---|
+| [`core/numbers`](core/numbers) | the checks and the statistics that every other folder may use |
 | [`core/data`](core/data) | `Panel` with series of different lengths, `Hierarchy` from attributes, `Forecasts` and how to save them |
 | [`core/forecast`](core/forecast) | `forecast` with `SeasonalNaive`, `WindowAverage`, `Ar1` and `SeasonalArima`, which is ARIMA(1,0,1)(0,1,0) with a constant. `BootstrapEnsemble`. `GlobalForecaster` trains any regressor on lags, means, dates, scaled series and covariates, which are per node, per period or both, with refits and pools. `Booster` has boosted trees for the squared, Poisson, Tweedie and quantile loss |
 | [`core/combine`](core/combine) | `combine` with `BestPerStratum`, `FrozenBestPerStratum` and `ExpWeights` |
@@ -198,7 +199,13 @@ The other steps of the pipeline have a contract too:
 | [`examples`](examples) | `first`, `new_method`, `live` and `weekly` |
 | [`vn2`](vn2) | the VN2 inventory competition, from the CSV files to the cost |
 | [`m5`](m5) | the M5 benchmark |
+| [`tests`](tests) | the library as its users see it. [`core/tests`](core/tests) has the tests of private parts |
 | [`cases`](cases), [`python`](python) | the random cases that compare every step with the Python library |
+
+Each folder is a module: it says which others it may use, and which of its files are its doors. The methods in
+`core/conformal/methods`, `core/forecast/models`, `combiners.blood` and `reconcilers.blood` may use only what your own method
+can use. [`python/lint.py`](python/lint.py) checks this with the call graph of the compiler, and
+[`python/debts.txt`](python/debts.txt) lists what does not follow it yet.
 
 ## Accuracy
 

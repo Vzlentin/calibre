@@ -2,7 +2,7 @@
 """Check and time calibre in Blood against calibre in Python, on M5.
 
     ./repro.py all              every step below, in order
-    ./repro.py build            check, test, lint and compile the Blood code
+    ./repro.py build            check, test, lint and compile the Blood code, and check its design
     ./repro.py fuzz             random small cases, both programs, every stage
     ./repro.py same             M5, both programs, every output value by value
     ./repro.py time             M5, alternating timed runs, written to results/
@@ -77,6 +77,7 @@ class Repro:
     def build(self) -> None:
         for step in ("check", "test", "lint"):
             self.run("blood", step)
+        self.run(sys.executable, HERE / "python" / "lint.py")
         self.run("blood", "build", "m5.main", "-o", "./m5bench")
         self.run("blood", "build", "cases.main", "-o", "./casesbin")
 

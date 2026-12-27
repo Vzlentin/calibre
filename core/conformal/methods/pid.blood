@@ -139,12 +139,6 @@ impl Calibrator<Controller> for ConformalPid {
     fn setup(m: Self) -> Setup { Setup { window: .Origins { last: m.window }, claim: Claim { regime: .LongRun, holds: m.ki > 0.0 }, pending: m.pending } }
 }
 
-priv fn mean_of(xs: [f64]) -> f64 {
-    let sum: f64 = 0.0
-    for x in xs { sum += x }
-    sum / xs.len().to_f64()
-}
-
 /// Least squares line from each score to the next one, `ahead` steps after the last one. The row needs 3
 /// scores.
 priv fn ar1(row: [f64], ahead: u64, slope_limit: f64) -> f64 {

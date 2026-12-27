@@ -186,10 +186,6 @@ priv fn each_level(level: [f64], count: u64) -> Vec<f64> fails { Invalid } {
     if level.len() == count { level.to_vec() } else { Vec.filled<f64>(count, level[0]) }
 }
 
-priv fn check_level(level: f64) fails { Invalid } {
-    if !(level > 0.0 && level < 1.0) { fail Invalid { reason: "the level is $level: it must be above 0 and below 1" } }
-}
-
 /// Refuse forecasts and truths that do not fit each other, the target or the score. Returns the number of columns.
 priv fn check_inputs(f: Forecasts, truth: Panel, target: Target, score: Score) -> u64 fails { Invalid } {
     check_origins(truth, f.origins)?

@@ -326,7 +326,7 @@ class Case:
 
 
 def shrinkage(errors: np.ndarray) -> tuple[float, float]:
-    """The shrinkage of `shrinkage_of` in `core/reconcile/project.blood` for errors `[N, T]`, and the condition of the shrunk correlations.
+    """The shrinkage of `shrinkage_of` in `core/reconcile/solve/project.blood` for errors `[N, T]`, and the condition of the shrunk correlations.
 
     With more nodes than periods, their least eigenvalue is the shrinkage, and the largest comes from the products of the periods.
     """
