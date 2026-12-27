@@ -38,6 +38,15 @@ test "the values of a range are NaN outside the history of a series" {
     assert (try p.values(4..6)).is_err() && (try p.values(0..std.u64.MAX)).is_err()
 }
 
+test "the history of one series starts at its first period" {
+    let p = uneven()?
+    assert p.of(0) == [1.0, 2.0, 3.0] && p.of(1) == [10.0, 20.0, 30.0, 40.0]
+    let all = p.values(0..5)?
+    for s in 0..2u64 {
+        for i in 0..p.of(s).len() { assert p.of(s)[i] == all[s * 5 + p.starts()[s] + i] }
+    }
+}
+
 test "the last periods are all of them when the panel has fewer" {
     let p = uneven()?
     assert p.last_periods(2) == [3, 4]

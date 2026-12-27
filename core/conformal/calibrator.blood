@@ -15,6 +15,11 @@ namespace calibre
 /// method never sees a truth too early. The same functions run in `replay`, in a `CalibratorStepper` and in
 /// `rollout_closed_loop`, and each of them takes a `Law` for pools of nodes and censored values. The functions
 /// after `learn` have a default that is right for a method with one threshold.
+///
+/// Each method has a type of its own, and no list can hold two of them. To run several, write one function for a method of any
+/// type, and call it once for each:
+///
+///     fn compare<S, M: calibre.Calibrator<S>>(method: M, forecasts: calibre.Forecasts, sales: calibre.Panel)
 pub trait Calibrator<S> {
     /// What the method remembers before the first score. `alpha` is the share of misses that the level allows.
     fn initial_state(m: Self, alpha: f64) -> S

@@ -558,15 +558,12 @@ shared, so take these as a rough order.
 
 ## What was hard to write
 
-1. **A method can't be chosen at run time**. `replay` is generic over the method, and each method has its own type of state. To loop over
-   the 11 methods, [`methods.blood`](methods.blood) lists them in an `enum`, and [`bounds.blood`](bounds.blood) has a `match` with 11
-   arms that all make the same call.
-2. **Orders for some of the series need a copy of the forecasts, the bounds and the sales**. `PolicyStepper.new` gives the first nodes to the
-   series of the stock, and the rollout refuses the order of a series without a forecast. None of `Forecasts`, `Bounds` and
-   `Panel` can keep only some nodes, so I cut the blocks out of each and fill a new `Bounds` by hand, with all its fields.
+1. **A list can't hold two methods**. `replay` is generic over the method, each method has its own type of state, and Blood has no
+   trait objects. So [`methods.blood`](methods.blood) calls one generic function for each method, and the loop is that list of calls.
+2. **A `Panel` can't keep only some series**. `bounds.only` cuts the forecasts and the bounds, but the rollout also wants the sales of these
+   series alone, so I cut them by hand.
 3. **`rollout` has no cost per series**. `cost_from` leaves out the weeks before the first arrival, but it adds up all the series. The
    ranges draw the series again, so I add up the weeks of each one myself.
-4. **No method gives the forecast as the bound**. `Forecast alone` is a `QuantileTracker` with a step of 1e-60, because it refuses 0.
 
 None of these changes a number.
 

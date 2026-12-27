@@ -88,6 +88,10 @@ priv fn panel_read(name: str, d: Dial) -> str needs { std.sys.Stdio } fails { ca
         "Panel.periods" => if p.periods() == PERIODS { "" } else { "not the number of periods" }
         "Panel.data" => if all_finite(p.data()) { "" } else { "a value that is not finite" }
         "Panel.series" => if p.series().len() == p.count() && !repeats(p.series()) { "" } else { "not one name for each series" }
+        "Panel.of" => {
+            let s = d.position("s", p.count())
+            if alike(p.of(s), p.values(0..PERIODS)?.slice(s * PERIODS, (s + 1) * PERIODS).filter({ x => !x.is_nan() })) { "" } else { "not the history of the series" }
+        }
         "Panel.starts" => if p.starts().all({ start => start < PERIODS }) { "" } else { "a start after the calendar" }
         "Panel.censored" => if p.censored() is .Some(flags) && flags.len() != p.data().len() { "not one flag for each value" } else { "" }
         "Panel.last_periods" => {
@@ -240,7 +244,7 @@ priv fn aggregated(d: Dial) -> str needs { std.sys.Stdio, std.tasks.Tasks } fail
     let why = rows_fault(given, p)
     if !why.is_empty() { return why }
     if all.series() != h.nodes() || !all_finite(all.data()) { return "a node has no history" }
-    sum_fault(grid_of(all, PERIODS), h, p.count())
+    sum_fault(all.values(0..PERIODS)?, h, p.count())
 }
 
 /// Each node is the sum of its series, which are the first `bottoms` nodes. A sum of float32 values has a rounding error.
@@ -317,11 +321,10 @@ const ENDED: str = "a series that ended before the origin has a forecast as if i
 
 /// A series that ended before an origin has no forecast there.
 priv fn ended_series_fault(p: calibre.Panel, f: calibre.Forecasts) -> str {
-    let grid = grid_of(p, PERIODS)
     let n = f.origins().len()
     for at in 0..f.points().len() {
         let s = at / n / f.horizon()
-        if !f.points()[at].is_nan() && value_of(grid, s, f.origins()[at % n]).is_nan() { return ENDED }
+        if !f.points()[at].is_nan() && value_of(p, s, f.origins()[at % n]).is_nan() { return ENDED }
     }
     ""
 }
@@ -330,7 +333,6 @@ priv fn ended_series_fault(p: calibre.Panel, f: calibre.Forecasts) -> str {
 priv fn naive_fault(p: calibre.Panel, f: calibre.Forecasts, season: u64) -> str {
     let why = ended_series_fault(p, f)
     if !why.is_empty() { return why }
-    let grid = grid_of(p, PERIODS)
     let n = f.origins().len()
     for at in 0..f.points().len() {
         let x = f.points()[at]
@@ -338,23 +340,18 @@ priv fn naive_fault(p: calibre.Panel, f: calibre.Forecasts, season: u64) -> str 
         let h = at / n % f.horizon()
         let back = (h / season + 1) * season
         let target = f.origins()[at % n] + h + 1
-        if back > target || x != value_of(grid, at / n / f.horizon(), target - back) { return "not the value one season before" }
+        if back > target || x != value_of(p, at / n / f.horizon(), target - back) { return "not the value one season before" }
     }
     ""
 }
 
 /// The first step has the number of values up to the origin, and the model writes no other step.
 priv fn counting_fault(p: calibre.Panel, f: calibre.Forecasts, limit: Option<u64>) -> str {
-    let grid = grid_of(p, PERIODS)
     let n = f.origins().len()
     for at in 0..f.points().len() {
-        let x = f.points()[at]
-        if at / n % f.horizon() > 0 {
-            if x.is_nan() { continue }
-            return "a step without a forecast of the model has one"
-        }
-        let seen = std.num.min(seen_by(grid, at / n / f.horizon(), f.origins()[at % n]), limit ?? std.u64.MAX)
-        if x != seen.to_f32() { return "a model does not see the values up to the origin" }
+        let seen = std.num.min(seen_by(p, at / n / f.horizon(), f.origins()[at % n]), limit ?? std.u64.MAX)
+        let want = if at / n % f.horizon() == 0 { seen.to_f32() } else { std.f32.NAN }
+        if !alike([f.points()[at]], [want]) { return "a model does not see the values up to the origin, or gets another forecast than its own" }
     }
     ""
 }
@@ -370,7 +367,6 @@ priv fn bags_of(d: Dial) -> calibre.BootstrapEnsemble needs { std.sys.Stdio } {
 
 /// Where an ensemble takes a series that ended as one that goes on to the first origin.
 priv fn ended_bags_fault(p: calibre.Panel, out: calibre.Bagged) -> str {
-    let grid = grid_of(p, PERIODS)
     let forecast = !ended_series_fault(p, out.points).is_empty()
     let misdated = false
     let .Some(e) = out.errors else { return if forecast { ENDED } else { "" } }
@@ -378,7 +374,7 @@ priv fn ended_bags_fault(p: calibre.Panel, out: calibre.Bagged) -> str {
     for s in 0..p.count() {
         if e.errors()[s * rows..(s + 1) * rows].all({ x => x.is_nan() }) { continue }
         // The last row predicts the last sale that the first origin sees, from the period before it.
-        let end = p.starts()[s] + seen_by(grid, s, out.points.origins()[0])
+        let end = p.starts()[s] + seen_by(p, s, out.points.origins()[0])
         for r in 0..rows { misdated = misdated || e.origins()[r] + 1 + rows != end + r }
     }
     if forecast && misdated { return "$ENDED, and errors with later origins than its rows" }

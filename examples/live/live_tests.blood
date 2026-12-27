@@ -106,3 +106,42 @@ test "six Mondays give the orders of one backtest, and no Monday orders twice" {
         }
     }
 }
+
+/// Order for these products on the Monday number `monday`. `new` sells 20 a week, since 13 weeks on the third Monday. The other
+/// ones sell what `sold` says, and each product has the same stock every week. Returns the lines of the orders.
+priv fn order_for(folder: str, products: [str], sold: [f32], monday: u64) -> Vec<str> needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, calibre.Invalid } {
+    let sales = "product,week,units"
+    let stock = "product,stock,this_week,next_week"
+    for name in products {
+        stock.push("\n$name,10,3,4")
+        let first: u64 = if name == "new" { 50 } else { 0 }
+        for week in first..61 + monday {
+            let units = if name == "new" { 20.0 } else { sold[(week * 7 + name.byte(1).to_u64()) % sold.len()] }
+            sales.push("\n$name,${std.time.civil_from_days(4 + 7 * (2900 + week).to_i64())},$units")
+        }
+    }
+    std.sys.write_text("$folder/sales.csv", sales)?
+    std.sys.write_text("$folder/stock.csv", stock)?
+    order_week(folder)?
+    std.sys.Fs.read_text("$folder/orders.csv")?.lines()
+}
+
+test "a product can come or go: the others keep their orders, and the new one gets its own" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        for folder in ["/shop", "/steady", "/small"] { std.sys.Fs.make_dir_all(folder)? }
+        let random = std.rand.seeded(6)
+        let sold: Vec<f32> = [random.below(30).to_f32() for _ in 0..101u64]
+        for monday in 0..12u64 {
+            // On the third Monday, p0 is gone and `new` is there, first in both files.
+            let lines = order_for("/shop", if monday < 2 { ["p0", "p1", "p2"] } else { ["new", "p1", "p2"] }, sold, monday)?
+            let steady = order_for("/steady", ["p1", "p2"], sold, monday)?
+            std.test.assert_eq("lines", lines.len(), 4)
+            assert lines[2..4] == steady[1..3]
+            // Its forecast is 20 a week, and nothing is left when the order arrives. It has a bound on its 8th Monday.
+            if monday >= 2 { std.test.assert_eq_str("monday $monday", lines[1], if monday < 9 { "new,20,20.0,inf,0.0" } else { "new,20,20.0,20.0,0.0" }) }
+            // A shop that swaps its only product goes on in the same way.
+            let only = order_for("/small", if monday < 2 { ["p0"] } else { ["new"] }, sold, monday)?
+            assert only[1] == lines[1] && only.len() == 2
+        }
+    }
+}

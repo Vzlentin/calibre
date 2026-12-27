@@ -228,6 +228,23 @@ priv fn seed_of(d: Dial, series: [str]) -> Option<calibre.FitErrors> needs { std
     .Some(calibre.FitErrors.new(move names, move errors, steps, move origins)?)
 }
 
+/// The spans that these labels name, and each step for another label.
+priv fn target_of(label: str) -> calibre.Target {
+    match label {
+        "span" => .Span { first: 1, last: 3 }
+        "shifted" => .Span { first: 1, last: 2, columns: 3 }
+        "reversed" => .Span { first: 3, last: 1 }
+        "first-0" => .Span { first: 0, last: 1 }
+        "past" => .Span { first: 1, last: 9 }
+        "max" => .Span { first: std.u64.MAX, last: std.u64.MAX }
+        "columns-0" => .Span { first: 1, last: 1, columns: 0 }
+        "columns-max" => .Span { first: 1, last: 1, columns: std.u64.MAX }
+        "stride-0" => .Span { first: 1, last: 1, stride: 0 }
+        "stride-max" => .Span { first: 1, last: 1, columns: 2, stride: std.u64.MAX }
+        _ => .Step
+    }
+}
+
 const TOO_SHORT: str = "the window is too short for the level, so every bound is infinite"
 
 /// True when no history of the window can give a finite threshold at the level.
@@ -251,20 +268,7 @@ priv fn replayed<S, M: calibre.Calibrator<S>>(d: Dial, m: M, run: Run, nature: N
     let first: Vec<u64> = [1 for _ in 0..count]
     let last: Vec<u64> = [if label == "spans-uneven" { 1 + i } else { 1 } for i in 0..count]
     if label == "spans-short" { last.clear() }
-    let target: calibre.Target = match label {
-        "span" => .Span { first: 1, last: 3 }
-        "shifted" => .Span { first: 1, last: 2, columns: 3 }
-        "reversed" => .Span { first: 3, last: 1 }
-        "first-0" => .Span { first: 0, last: 1 }
-        "past" => .Span { first: 1, last: 9 }
-        "max" => .Span { first: std.u64.MAX, last: std.u64.MAX }
-        "columns-0" => .Span { first: 1, last: 1, columns: 0 }
-        "columns-max" => .Span { first: 1, last: 1, columns: std.u64.MAX }
-        "stride-0" => .Span { first: 1, last: 1, stride: 0 }
-        "stride-max" => .Span { first: 1, last: 1, columns: 2, stride: std.u64.MAX }
-        "spans" | "spans-short" | "spans-uneven" => .Spans { first, last }
-        _ => .Step
-    }
+    let target: calibre.Target = if label.starts_with("spans") { .Spans { first, last } } else { target_of(label) }
     let levels = levels_of(d, count)
     let truth = truth_of(d, p)?
     let b = calibre.replay(f, m, truth, target: target, level: levels, score: score, law: run.law.clone(), seed: seed_of(d, p.series())?)?
@@ -396,36 +400,39 @@ priv fn bounds_read(name: str, d: Dial) -> str needs { std.sys.Stdio, std.tasks.
         "LowThreshold" => .LowThreshold
         _ => .Truth
     }
+    let node = if name == "Bounds.of" || name == "Bounds.last" { d.position("node", 3) } else { 0 }
+    let nodes = if name == "Bounds.only" { d.places("nodes", [0, 2], 2) } else { [] }
+    let found = read_from(name, b, f, field, node, nodes)?
+    if b.cells.len() < whole.cells.len() && !alike(found, read_from(name, whole, f, field, node, nodes)?) { return OTHER_CELLS }
     let size = STEPS * b.origins.len()
-    let shrunk = b.cells.len() < whole.cells.len()
     match name {
-        "Bounds.of" => {
-            let node = d.position("node", 3)
-            let found = b.of(node, field)
-            if found.len() != size { return "not one value for each column and origin" }
-            if shrunk && !alike(found, whole.of(node, field)) { OTHER_CELLS } else { "" }
+        "Bounds.of" | "Bounds.all" => if found.len() == size * (if name == "Bounds.of" { 1 } else { b.count }) { "" } else { "not one value for each target" }
+        "Bounds.last" => ""
+        "Bounds.only" => {
+            let few = b.only(f, nodes)?.0
+            let (points, cells): (Vec<f32>, Vec<f32>) = ([], [])
+            for node in nodes {
+                points.append_copy(f.points()[node * size..(node + 1) * size].to_vec())
+                cells.append_copy(b.of(node, field).to_vec())
+            }
+            let same = few.series().to_vec() == [f.series()[node].clone() for node in nodes] && alike(few.points(), points) && alike(found, cells)
+            if same { forecasts_fault(few) } else { "not the forecasts and the bounds of the nodes" }
         }
-        "Bounds.last" => {
-            let node = d.position("node", 3)
-            let found = b.last(node, field)
-            if shrunk && !alike([found], [whole.last(node, field)]) { OTHER_CELLS } else { "" }
-        }
-        "Bounds.all" => {
-            let found = b.all(field)
-            if found.len() != b.count * size { return "not one value for each node, column and origin" }
-            if shrunk && !alike(found, whole.all(field)) { OTHER_CELLS } else { "" }
-        }
-        "Bounds.loss" => {
-            let loss = b.loss()
-            if shrunk && loss != whole.loss() { return OTHER_CELLS }
-            if loss < 0.0 || loss.is_infinite() { "a loss below 0 or infinite" } else { "" }
-        }
-        _ => {
-            let is_open = name == "Bounds.unbounded"
-            let share = if is_open { b.unbounded() } else { b.coverage() }
-            if shrunk && share != (if is_open { whole.unbounded() } else { whole.coverage() }) { return OTHER_CELLS }
-            if share.is_nan() || (share >= 0.0 && share <= 1.0) { "" } else { "a share outside of 0 and 1" }
-        }
+        "Bounds.loss" => if found[0] < 0.0 || found[0].is_infinite() { "a loss below 0 or infinite" } else { "" }
+        _ => if found[0].is_nan() || (found[0] >= 0.0 && found[0] <= 1.0) { "" } else { "a share outside of 0 and 1" }
+    }
+}
+
+/// What a function reads from bounds.
+priv fn read_from(name: str, b: calibre.Bounds, f: calibre.Forecasts, field: calibre.Field, node: u64, nodes: [u64]) -> Vec<f32> fails { calibre.Invalid } {
+    match name {
+        "Bounds.of" => b.of(node, field).to_vec()
+        "Bounds.last" => [b.last(node, field)]
+        "Bounds.all" => b.all(field)
+        "Bounds.only" => b.only(f, nodes)?.1.all(field)
+        "Bounds.loss" => [b.loss().to_f32()]
+        "Bounds.unbounded" => [b.unbounded().to_f32()]
+        _ => [b.coverage().to_f32()]
     }
 }
 

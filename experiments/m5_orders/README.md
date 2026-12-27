@@ -97,11 +97,7 @@ only serve the calibration.
    put 0 there. `Forecasts` are read-only, so that takes a copy of all of them.
 4. **Small fits get slower with more threads on a busy machine**. On 300 series and 100 trees, with a load between 40 and 60, the fits took 11 s with one thread and
    35 s with 18. Each split is a parallel pass that waits for its last thread.
-5. **A rule without a conformal method fills a `Bounds` by hand**. `Outlook.new` and `PolicyStepper.new` want one, and the library only makes one with a conformal method. The
-   plain rule only has a stock to reach, but it needs all five fields of each node, although an order reads only the upper one.
-6. **A `Panel` does not give the row of one series**. It has all the values and the first day of each series, but not where each row starts. The plain rule, the
-   opening stock and the count of stockouts read the table of the sales file instead.
-7. **The sales reader of [`m5/`](../../m5) is private**, so [`files.blood`](files.blood) has its own.
+5. **The sales reader of [`m5/`](../../m5) is private**, so [`files.blood`](files.blood) has its own.
 
 None of these is a wrong result.
 

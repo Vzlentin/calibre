@@ -26,33 +26,40 @@ priv fn alike(a: [f32], b: [f32]) -> bool {
     true
 }
 
-/// The functions that read forecasts, save them, and add later ones.
-priv fn forecasts_read(name: str, d: Dial) -> str needs { std.sys.Stdio } fails { calibre.Invalid } {
+/// The functions that read forecasts, save them, take them as bounds, and add later ones.
+priv fn forecasts_read(name: str, d: Dial) -> str needs { std.sys.Stdio, std.tasks.Tasks } fails { calibre.Invalid } {
     let f = forecasts_of(d, "forecasts", usual_names())?
     let why = forecasts_fault(f)
     if !why.is_empty() { return why }
     match name {
         "Forecasts.append" => appended(d, f)?
+        "Forecasts.to_bounds" => bounds_made(d, f)?
         "Forecasts.to_bytes" | "Forecasts.from_bytes" => saved(name, d, f)?
         // The fault of the shape reads each of the other functions.
         _ => ""
     }
 }
 
+/// Each bound is the forecast of its target.
+priv fn bounds_made(d: Dial, f: calibre.Forecasts) -> str needs { std.sys.Stdio, std.tasks.Tasks } fails { calibre.Invalid } {
+    let b = f.to_bounds(target_of(d.turn("target", ["span", "shifted", "reversed", "first-0", "past", "max", "columns-0", "columns-max"])))?
+    let found = b.all(.Upper)
+    if found.len() != f.count() * b.columns * f.origins().len() { return "not one bound for each series, column and origin" }
+    if alike(found, if b.points.is_empty() { f.points() } else { b.points.view_of() }) { "" } else { "a bound is not the forecast of its target" }
+}
+
 priv fn appended(d: Dial, first: calibre.Forecasts) -> str needs { std.sys.Stdio } fails { calibre.Invalid } {
-    let label = d.turn("later", ["other-order", "row-short", "one-step-more", "overlap", "same-origins", "quantiles"])
+    let label = d.turn("later", ["other-order", "row-short", "row-new", "other-names", "one-step-more", "overlap", "same-origins", "quantiles"])
     let names = usual_names()
     match label {
         "other-order" => names.reverse()
         "row-short" => { let _ = names.try_pop() }
+        "row-new" => names[1] = "new"
+        "other-names" => names = ["A", "B", "C"]
         _ => {}
     }
     let horizon = if label == "one-step-more" { STEPS + 1 } else { STEPS }
-    let start = match label {
-        "overlap" => LAST
-        "same-origins" => FIRST
-        _ => LAST + 1
-    }
+    let start = if label == "overlap" { LAST } else if label == "same-origins" { FIRST } else { LAST + 1 }
     let quantiles: Vec<f64> = if label == "quantiles" { [0.1, 0.9] } else { [] }
     let points = Vec.filled<f32>(names.len() * horizon * 3 * std.num.max(quantiles.len(), 1), 7.0)
     let later = calibre.Forecasts.new(move names, move points, horizon, [start, start + 1, start + 2], move quantiles)?
@@ -60,15 +67,15 @@ priv fn appended(d: Dial, first: calibre.Forecasts) -> str needs { std.sys.Stdio
     whole.append(later)?
     let why = forecasts_fault(whole)
     if !why.is_empty() { return why }
-    if whole.series() != first.series() || later.series() != first.series() { return "forecasts of other series are added" }
-    let depth = std.num.max(first.quantiles().len(), 1)
-    let old = first.origins().len() * depth
-    let row = whole.origins().len() * depth
-    for i in 0..first.count() * first.horizon() {
-        if !alike(whole.points()[i * row..i * row + old], first.points()[i * old..(i + 1) * old]) { return "the first forecasts change" }
-        if !whole.points()[i * row + old..(i + 1) * row].all({ x => x == 7.0 }) { return "the later forecasts change" }
+    // The points of each later series before it, NaN for a new one, then its own.
+    let old = first.points().len() / (first.count() * STEPS)
+    let want: Vec<f32> = []
+    for row in 0..later.count() * STEPS {
+        let place = std.slice.find_index(first.series(), { name => name == later.series()[row / STEPS] })
+        for i in 0..old { want.push(if place is .Some(s) { first.points()[(s * STEPS + row % STEPS) * old + i] } else { std.f32.NAN }) }
+        for _ in 0..later.points().len() / (later.count() * STEPS) { want.push(7.0) }
     }
-    ""
+    if whole.series() == later.series() && alike(whole.points(), want) { "" } else { "not the first forecasts of the later series, then the later ones" }
 }
 
 priv fn saved(name: str, d: Dial, f: calibre.Forecasts) -> str needs { std.sys.Stdio } fails { calibre.Invalid } {

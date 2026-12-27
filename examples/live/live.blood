@@ -7,16 +7,14 @@ const COSTS: calibre.UnitCosts = calibre.UnitCosts { holding: 0.2, shortage: 1.0
 /// Every Monday: read the sales up to Sunday, order, and keep the forecasts for next Monday.
 ///
 /// A bound comes from the past errors, and an error is a sale minus its forecast. The sales are in the
-/// books of the shop, so the forecasts are all that this program must remember. When the products change, delete
-/// `forecasts.bin`: the next run makes the forecasts of the last year again.
+/// books of the shop, so the forecasts are all that this program must remember.
 pub fn order_week(folder: str) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, calibre.Invalid } {
     let sales = read_sales("$folder/sales.csv")?
     let stock = read_stock("$folder/stock.csv", sales.series())?
     let last_week = sales.periods() - 1
     let policy = calibre.ProjectedOrderUpTo { lead_time: LEAD_TIME, round_orders: true }
 
-    // Load what it knows from last week, and add the forecasts of this week. On the first Monday, start
-    // with those that it would have made over the last year.
+    // The forecasts up to last week, and those of this week. The first Monday makes those of the last year.
     let memory = "$folder/forecasts.bin"
     let made = if std.sys.Fs.exists(memory)? {
         let past = calibre.Forecasts.from_bytes(std.sys.Fs.read(memory)?)?
@@ -50,11 +48,13 @@ priv fn forecast_from(sales: calibre.Panel, origins: [u64], horizon: u64) -> cal
 ///     orders.csv    product,order,forecast,at_most,left    the order, then why: the forecast of the week it is for, the most
 ///                                                          that the product should sell in it, and the stock before it
 ///
-/// This week starts on the Monday of the run. A truck that came before the run is already in the stock. A product can start
-/// late in `sales.csv`, but it needs a row for the last week.
+/// This week starts on the Monday of the run, and a truck that came before it is already in the stock. An order needs 13
+/// weeks of sales up to the last week. So add a new product to both files after these, and remove one that left from both.
 ///
-/// The order is `at_most` minus `left`, the stock that should be left when it arrives, as a whole number. An order needs 13 weeks
-/// of sales, and a bound needs 20. When the library refuses the sales, it counts the weeks from 1970.
+/// The order is `at_most` minus `left`, the stock that should be left when it arrives, as a whole number. A new product orders
+/// from its forecast alone, without a margin, and has an `at_most` of `inf`, until its 8th Monday in `forecasts.bin`. If it has
+/// 20 weeks of sales, delete that file to get its bound at once: the run then makes the forecasts of the last year again,
+/// and the other orders can move a little. When the library refuses the sales, it counts the weeks from 1970.
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     let args = std.os.args()
     if args.len() != 1 {

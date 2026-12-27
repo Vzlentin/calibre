@@ -132,29 +132,44 @@ priv fn check_last_target(f: Forecasts) fails { Invalid } {
     if f.horizon > std.u64.MAX - last { fail Invalid { reason: "the origin $last is too large for a horizon of ${f.horizon}: count the periods from a later start" } }
 }
 
-/// Add the forecasts of later origins, for the same series. A live run adds one origin at a time.
+/// Add the forecasts of later origins. A live run adds one origin at a time.
 ///
-/// When a series comes or goes, call `forecast` again from the past origins, with the series of now. A model that
-/// forecasts each series alone gives the other series the same forecasts as before.
+/// The series are then those of `later`, in its order. One that is new there has no forecast at the first origins, NaN, and
+/// one that is not there any more goes with all its forecasts. A new series with a history gets past forecasts when you
+/// call `forecast` again from the past origins, with the series of now.
 pub fn Forecasts.append(mut f: Forecasts, later: Forecasts) fails { Invalid } {
-    if later.count != f.count { fail Invalid { reason: "the later forecasts have ${later.count} series and the first ones have ${f.count}: give them the same series in the same order, or make the first ones again with these series" } }
-    if later.series != f.series {
-        let s = first_difference(f.series, later.series)
-        fail Invalid { reason: "series $s is ${later.series[s]} in the later forecasts and ${f.series[s]} in the first ones: give them the same series in the same order, or make the first ones again with these series" }
-    }
+    let is_same = later.series == f.series
+    let places: Vec<Option<u64>> = if is_same { [.Some(s) for s in 0..f.count] } else { find_series(f, later.series) }
     if later.horizon != f.horizon { fail Invalid { reason: "the later forecasts have ${later.horizon} steps and the first ones have ${f.horizon}: give them the same steps" } }
     if later.quantiles != f.quantiles { fail Invalid { reason: "the later forecasts have the quantiles ${later.quantiles} and the first ones have ${f.quantiles}: give them the same quantiles" } }
     let last = f.origins[f.origins.len() - 1]
     if later.origins[0] <= last { fail Invalid { reason: "the origin ${later.origins[0]} is not after the origin $last, which already has forecasts: append later origins only" } }
     let old = f.origins.len() * depth_of(f.quantiles)
     let new = later.origins.len() * depth_of(f.quantiles)
-    let points = Vec.with_capacity<f32>(f.points.len() + later.points.len())
-    for row in 0..f.count * f.horizon {
-        for x in f.points.view_of()[row * old..(row + 1) * old] { points.push(x) }
-        for x in later.points.view_of()[row * new..(row + 1) * new] { points.push(x) }
+    let points = Vec.with_capacity<f32>(later.count * f.horizon * (old + new))
+    for s in 0..later.count {
+        for h in 0..f.horizon {
+            if places[s] is .Some(k) {
+                let at = (k * f.horizon + h) * old
+                for x in f.points.view_of()[at..at + old] { points.push(x) }
+            } else {
+                for _ in 0..old { points.push(std.f32.NAN) }
+            }
+            let at = (s * f.horizon + h) * new
+            for x in later.points.view_of()[at..at + new] { points.push(x) }
+        }
     }
     f.points = move points
+    if !is_same { f.series = later.series.clone() }
+    f.count = later.count
     f.origins.append_copy(later.origins)
+}
+
+/// Position of each name among the series of the forecasts, `.None` when it is not there.
+priv fn find_series(f: Forecasts, names: [str]) -> Vec<Option<u64>> {
+    let places: Map<str, u64> = Map.new()
+    for s in 0..f.count { places.insert(f.series[s].clone(), s) }
+    [places.lookup(name) for name in names]
 }
 
 /// The forecasts of the origins at these increasing `places`.

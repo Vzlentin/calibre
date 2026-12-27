@@ -26,28 +26,6 @@ priv fn read_bench(folder: str, model: str, level: f64) -> Bench needs { std.sys
 
 priv fn policy_of(lookahead: u64) -> calibre.ProjectedOrderUpTo { calibre.ProjectedOrderUpTo { lead_time: LEAD_TIME, review: REVIEW, round_orders: true, lookahead } }
 
-/// The bounds of an entry on the sales of the week that each order covers.
-///
-/// A method with two ends gets the level that leaves the same share above its upper end, when both
-/// tails are equal.
-priv fn Bench.replay(b: Bench, e: Entry) -> calibre.Bounds needs { std.tasks.Tasks } fails { calibre.Invalid } {
-    let level = if e.score is .Asymmetric { 2.0 * b.level - 1.0 } else { b.level }
-    let how = calibre.ReplayOptions { target: policy_of(e.lookahead).target(), level: [level], score: e.score, law: e.law.clone() }
-    match e.method {
-        .Aci(with) => calibre.replay(b.forecasts, with, b.study.truth, how)?
-        .Bci(with) => calibre.replay(b.forecasts, with, b.study.truth, how)?
-        .ConformalPid(with) => calibre.replay(b.forecasts, with, b.study.truth, how)?
-        .DtAci(with) => calibre.replay(b.forecasts, with, b.study.truth, how)?
-        .EnbPi(with) => calibre.replay(b.forecasts, with, b.study.truth, how)?
-        .NexCp(with) => calibre.replay(b.forecasts, with, b.study.truth, how)?
-        .OnlineRiskControl(with) => calibre.replay(b.forecasts, with, b.study.truth, how)?
-        .QuantileTracker(with) => calibre.replay(b.forecasts, with, b.study.truth, how)?
-        .RiskControl(with) => calibre.replay(b.forecasts, with, b.study.truth, how)?
-        .RollingSplit(with) => calibre.replay(b.forecasts, with, b.study.truth, how)?
-        .Spci(with) => calibre.replay(b.forecasts, with, b.study.truth, how)?
-    }
-}
-
 /// One field of the first column of every node, `[N, O]`.
 priv fn first_column(bounds: calibre.Bounds, field: calibre.Field) -> Vec<f32> {
     let width = bounds.origins.len()
@@ -56,31 +34,19 @@ priv fn first_column(bounds: calibre.Bounds, field: calibre.Field) -> Vec<f32> {
     out
 }
 
-/// The blocks of some nodes, from the values of `count` nodes.
-priv fn blocks_of(values: [f32], count: u64, nodes: [u64]) -> Vec<f32> {
-    let size = values.len() / count
-    let out: Vec<f32> = Vec.with_capacity<f32>(nodes.len() * size)
-    for node in nodes { out.append_move(values[node * size..(node + 1) * size].to_vec()) }
-    out
-}
-
 /// Cost `[B]` of the weeks that the orders of a trade drive.
 priv fn Bench.cost(b: Bench, trade: Trade, bounds: calibre.Bounds) -> Vec<f32> fails { calibre.Invalid } {
-    // The rollout refuses the order of a series without a forecast, so the stepper only gets the series of the trade.
-    let count = bounds.count
-    let forecasts = calibre.Forecasts.new([b.forecasts.series()[s].clone() for s in trade.series], blocks_of(b.forecasts.points(), count, trade.series), HORIZON, bounds.origins.clone())?
-    let own = calibre.Bounds {
-        cells: blocks_of(bounds.cells, count, trade.series), points: blocks_of(bounds.points, count, trade.series), censored: []
-        count: trade.series.len(), columns: bounds.columns, origins: bounds.origins.clone(), claim: bounds.claim
-    }
     let first = bounds.origins[trade.first]
-    let end = first + 1 + trade.orders + LEAD_TIME
+    // The rollout refuses the order of a series without a forecast, so the stepper only gets the series of the trade.
+    let (forecasts, own) = bounds.only(b.forecasts, trade.series)?
     let orders = calibre.PolicyStepper.new(policy_of(bounds.columns), forecasts, own, first..first + trade.orders)?
     let state = calibre.InventoryState.new(trade.on_hand.clone(), trade.in_transit.clone())?
     // The rollout reads the sales of these weeks only.
-    let demand = blocks_of(b.study.truth.values(first + 1..end)?, count, trade.series)
-    let (n, weeks) = (trade.series.len(), end - first - 1)
-    let sales = calibre.Panel.new(forecasts.series().to_vec(), end, move demand, [s * weeks for s in 0..=n], Vec.filled<u64>(n, first + 1))?
+    let (n, weeks) = (trade.series.len(), trade.orders + LEAD_TIME)
+    let known = b.study.truth.values(first + 1..first + 1 + weeks)?
+    let demand: Vec<f32> = []
+    for s in trade.series { demand.append_copy(known[s * weeks..(s + 1) * weeks].to_vec()) }
+    let sales = calibre.Panel.new(forecasts.series().to_vec(), first + 1 + weeks, move demand, [s * weeks for s in 0..=n], Vec.filled<u64>(n, first + 1))?
     let r = calibre.rollout(state, mut orders, sales, COSTS)?
     let out: Vec<f32> = []
     for s in 0..r.count {
@@ -91,38 +57,72 @@ priv fn Bench.cost(b: Bench, trade: Trade, bounds: calibre.Bounds) -> Vec<f32> f
     out
 }
 
-/// True when the family of this entry is one of `families`.
-priv fn asks(families: [str], name: str) -> bool { families.any { f => f == family_of(name) } }
-
-/// Write the bounds of the entries of `families`, and the cost of the orders that follow them.
-/// The files of an entry start with its position in `entries`. Returns the names of the entries, one per line.
-priv fn write_bounds(b: Bench, out: str, families: [str]) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, calibre.Invalid } {
-    let all = entries(b.study.tree.level())
-    let names: Vec<str> = []
-    for i in 0..all.len() {
-        if !asks(families, all[i].name) { continue }
-        let bounds = b.replay(all[i])?
-        let costs: Vec<f32> = []
-        for trade in b.study.trades { costs.append_move(b.cost(trade, bounds)?) }
-        write_floats(out, "${i}.upper", first_column(bounds, .Upper))?
-        write_floats(out, "${i}.cost", costs)?
-        if all[i].score is .Asymmetric { write_floats(out, "${i}.lower", first_column(bounds, .Lower))? }
-        names.push(all[i].name.clone())
-    }
-    std.text.join(names, "\n")
+/// What a command does with the methods.
+priv struct Visit {
+    /// `.None` to list the names.
+    bench: Option<Bench> = .None
+    /// The methods that it runs, by the name of their default settings.
+    families: Vec<str> = []
+    /// The folder of the bounds and the costs. With `.None`, it times the default settings.
+    out: Option<str> = .None
+    /// Methods so far. The files of a method start with its position.
+    count: u64 = 0
+    /// What the program prints, a line for each method.
+    text: str = ""
 }
 
-/// Time the default settings of each family once: a line with the name and the seconds of its `replay`.
-priv fn time_replays(b: Bench, families: [str]) -> str needs { std.tasks.Tasks } fails { calibre.Invalid } {
-    let lines = ""
-    let seen = Set.new<str>()
-    for e in entries(b.study.tree.level()) {
-        if !seen.insert(family_of(e.name)) || !asks(families, e.name) { continue }
-        let start = std.perf.now_ns()
-        let bounds = b.replay(e)?
-        lines.push("${e.name}\t${std.text.fmt_f64_fixed((std.perf.now_ns() - start).to_f64() / 1e9, 6)}\n")
-        // Read the bounds, so that no compiler can skip them.
-        assert bounds.count == b.forecasts.count()
+/// What a method needs next to its settings.
+priv struct How {
+    law: Option<calibre.Law> = .None
+    score: calibre.Score = .Signed
+    /// Columns of the target. The first one is the week of the order.
+    lookahead: u64 = 1
+}
+
+/// Count the next method, and list it without a study. True when the command runs it.
+priv fn asks(mut v: Visit, name: str) -> bool {
+    v.count += 1
+    if v.bench.is_none() { v.text.push("$name\n") }
+    let family = name.split(",")[0].clone()
+    v.families.contains(family) && (v.out.is_some() || name == family)
+}
+
+/// Replay a method when the command asks for it. Each method has a type of its own, and no list can hold two of them. A
+/// function that is generic over the method takes them all, one call for each.
+///
+/// The bounds are on the sales of the week that each order covers. A method with two ends gets the level that leaves the same
+/// share above its upper end, when both tails are equal.
+priv fn visit<S, M: calibre.Calibrator<S>>(mut v: Visit, name: str, method: M, how: How = How {}) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, calibre.Invalid } {
+    if !asks(mut v, name) { return }
+    let .Some(b) = v.bench else { return }
+    let level = if how.score is .Asymmetric { 2.0 * b.level - 1.0 } else { b.level }
+    let start = std.perf.now_ns()
+    let bounds = calibre.replay(b.forecasts, method, b.study.truth, target: policy_of(how.lookahead).target(), level: [level], score: how.score, law: how.law.clone())?
+    write_or_time(mut v, name, bounds, start)?
+}
+
+/// The same with the forecast alone as the bound.
+priv fn visit_forecast(mut v: Visit, name: str) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, calibre.Invalid } {
+    if !asks(mut v, name) { return }
+    let .Some(b) = v.bench else { return }
+    let start = std.perf.now_ns()
+    let bounds = b.forecasts.to_bounds(policy_of(1).target())?
+    write_or_time(mut v, name, bounds, start)?
+}
+
+/// Write the bounds of a method and the cost of the orders that follow them, or the time that they took since `start`.
+priv fn write_or_time(mut v: Visit, name: str, bounds: calibre.Bounds, start: u64) needs { std.sys.Fs } fails { std.sys.IoError, calibre.Invalid } {
+    let ns = std.perf.now_ns() - start
+    if v.bench is .Some(b) && v.out is .Some(out) {
+        let i = v.count - 1
+        let costs: Vec<f32> = []
+        for trade in b.study.trades { costs.append_move(b.cost(trade, bounds)?) }
+        write_floats(out, "$i.upper", first_column(bounds, .Upper))?
+        write_floats(out, "$i.cost", costs)?
+        // An interval has a level for each end.
+        if bounds.levels.len() > bounds.count { write_floats(out, "$i.lower", first_column(bounds, .Lower))? }
+        v.text.push("$name\n")
+    } else {
+        v.text.push("$name\t${std.text.fmt_f64_fixed(ns.to_f64() / 1e9, 6)}\n")
     }
-    lines
 }

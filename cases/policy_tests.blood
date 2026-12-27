@@ -198,3 +198,17 @@ test "the outlook has the reasons for each order" {
         assert calibre.Outlook.new(ahead, bounds, 1)?.points == [0.0, 0.0]
     }
 }
+
+test "a product without a forecast can be left out of an order, and the others get theirs" {
+    provide { std.tasks.PoolTasks } {
+        // Two periods of 4, of nothing known, and of 8. An order is the forecast of the second one, minus what is left then.
+        let policy = calibre.ProjectedOrderUpTo { lead_time: 1 }
+        let ahead = calibre.Forecasts.new(["a", "b", "c"], [4.0, 4.0, NAN, NAN, 8.0, 8.0], 2, [3])?
+        let bounds = ahead.to_bounds(policy.target())?
+        assert (try policy.order(calibre.Outlook.new(ahead, bounds, 3)?, calibre.InventoryState.new([5.0, 5.0, 5.0], [1.0, 1.0, 1.0])?)).is_err()
+        // `c`, then `a`. After 5 + 1 units and the first period, nothing is left of `c`, and 2 of `a`.
+        let (few, their_bounds) = bounds.only(ahead, [2, 0])?
+        let placed = policy.order(calibre.Outlook.new(few, their_bounds, 3)?, calibre.InventoryState.new([5.0, 5.0], [1.0, 1.0])?)?
+        assert few.series() == ["c", "a"] && placed.orders == [8.0, 2.0] && placed.capped == [false, false]
+    }
+}

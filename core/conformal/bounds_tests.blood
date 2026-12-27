@@ -161,3 +161,109 @@ test "the bounds of a closed loop have a loss too" {
         assert b.loss() > 0.0 && b.loss() == pinball_loss(b.all(.Truth), b.all(.Upper), 0.75)?
     }
 }
+
+/// The bits of all the values, in the order of the fields.
+priv fn cell_bits(b: Bounds) -> Vec<u32> {
+    let out: Vec<u32> = [x.to_bits() for x in b.cells]
+    for x in b.points { out.push(x.to_bits()) }
+    out
+}
+
+test "some nodes keep their forecasts, and their bounds are those of a replay of these nodes alone" {
+    provide { std.tasks.PoolTasks } {
+        // Three nodes with flags, one of them with a late start, and forecasts of 4 steps with a gap.
+        let random = std.rand.seeded(3)
+        let data: Vec<f32> = [random.below(20).to_f32() for _ in 0..110u64]
+        let flags: Vec<bool> = [random.below(6) == 0 for _ in 0..110u64]
+        let truth = Panel.new(named(3), 40, data.clone(), [0, 40, 70, 110], [0, 10, 0])?.with_censored(flags.clone())?
+        let points: Vec<f32> = [random.below(20).to_f32() for _ in 0..3 * 4 * 30u64]
+        points[7] = std.f32.NAN
+        // The last node, then the first one.
+        let turned_points = points.slice(240, 360)
+        turned_points.append_copy(points.slice(0, 120))
+        let f = Forecasts.new(named(3), move points, 4, [o for o in 5..35u64])?
+        let own = Forecasts.new(["s2", "s0"], move turned_points, 4, f.origins.clone())?
+        let turned = data.slice(70, 110)
+        turned.append_copy(data.slice(0, 40))
+        let marks = flags.slice(70, 110)
+        marks.append_copy(flags.slice(0, 40))
+        let part = Panel.new(["s2", "s0"], 40, move turned, [0, 40, 80], [0, 0])?.with_censored(move marks)?
+
+        let level: Vec<f64> = [0.5, 0.6, 0.8]
+        for (score, target) in [(Score.Signed, Target.Step), (.Asymmetric, .Span { first: 1, last: 2, columns: 3 })] {
+            let all = replay(f, RollingSplit { window: 9 }, truth, target: target, level: level, score: score)?
+            let (few, some) = all.only(f, [2, 0])?
+            assert same_bits(few, own)
+            let alone = replay(own, RollingSplit { window: 9 }, part, target: target, level: [0.8, 0.5], score: score)?
+            assert cell_bits(some) == cell_bits(alone) && some.censored == alone.censored && some.censored.contains(true)
+            assert some.count == 2 && some.columns == alone.columns && some.origins == alone.origins && some.levels == alone.levels
+            assert some.loss() == alone.loss() && some.loss() != all.loss()
+            let (whole, same) = all.only(f, [0, 1, 2])?
+            assert cell_bits(same) == cell_bits(all) && same_bits(whole, f)
+        }
+        let fans = Forecasts.new(named(3), [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0], 1, [20, 21], [0.1, 0.9])?
+        let (one, its) = replay(fans, RollingSplit {}, truth, target: .Step, level: [0.5], score: .Cqr)?.only(fans, [1])?
+        assert same_bits(one, Forecasts.new(["s1"], [5.0, 6.0, 7.0, 8.0], 1, [20, 21], [0.1, 0.9])?) && its.points == [5.0, 6.0, 7.0, 8.0]
+
+        let b = replay(f, RollingSplit {}, truth, target: .Step, level: [0.5])?
+        assert why(try b.only(f, [])) == "there is no node to keep: give at least one position"
+        assert why(try b.only(f, [0, 3])) == "there is no node 3 among the 3 nodes: the positions start at 0"
+        assert why(try b.only(f, [1, 0, 1])) == "the node 1 comes twice: give each position once"
+        // Forecasts that were cut before, and those of another day.
+        let late = Forecasts.new(named(3), Vec.filled<f32>(360, 1.0), 4, [o for o in 6..36u64])?
+        for other in [b.only(f, [0, 1])?.0, late] {
+            assert why(try b.only(other, [0])) == "the forecasts do not have the nodes and the origins of the bounds: give the forecasts that the bounds come from"
+        }
+    }
+}
+
+priv fn same_claim(a: Claim, b: Claim) -> bool {
+    a.regime == b.regime && a.delay_aware == b.delay_aware && a.holds == b.holds && a.capped == b.capped && a.covers == b.covers && a.metric == b.metric && a.scope == b.scope && a.censoring_aware == b.censoring_aware
+}
+
+test "the bounds of some nodes keep the claim of all the nodes" {
+    provide { std.tasks.PoolTasks } {
+        // Between them, the two claims differ from the default one in every field but `delay_aware`.
+        let pool = Law { pool: .Some(Pool { groups: [4, 4] }) }
+        let capped = replay(flat(), Aci { window: 6, cap: true }, pair(40)?, target: .Step, level: [0.8], law: .Some(pool))?
+        assert capped.claim.capped > 0.0 && capped.claim.scope is .Pool && capped.claim.censoring_aware
+        let risk = replay(flat(), OnlineRiskControl { window: 6 }, pair(40)?, target: .Step, level: [0.8])?
+        assert risk.claim.holds && risk.claim.metric is .Risk && risk.claim.covers is .Observed
+        for b in [capped, risk] {
+            assert b.claim.regime is .LongRun
+            assert same_claim(b.only(flat(), [1])?.1.claim, b.claim)
+        }
+    }
+}
+
+test "forecasts as bounds are those of a method whose threshold is 0" {
+    provide { std.tasks.PoolTasks } {
+        let random = std.rand.seeded(8)
+        let points: Vec<f32> = [random.below(1000).to_f32() / 7.0 for _ in 0..2 * 4 * 6u64]
+        points[3] = std.f32.NAN
+        let f = Forecasts.new(named(2), move points, 4, [o for o in 0..6u64])?
+        let truth = full(Vec.filled<f32>(24, 1.0), 2)?
+        for target in [Target.Step, .Span { first: 2, last: 3, columns: 2 }, .Spans { first: [1, 2], last: [4, 2] }] {
+            let zero = replay(f, Written { uppers: Vec.filled<f64>(100, 0.0) }, truth, target: target, level: [0.5])?
+            let b = f.to_bounds(target)?
+            assert b.count == 2 && b.columns == zero.columns && b.origins == zero.origins
+            assert [x.to_bits() for x in b.points] == [x.to_bits() for x in zero.points]
+            for field in [Field.Threshold, .Lower, .Upper] {
+                let (mine, given) = (b.all(field), zero.all(field))
+                for i in 0..mine.len() { assert mine[i] == given[i] || (mine[i].is_nan() && given[i].is_nan()) }
+            }
+            // Nothing says what is true, or at which level.
+            assert b.all(.Truth).all({ x => x.is_nan() }) && b.all(.Score).all({ x => x.is_nan() })
+            assert b.coverage().is_nan() && b.loss().is_nan() && b.unbounded() == 0.0
+        }
+    }
+}
+
+test "forecasts as bounds need points, and the steps of the target" {
+    provide { std.tasks.PoolTasks } {
+        let fans = Forecasts.new(named(1), [1.0, 2.0], 1, [0], [0.1, 0.9])?
+        assert why(try fans.to_bounds(.Step)) == "a bound without a method needs point forecasts, and these have 2 quantiles: only replay and rollout_closed_loop take quantiles"
+        let one = Forecasts.new(named(1), [1.0], 1, [0])?
+        assert why(try one.to_bounds(.Span { first: 1, last: 3 })) == "the target needs 3 steps and the forecasts have 1: forecast at least 3 steps"
+    }
+}

@@ -68,10 +68,10 @@ priv fn run(folder: str) -> Study needs { std.sys.Fs, std.tasks.Tasks } fails { 
     let first = order_days[0]
 
     // Every setup starts from the same stock, and meets the same demand.
-    let state = opening_state(sales, first)?
+    let count = sales.series.len()
+    let state = opening_state(truth, count, first)?
     let demand = demand_from(sales, first + 1)?
-    let plain = plan_rule(sales, truth.starts(), order_days)?
-    let silence = silence_of(sales, first + 1 + LEAD_TIME)
+    let plain = plan_rule(sales.series, truth, order_days)?
     // Nothing reads the table of the sales from here on, and the fits need its room.
     sales.units = []
     clock.lap("plain rule")
@@ -91,22 +91,23 @@ priv fn run(folder: str) -> Study needs { std.sys.Fs, std.tasks.Tasks } fails { 
     let results: Vec<Settled> = [settle(move plain, line.decisions(), state, demand)?]
     for plan in move plans { results.push(settle(move plan, line.decisions(), state, demand)?) }
     clock.lap("order and settle")
-    Study { series: sales.series.clone(), nodes: tree.count(), order_days: move order_days, stages: move clock.stages, silence, results: move results }
+    Study { series: sales.series.clone(), nodes: tree.count(), order_days: move order_days, stages: move clock.stages, silence: silence_of(truth, count, first + 1 + LEAD_TIME), results: move results }
 }
 
-/// Units of each day of series `s`.
-priv fn units_of(sales: Sales, s: u64) -> [f32] { sales.units.view_of()[s * sales.days..(s + 1) * sales.days] }
+/// The sales of series `s` up to the day `origin`, from its first one on. A series goes on to the last day of the file, and the
+/// first nodes of `truth` are the series.
+priv fn seen_at(truth: calibre.Panel, s: u64, origin: u64) -> [f32] { truth.of(s)[0..std.u64.saturating_sub(origin + 1, truth.starts()[s])] }
 
-/// Look for stockouts from the day `from` on: a week or more without a sale, in a series that sold at least a unit a day
-/// in the 4 weeks before.
-priv fn silence_of(sales: Sales, from: u64) -> Silence {
+/// Look for stockouts from the day `from` on, in the first `count` nodes: a week or more without a sale, in a series that sold
+/// at least a unit a day in the 4 weeks before.
+priv fn silence_of(truth: calibre.Panel, count: u64, from: u64) -> Silence {
     let days: u64 = 0
     let missed: f64 = 0.0
     let units: f64 = 0.0
-    for s in 0..sales.series.len() {
-        let sold = units_of(sales, s)
-        for x in sold[from..] { units += x.to_f64() }
-        let t = from
+    for s in 0..count {
+        let sold = truth.of(s)
+        let t = std.u64.saturating_sub(from, truth.starts()[s])
+        for x in sold[t..] { units += x.to_f64() }
         while t < sold.len() {
             if sold[t] > 0.0 {
                 t += 1
@@ -128,17 +129,18 @@ priv fn silence_of(sales: Sales, from: u64) -> Silence {
             t = end
         }
     }
-    Silence { days: days.to_f64() / (sales.series.len() * (sales.days - from)).to_f64(), units: missed / units }
+    Silence { days: days.to_f64() / (count * (truth.periods() - from)).to_f64(), units: missed / units }
 }
 
 /// M5 has no stock, so each series starts as if it had ordered its mean week each week: one week in stock, one that
 /// arrives the next day, and one a week later. The mean is that of the last 4 weeks.
-priv fn opening_state(sales: Sales, origin: u64) -> calibre.InventoryState fails { calibre.Invalid } {
+priv fn opening_state(truth: calibre.Panel, count: u64, origin: u64) -> calibre.InventoryState fails { calibre.Invalid } {
     let on_hand: Vec<f32> = []
-    let in_transit = Vec.filled<f32>(sales.series.len() * LEAD_TIME, 0.0)
-    for s in 0..sales.series.len() {
+    let in_transit = Vec.filled<f32>(count * LEAD_TIME, 0.0)
+    for s in 0..count {
+        let seen = seen_at(truth, s, origin)
         let sum: f64 = 0.0
-        for x in units_of(sales, s)[origin + 1 - 4 * REVIEW..=origin] { sum += x.to_f64() }
+        for x in seen[std.u64.saturating_sub(seen.len(), 4 * REVIEW)..] { sum += x.to_f64() }
         let week = std.f64.round_ties_even(sum / 4.0).to_f32()
         on_hand.push(week)
         for slot in 0..LEAD_TIME / REVIEW { in_transit[s * LEAD_TIME + slot * REVIEW] = week }
@@ -149,18 +151,14 @@ priv fn opening_state(sales: Sales, origin: u64) -> calibre.InventoryState fails
 /// The rule of a planner: the mean week, times the weeks up to the arrival of the next order, plus a safety stock of
 /// `RULE_QUANTILE` deviations of a week times the root of these weeks. It orders up to that, less all it has and waits for.
 ///
-/// It reads each series from its first sale on, at the day `starts[s]`.
-priv fn plan_rule(sales: Sales, starts: [u64], origins: [u64]) -> Plan<calibre.OrderUpTo> fails { calibre.Invalid } {
+/// It reads each series from its first sale on.
+priv fn plan_rule(series: [str], truth: calibre.Panel, origins: [u64]) -> Plan<calibre.OrderUpTo> needs { std.tasks.Tasks } fails { calibre.Invalid } {
     let ahead = (HORIZON / REVIEW).to_f64()
-    let count = sales.series.len()
-    // The stock to reach `[S, ORDERS]`, and the bounds that have it as their upper end.
+    // The stock to reach `[S, ORDERS]`.
     let stock: Vec<f32> = []
-    let cells: Vec<f32> = []
-    for s in 0..count {
-        // The truth, the score, the threshold and the lower bound, which no order reads.
-        for _ in 0..4 * origins.len() { cells.push(std.f32.NAN) }
+    for s in 0..series.len() {
         for origin in origins {
-            let seen = units_of(sales, s)[std.num.min(starts[s], origin + 1)..origin + 1]
+            let seen = seen_at(truth, s, origin)
             let weeks: Vec<f64> = []
             for w in 0..std.num.min(RULE_WEEKS, seen.len() / REVIEW) {
                 let sum: f64 = 0.0
@@ -173,15 +171,12 @@ priv fn plan_rule(sales: Sales, starts: [u64], origins: [u64]) -> Plan<calibre.O
             let squares: f64 = 0.0
             for x in weeks { squares += (x - sum / n) * (x - sum / n) }
             let deviation = if weeks.len() > 1 { (squares / (n - 1.0)).sqrt() } else { 0.0 }
-            let reach = (ahead * sum / n + RULE_QUANTILE * deviation * ahead.sqrt()).to_f32()
-            stock.push(reach)
-            cells.push(reach)
+            stock.push((ahead * sum / n + RULE_QUANTILE * deviation * ahead.sqrt()).to_f32())
         }
     }
     let policy = calibre.OrderUpTo { lead_time: LEAD_TIME, review: REVIEW, round_orders: true }
-    let bounds = calibre.Bounds { cells: move cells, points: stock.clone(), censored: [], count, columns: 1, origins: origins.to_vec(), claim: calibre.Claim {} }
-    // An order reads a point only when its bound is not finite, and these all are.
-    let nodes = calibre.Forecasts.new(sales.series.clone(), move stock, 1, origins.to_vec())?
+    let nodes = calibre.Forecasts.new(series.to_vec(), move stock, 1, origins.to_vec())?
+    let bounds = nodes.to_bounds(.Step)?
     Plan { setup: "plain rule", policy: move policy, nodes: move nodes, bounds: move bounds, last_model: [] }
 }
 
@@ -257,7 +252,7 @@ priv fn panel_of(sales: Sales) -> calibre.Panel fails { calibre.Invalid } {
     let starts: Vec<u64> = []
     let indptr: Vec<u64> = [0]
     for s in 0..sales.series.len() {
-        let row = units_of(sales, s)
+        let row = sales.units.view_of()[s * sales.days..(s + 1) * sales.days]
         // A series without a sale keeps its last day, which no origin sees.
         let start = row.find_index({ x => x > 0.0 }) ?? sales.days - 1
         data.append_copy(row[start..].to_vec())

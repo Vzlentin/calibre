@@ -49,6 +49,8 @@ The bounds come from the errors of the past forecasts. That is conformal predict
 | a file with a row per product and day | `calibre.Panel.from_rows`, which takes the rows in any order |
 | forecasts from another tool | `calibre.Forecasts.from_rows`, then `replay` as above |
 | sales and a stock, and you want to know what to order | [Order every Monday](#order-every-monday) |
+| a rule of your own, or the bounds of another tool | `to_bounds`, which takes forecasts as bounds, then `policy.order` |
+| forecasts of many products, and an order for some of them | `bounds.only`, which cuts the forecasts too, then `policy.order` |
 | a method of your own | [Add a method](#add-a-method) |
 
 The whole pipeline is five verbs: `forecast`, `combine`, `reconcile`, `replay` and `rollout`.
@@ -92,7 +94,8 @@ This branch is a rewrite of the Python library on `main`. It's early, and Blood 
 `made` holds the forecasts of each week so far, and `last_week` is the last week with sales. An order is the bound on the
 sales that it is for, minus the stock that should be left when it arrives. `now` has the forecasts and the bounds behind the
 orders, and `placed.projected_stock` that stock. `live` writes them next to each order, and
-[`live.blood`](examples/live/live.blood) shows the lines of the files:
+[`live.blood`](examples/live/live.blood) shows the lines of the files. A product can come or go: `append` keeps the products
+of this week, and a new one has no bound until it has past errors.
 
 ```sh
 blood run live.main -- ~/shop     # reads sales.csv and stock.csv, writes orders.csv and forecasts.bin
@@ -157,6 +160,16 @@ ConformalPid   86.9%      16.07          7.5%
 A bound at 90% should cover 90% of the weeks, with a low loss. A week without a bound costs as much as the worst bound that
 the errors of its shop could give. So the four losses are over the same weeks, and `Aci` pays for the 38.5% where it gives
 none.
+
+No list can hold two methods, because each one has a type of its own. So `compare` is generic over the method, as
+`compare<S, M: calibre.Calibrator<S>>(name: str, method: M, ...)`, and the program calls it once for each:
+
+```rust
+        compare("SettlingAci  ", SettlingAci {}, forecasts, sales)?
+        compare("Aci          ", calibre.Aci {}, forecasts, sales)?
+        compare("RollingSplit ", calibre.RollingSplit {}, forecasts, sales)?
+        compare("ConformalPid ", calibre.ConformalPid {}, forecasts, sales)?
+```
 
 The other steps of the pipeline have a contract too:
 

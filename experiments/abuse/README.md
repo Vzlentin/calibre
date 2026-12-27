@@ -255,7 +255,9 @@ and fewer refusals than here give status 1. "Faults" are the numbers above.
 | `Bounds.last` | The same, and a node below the count | 58 | 3 | 7 |
 | `Bounds.loss` | The same. Without a level per bound, it is NaN | 55 | 0 | 7 |
 | `Bounds.of` | The same, and a node below the count | 58 | 3 | 7 |
+| `Bounds.only` | The same, forecasts of the same nodes and origins, and positions below the count, each one once | 64 | 9 | 7 |
 | `Bounds.unbounded` | The same | 55 | 0 | 7 |
+| `Forecasts.to_bounds` | Point forecasts with the steps of the target | 61 | 7 |  |
 | `Scores.quantile` | Any level. NaN gives no bound | 225 | 97 |  |
 | `pinball` | Any numbers, and a level in (0, 1) | 74 | 9 |  |
 | `pinball_loss` | A bound per truth, a level in (0, 1) | 82 | 17 |  |
@@ -267,7 +269,7 @@ and fewer refusals than here give status 1. "Faults" are the numbers above.
 | `FitErrors.errors` | Nothing | 55 | 0 |  |
 | `FitErrors.new` | See `FitErrors` | 77 | 23 |  |
 | `FitErrors.origins` | Nothing | 55 | 0 |  |
-| `Forecasts.append` | Forecasts of the same series, steps and quantiles, at later origins | 59 | 10 |  |
+| `Forecasts.append` | Forecasts of the same steps and quantiles, at later origins, of any series | 61 | 7 |  |
 | `Forecasts.count` | Nothing | 53 | 0 |  |
 | `Forecasts.from_bytes` | The bytes of `to_bytes` of the same version | 60 | 6 |  |
 | `Forecasts.horizon` | Nothing | 53 | 0 |  |
@@ -292,6 +294,7 @@ and fewer refusals than here give status 1. "Faults" are the numbers above.
 | `Panel.data` | Nothing | 53 | 0 |  |
 | `Panel.last_periods` | Any number | 59 | 0 |  |
 | `Panel.new` | See `Panel` | 88 | 32 |  |
+| `Panel.of` | A series below the count | 56 | 2 |  |
 | `Panel.periods` | Nothing | 53 | 0 |  |
 | `Panel.series` | Nothing | 53 | 0 |  |
 | `Panel.starts` | Nothing | 53 | 0 |  |

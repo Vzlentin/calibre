@@ -118,6 +118,9 @@ pub fn Panel.periods(p: Panel) -> u64 { p.periods }
 /// The values of the first series, then those of the next one.
 pub fn Panel.data(p: Panel) -> [f32] { p.data }
 
+/// The history of series `s`: its value at the period `t` is `of(s)[t - starts()[s]]`.
+pub fn Panel.of(p: Panel, s: u64) -> [f32] requires s < p.series.len() { row_of(p, s) }
+
 /// Period of the first value of each series.
 pub fn Panel.starts(p: Panel) -> [u64] { p.starts }
 

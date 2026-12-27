@@ -30,6 +30,74 @@ pub struct Bounds {
     pub levels: Vec<f64> = []
 }
 
+/// The forecasts as the upper bounds of a target, without a method: the forecast alone, the result of a plain rule, or the
+/// bounds of another tool.
+///
+///     ahead.to_bounds(.Span { first: 1, last: 7 })?      // the total of the forecasts of 7 steps
+///
+/// There is no truth and no level here, so `coverage` and `loss` are NaN. To compare the forecast alone with the methods, give
+/// `replay` a method of your own whose threshold is 0.
+pub fn Forecasts.to_bounds(f: Forecasts, target: Target) -> Bounds needs { std.tasks.Tasks } fails { Invalid } {
+    check_points(f, "a bound without a method")?
+    let columns = check_target(target, f)?
+    let points = target_points(f, target, columns)
+    let n = f.origins.len()
+    let size = columns * n
+    let row = fields_of(.Signed) * size
+    let cells = Vec.filled<f32>(f.count * row, std.f32.NAN)
+    let zeros = Vec.filled<f32>(n, 0.0)
+    for node in 0..f.count {
+        let block = cells.slice_mut(node * row, (node + 1) * row)
+        for c in 0..columns {
+            let at = node * size + c * n
+            write_thresholds(zeros, false, c, size, mut block)
+            write_bounds(.Signed, [], points.view_of()[at..at + n], c, size, mut block)
+        }
+    }
+    if target is .Step { points.clear() }
+    Bounds { cells: move cells, points: move points, censored: [], count: f.count, columns, origins: f.origins.clone(), claim: Claim {} }
+}
+
+/// The forecasts and the bounds of some nodes, by position and in this order. An order reads both, so one call cuts both.
+///
+///     let (few, their_bounds) = bounds.only(ahead, [0, 3])?      // the first node and the fourth one
+///
+/// `f` has the forecasts that the bounds come from. The claim stays that of all the nodes.
+pub fn Bounds.only(b: Bounds, f: Forecasts, nodes: [u64]) -> (Forecasts, Bounds) fails { Invalid } {
+    if b.count != f.count || b.origins != f.origins { fail Invalid { reason: "the forecasts do not have the nodes and the origins of the bounds: give the forecasts that the bounds come from" } }
+    check_positions(nodes, b.count)?
+    let forecasts = Forecasts {
+        series: [f.series[node].clone() for node in nodes], points: values_of(f.points, f.count, nodes), count: nodes.len()
+        horizon: f.horizon, origins: f.origins.clone(), quantiles: f.quantiles.clone()
+    }
+    let bounds = Bounds {
+        cells: values_of(b.cells, b.count, nodes), points: values_of(b.points, b.count, nodes), censored: values_of(b.censored, b.count, nodes)
+        count: nodes.len(), columns: b.columns, origins: b.origins.clone(), claim: b.claim, levels: values_of(b.levels, b.count, nodes)
+    }
+    (move forecasts, move bounds)
+}
+
+/// Refuse positions that are not those of some of `count` nodes, each one once.
+priv fn check_positions(nodes: [u64], count: u64) fails { Invalid } {
+    if nodes.is_empty() { fail Invalid { reason: "there is no node to keep: give at least one position" } }
+    let seen = Vec.filled<bool>(count, false)
+    for node in nodes {
+        if node >= count { fail Invalid { reason: "there is no node $node among the $count nodes: the positions start at 0" } }
+        if seen[node] { fail Invalid { reason: "the node $node comes twice: give each position once" } }
+        seen[node] = true
+    }
+}
+
+/// The values of some nodes, from those of `count` nodes, all of the first one first.
+priv fn values_of<T: std.Copy>(values: [T], count: u64, nodes: [u64]) -> Vec<T> {
+    let size = values.len() / count
+    let out = Vec.with_capacity<T>(nodes.len() * size)
+    for node in nodes {
+        for x in values[node * size..(node + 1) * size] { out.push(x.clone()) }
+    }
+    out
+}
+
 /// What `Bounds` holds of each target.
 @derive(Copy, Eq)
 pub enum Field {

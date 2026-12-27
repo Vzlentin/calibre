@@ -30,7 +30,7 @@ priv fn read_sales(path: str) -> calibre.Panel needs { std.sys.Fs } fails { std.
     let sales = calibre.Panel.from_rows([rows[i][0].clone() for i in 1..rows.len()], weeks, [number(path, rows, i, 2)? for i in 1..rows.len()])?
     // A panel takes a product that ends early, and the order would then come from old sales.
     let units = sales.values(sales.periods() - 1..sales.periods())?
-    if units.find_index({ x => x.is_nan() }) is .Some(s) { fail calibre.Invalid { reason: "$path: ${sales.series()[s]} has no row for the last week: write 0 for a week without a sale, or take the product out of both files and delete forecasts.bin" } }
+    if units.find_index({ x => x.is_nan() }) is .Some(s) { fail calibre.Invalid { reason: "$path: ${sales.series()[s]} has no row for the last week: write 0 for a week without a sale, or take the product out of both files" } }
     sales
 }
 

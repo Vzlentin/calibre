@@ -52,16 +52,12 @@ test "append refuses an origin that is not later, or other forecasts, and change
     let made = traced([3, 5], [0.1, 0.9])
     let next = traced([6], [0.1, 0.9])
     let later = "which already has forecasts: append later origins only"
-    let same = "give them the same series in the same order, or make the first ones again with these series"
     let bad: Vec<(Forecasts, str)> = [
         (traced([5], [0.1, 0.9]), "the origin 5 is not after the origin 5, $later"),
         (traced([4], [0.1, 0.9]), "the origin 4 is not after the origin 5, $later"),
         (traced([5, 6], [0.1, 0.9]), "the origin 5 is not after the origin 5, $later"),
         (traced([6], []), "the later forecasts have the quantiles [] and the first ones have [0.1, 0.9]: give them the same quantiles"),
         (traced([6], [0.1, 0.8]), "the later forecasts have the quantiles [0.1, 0.8] and the first ones have [0.1, 0.9]: give them the same quantiles"),
-        // As many values as `next`, for other series and steps.
-        (Forecasts.new(["s1", "s0"], next.points.clone(), 2, [6], [0.1, 0.9])?, "series 0 is s1 in the later forecasts and s0 in the first ones: $same"),
-        (Forecasts.new(named(4), next.points.clone(), 1, [6], [0.1, 0.9])?, "the later forecasts have 4 series and the first ones have 2: $same"),
         (Forecasts.new(named(2), next.points.slice(0, 4), 1, [6], [0.1, 0.9])?, "the later forecasts have 1 steps and the first ones have 2: give them the same steps"),
     ]
     for i in 0..bad.len() {
@@ -70,6 +66,26 @@ test "append refuses an origin that is not later, or other forecasts, and change
     }
     made.append(next)?
     assert same_bits(made, traced([3, 5, 6], [0.1, 0.9]))
+}
+
+test "append takes the series of the later forecasts: a new one has none before, and one that left goes" {
+    let nan = std.f32.NAN
+    // 2 steps at the origins 1 and 2. Then b left, d is new, and c comes first.
+    let made = Forecasts.new(["a", "b", "c"], [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0], 2, [1, 2])?
+    made.append(Forecasts.new(["c", "d", "a"], [20.0, 21.0, 22.0, 23.0, 24.0, 25.0], 2, [4])?)?
+    assert same_bits(made, Forecasts.new(["c", "d", "a"], [9.0, 10.0, 20.0, 11.0, 12.0, 21.0, nan, nan, 22.0, nan, nan, 23.0, 1.0, 2.0, 24.0, 3.0, 4.0, 25.0], 2, [1, 2, 4])?)
+    // They are whole forecasts: they can be saved, and b comes back as a new one.
+    let back = Forecasts.from_bytes(made.to_bytes())?
+    back.append(Forecasts.new(["b", "c"], [30.0, 31.0, 32.0, 33.0], 2, [5])?)?
+    assert same_bits(back, Forecasts.new(["b", "c"], [nan, nan, nan, 30.0, nan, nan, nan, 31.0, 9.0, 10.0, 20.0, 32.0, 11.0, 12.0, 21.0, 33.0], 2, [1, 2, 4, 5])?)
+
+    let fans = Forecasts.new(["a", "b"], [1.0, 2.0, 3.0, 4.0], 1, [7], [0.1, 0.9])?
+    fans.append(Forecasts.new(["b", "c"], [5.0, 6.0, 7.0, 8.0], 1, [8], [0.1, 0.9])?)?
+    assert same_bits(fans, Forecasts.new(["b", "c"], [3.0, 4.0, 5.0, 6.0, nan, nan, 7.0, 8.0], 1, [7, 8], [0.1, 0.9])?)
+    // Also when every series is a new one, as in a shop that swaps its only product.
+    let one = Forecasts.new(["coffee"], [1.0, 2.0], 1, [7, 8])?
+    one.append(Forecasts.new(["tea"], [3.0], 1, [9])?)?
+    assert same_bits(one, Forecasts.new(["tea"], [nan, nan, 3.0], 1, [7, 8, 9])?)
 }
 
 test "forecasts of another tool are refused with the problem, its place and what to change" {

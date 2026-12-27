@@ -36,18 +36,18 @@ pub fn main() needs { std.sys.Stdio } fails { calibre.Invalid, std.sys.IoError }
         let sales = simulate(200, 300)?
         let forecasts = calibre.forecast(sales, calibre.SeasonalNaive { season: 7 }, sales.last_periods(200), 7)?
 
-        // Every method gets the same forecasts, the same days and the same level.
-        let week = calibre.Target.Span { first: 1, last: 7 }
         std.sys.Stdio.write_out("method         coverage   pinball loss   no bound\n")?
-        report("SettlingAci  ", calibre.replay(forecasts, SettlingAci {}, sales, target: week, level: [0.9])?)?
-        report("Aci          ", calibre.replay(forecasts, calibre.Aci {}, sales, target: week, level: [0.9])?)?
-        report("RollingSplit ", calibre.replay(forecasts, calibre.RollingSplit {}, sales, target: week, level: [0.9])?)?
-        report("ConformalPid ", calibre.replay(forecasts, calibre.ConformalPid {}, sales, target: week, level: [0.9])?)?
+        compare("SettlingAci  ", SettlingAci {}, forecasts, sales)?
+        compare("Aci          ", calibre.Aci {}, forecasts, sales)?
+        compare("RollingSplit ", calibre.RollingSplit {}, forecasts, sales)?
+        compare("ConformalPid ", calibre.ConformalPid {}, forecasts, sales)?
     }
 }
 
-/// One line of the table. A good bound covers 90% of the weeks, with a low loss.
-priv fn report(name: str, bounds: calibre.Bounds) needs { std.sys.Stdio } fails { std.sys.IoError } {
+/// One line of the table, for a method of any type. Every method gets the same forecasts, the same days and the same level. A
+/// good bound covers 90% of the weeks, with a low loss.
+priv fn compare<S, M: calibre.Calibrator<S>>(name: str, method: M, forecasts: calibre.Forecasts, sales: calibre.Panel) needs { std.sys.Stdio, std.tasks.Tasks } fails { calibre.Invalid, std.sys.IoError } {
+    let bounds = calibre.replay(forecasts, method, sales, target: .Span { first: 1, last: 7 }, level: [0.9])?
     std.sys.Stdio.write_out("$name  ${percent(bounds.coverage())}%      ${std.text.fmt_f64_fixed(bounds.loss(), 2)}          ${percent(bounds.unbounded())}%\n")?
 }
 

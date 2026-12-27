@@ -66,33 +66,23 @@ priv fn panel_fault(p: calibre.Panel) -> str {
     if repeats(p.series()) { return "a panel has two series with one id" }
     if !all_finite(p.data()) { return "a panel holds a value that is not finite" }
     if p.censored() is .Some(flags) && flags.len() != p.data().len() { return "a panel does not have one flag for each value" }
-    // A longer calendar does not fit into the memory of a try.
-    if periods > 10 * PERIODS { return "" }
-    let grid = grid_of(p, periods)
-    for s in 0..n {
-        if grid.view_of()[s * periods..(s + 1) * periods].all({ x => x.is_nan() }) { return "a panel has a series without an observation" }
-    }
     let known: u64 = 0
-    for x in grid { known += if x.is_nan() { 0 } else { 1 } }
-    if known == p.data().len() { "" } else { "a panel has a series that runs past the calendar" }
-}
-
-/// Values `[S, periods]` of a panel, all NaN when its calendar is shorter.
-fn grid_of(p: calibre.Panel, periods: u64) -> Vec<f32> {
-    match try p.values(0..periods) {
-        .Ok(grid) => grid
-        .Err(_) => Vec.filled<f32>(p.count() * periods, std.f32.NAN)
+    for s in 0..n {
+        let length = p.of(s).len()
+        if length == 0 { return "a panel has a series without an observation" }
+        if p.starts()[s] >= periods || length > periods - p.starts()[s] { return "a panel has a series that runs past the calendar" }
+        known += length
     }
+    if known == p.data().len() { "" } else { "a panel has values of no series" }
 }
 
-/// Value of a series at a period, from the values `[S, T]` of the usual periods. NaN outside its history.
-priv fn value_of(grid: [f32], s: u64, period: u64) -> f32 { if period < PERIODS { grid[s * PERIODS + period] } else { std.f32.NAN } }
+/// Number of values of a series up to `origin`.
+priv fn seen_by(p: calibre.Panel, s: u64, origin: u64) -> u64 { std.num.min(std.u64.saturating_sub(origin + 1, p.starts()[s]), p.of(s).len()) }
 
-/// Number of values of a series up to `origin`, from the values of the usual periods.
-priv fn seen_by(grid: [f32], s: u64, origin: u64) -> u64 {
-    let seen: u64 = 0
-    for t in 0..=origin { seen += if value_of(grid, s, t).is_nan() { 0 } else { 1 } }
-    seen
+/// Value of a series at a period, NaN outside its history.
+priv fn value_of(p: calibre.Panel, s: u64, period: u64) -> f32 {
+    let start = p.starts()[s]
+    if period >= start && period - start < p.of(s).len() { p.of(s)[period - start] } else { std.f32.NAN }
 }
 
 /// The histories that a function compares with forecasts of the rows of `p`. A user can have them in another order.
@@ -102,19 +92,14 @@ priv fn truth_of(d: Dial, p: calibre.Panel) -> calibre.Panel needs { std.sys.Std
 
 /// The same histories, the last series first.
 priv fn reversed(p: calibre.Panel) -> calibre.Panel fails { calibre.Invalid } {
-    let grid = grid_of(p, PERIODS)
-    let names: Vec<str> = []
+    let order = [p.count() - 1 - s for s in 0..p.count()]
     let data: Vec<f32> = []
     let indptr: Vec<u64> = [0]
-    let starts: Vec<u64> = []
-    for back in 1..=p.count() {
-        let s = p.count() - back
-        names.push(p.series()[s].clone())
-        for t in 0..PERIODS { if !value_of(grid, s, t).is_nan() { data.push(value_of(grid, s, t)) } }
+    for s in order {
+        data.append_copy(p.of(s).to_vec())
         indptr.push(data.len())
-        starts.push(p.starts()[s])
     }
-    calibre.Panel.new(move names, PERIODS, move data, move indptr, move starts)?
+    calibre.Panel.new([p.series()[s].clone() for s in order], PERIODS, move data, move indptr, [p.starts()[s] for s in order])?
 }
 
 /// Why an answer on `truth` is wrong, whatever it holds: the rows are other series than those of `p`.

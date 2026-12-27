@@ -5,16 +5,22 @@ priv const USAGE: str = "usage: conformal.main list | fit FOLDER | bounds FOLDER
 /// Run a command. `.None` when the words do not follow `USAGE`.
 priv fn command(words: [str]) -> Option<str> needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, calibre.Invalid } {
     let n = words.len()
-    if n == 1 && words[0] == "list" { return .Some(std.text.join([e.name.clone() for e in entries([])], "\n")) }
     if n == 2 && words[0] == "fit" {
         fit(words[1])?
         return .Some("")
     }
-    if n < 5 { return .None }
-    let level = std.num.parse_f64(words[3]) ?? return .None
-    if n > 5 && words[0] == "bounds" { return .Some(write_bounds(read_bench(words[1], words[2], level)?, words[4], words[5..])?) }
-    if words[0] == "time" { return .Some(time_replays(read_bench(words[1], words[2], level)?, words[4..])?) }
-    .None
+    let v = Visit {}
+    if n > 5 && words[0] == "bounds" {
+        v.out = .Some(words[4].clone())
+        v.families = words[5..].to_vec()
+    } else if n > 4 && words[0] == "time" {
+        v.families = words[4..].to_vec()
+    } else if n != 1 || words[0] != "list" {
+        return .None
+    }
+    if n > 1 { v.bench = .Some(read_bench(words[1], words[2], std.num.parse_f64(words[3]) ?? return .None)?) }
+    visit_methods(mut v)?
+    .Some(move v.text)
 }
 
 /// The Blood side of `run.py`, which writes `FOLDER/study` and reads what this program writes.
