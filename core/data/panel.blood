@@ -19,7 +19,8 @@ priv fn product_of(sizes: [u64]) -> Option<u64> {
     .Some(product)
 }
 
-/// The histories of `S` series on one calendar of `T` periods. A series can start late and end early.
+/// The histories of `S` series on one calendar of `T` periods. A series can start late and end early, but it has a value
+/// in each period between: write 0 where nothing happened.
 ///
 /// `Panel.complete` and `Panel.new` are the only ways in, so every other function trusts the arrays.
 pub struct Panel {
@@ -72,6 +73,9 @@ pub fn Panel.complete(move series: Vec<str>, move data: Vec<f32>) -> Panel fails
 
 /// Series that start or end inside a calendar of `periods`. The history of series `s` is `data[indptr[s]..indptr[s + 1]]`,
 /// and its first value is at the period `starts[s]`.
+///
+///     // `a` has the periods 0 to 2, and `b` has 1 and 2.
+///     Panel.new(["a", "b"], 3, [5.0, 6.0, 7.0, 1.0, 2.0], [0, 3, 5], [0, 1])?
 pub fn Panel.new(move series: Vec<str>, periods: u64, move data: Vec<f32>, move indptr: Vec<u64>, move starts: Vec<u64>) -> Panel fails { Invalid } {
     let n = series.len()
     if n == 0 || periods == 0 { fail Invalid { reason: "a panel needs a series and a period" } }
@@ -80,7 +84,7 @@ pub fn Panel.new(move series: Vec<str>, periods: u64, move data: Vec<f32>, move 
     if indptr[n] != data.len() { fail Invalid { reason: "indptr ends at ${indptr[n]} and data has ${data.len()} values: it must end at the number of values" } }
     if starts.len() != n { fail Invalid { reason: "starts has ${starts.len()} values for $n series: give the first period of each series" } }
     for s in 0..n {
-        if indptr[s + 1] <= indptr[s] { fail Invalid { reason: "each series needs an observation" } }
+        if indptr[s + 1] <= indptr[s] { fail Invalid { reason: "series ${series[s]} has no value: leave it out until it has one" } }
         let length = indptr[s + 1] - indptr[s]
         if length > periods || starts[s] > periods - length {
             fail Invalid { reason: "series ${series[s]} has $length values from the period ${starts[s]} on, and the calendar has $periods periods: raise periods, or correct starts" }
@@ -91,7 +95,7 @@ pub fn Panel.new(move series: Vec<str>, periods: u64, move data: Vec<f32>, move 
         let at: u64 = 0
         while data[at].is_finite() { at += 1 }
         let s = std.slice.partition_point(indptr) { from => from <= at } - 1
-        fail Invalid { reason: "the value of series ${series[s]} at the period ${starts[s] + at - indptr[s]} is ${data[at]}: it must be finite" }
+        fail Invalid { reason: "the value of series ${series[s]} at the period ${starts[s] + at - indptr[s]} is ${data[at]}: it must be finite. Write 0 where nothing happened, or use Panel.new for a series that starts late or ends early" }
     }
     Panel { series: move series, periods, data: move data, indptr: move indptr, starts: move starts, censored: .None }
 }

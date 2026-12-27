@@ -2,10 +2,17 @@ namespace calibre
 
 /// A rule that turns forecasts, bounds and the stock into orders.
 ///
+///     // Daily sales, and an order each Monday for a truck on Wednesday. The forecasts have `lead_time + review` steps.
+///     let policy = calibre.OrderUpTo { lead_time: 2, review: 7 }
+///     let ahead = calibre.forecast(sales, calibre.SeasonalNaive { season: 7 }, sales.last_periods(60), 9)?
+///     let bounds = calibre.replay(ahead, calibre.RollingSplit {}, sales, target: policy.target(), level: [0.9])?
+///     let orders = policy.order(ahead, bounds, sales.periods() - 1, stock)?.orders
+///
 /// To add one, write its two delays, `target`, the demand that it needs a bound for, and `act`, the orders of one
 /// period. `order`, `PolicyStepper` and `rollout_closed_loop` then read the forecasts and the bounds for it.
 pub trait Policy {
-    /// Periods between an order and its arrival.
+    /// Periods between an order and its arrival. Both come before the demand of their period, so an order with a lead time
+    /// of 0 can sell at once.
     fn lead_time(p: Self) -> u64
 
     /// Periods between two orders.
@@ -22,7 +29,8 @@ pub trait Policy {
     /// read the demand from the sales.
     fn projected_stock(p: Self, now: Outlook, state: InventoryState) -> Option<Vec<f64>> { .None }
 
-    /// The orders after the origin `origin`. The first nodes of the forecasts are the series of the stock.
+    /// The orders after the origin `origin`, the last period that is over. The first nodes of the forecasts are the series
+    /// of the stock, and each of them needs a forecast.
     fn order(p: Self, forecasts: Forecasts, bounds: Bounds, origin: u64, state: InventoryState) -> OrderResult fails { Invalid } {
         let plan = plan_of(forecasts, bounds, origin..origin + 1)?
         let now = outlook_at(plan, 0)
@@ -64,7 +72,7 @@ pub struct OrderResult {
 
 /// Refuse the orders of a policy that are not one unit count per series.
 priv fn check_orders(placed: OrderResult, series: u64) fails { Invalid } {
-    if placed.orders.len() != series || !all_units(placed.orders) { fail Invalid { reason: "each series needs an order that is finite and at least 0" } }
+    if placed.orders.len() != series || !all_units(placed.orders) { fail Invalid { reason: "there are ${placed.orders.len()} orders for $series series: give one per series, finite and at least 0. An order is NaN when its series has no forecast: give it one, or leave the series out" } }
     if placed.capped.len() != series { fail Invalid { reason: "each order needs a capped flag" } }
 }
 
@@ -110,11 +118,12 @@ priv fn outlook_at(p: Plan, at: u64) -> Outlook {
 
 /// Refuse a state that does not fit the lead time of a policy, or that has a series outside the outlook.
 priv fn check_state(state: InventoryState, lead_time: u64, now: Outlook) fails { Invalid } {
-    if state.lead_time != lead_time { fail Invalid { reason: "the state and the policy must have the same lead time" } }
+    if state.lead_time != lead_time { fail Invalid { reason: "the state has ${state.lead_time} periods of units in transit and the policy has a lead time of $lead_time: give InventoryState.new $lead_time values per series, 0 where nothing arrives" } }
     if state.count() > now.points.len() { fail Invalid { reason: "each series of the state needs a forecast" } }
 }
 
-/// Order the bound on the demand up to the next arrival, minus the stock and all the units in transit.
+/// Order the bound on the demand up to the next arrival, minus the stock and all the units in transit. It also orders for
+/// the sales that a stockout before the arrival loses. `ProjectedOrderUpTo` does not.
 pub struct OrderUpTo {
     pub lead_time: u64
     pub review: u64 = 1

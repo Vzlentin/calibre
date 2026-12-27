@@ -14,6 +14,9 @@ priv fn tilted_gap(truth: f32, bound: f32, level: f64) -> f64 {
 }
 
 /// Mean pinball loss over the cells where both values are finite, NaN when there is none.
+///
+/// A method without a bound in many cells is judged on the other ones only. To compare methods, count the infinite bounds
+/// of each, or give only the cells where all of them have a bound.
 pub fn pinball_loss(truths: [f32], bounds: [f32], level: f64) -> f64 fails { Invalid } {
     if truths.len() != bounds.len() { fail Invalid { reason: "each truth needs a bound" } }
     check_level(level)?

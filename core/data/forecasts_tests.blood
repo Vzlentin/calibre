@@ -52,7 +52,7 @@ test "append refuses an origin that is not later, or other forecasts, and change
     let made = traced([3, 5], [0.1, 0.9])
     let next = traced([6], [0.1, 0.9])
     let later = "which already has forecasts: append later origins only"
-    let same = "give them the same series in the same order"
+    let same = "give them the same series in the same order, or make the first ones again with these series"
     let bad: Vec<(Forecasts, str)> = [
         (traced([5], [0.1, 0.9]), "the origin 5 is not after the origin 5, $later"),
         (traced([4], [0.1, 0.9]), "the origin 4 is not after the origin 5, $later"),

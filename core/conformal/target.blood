@@ -31,8 +31,12 @@ priv fn check_target(t: Target, f: Forecasts) -> u64 fails { Invalid } {
     }
     for node in 0..(if t is .Spans { .. } { f.count } else { 1 }) {
         let (first, last) = covered(t, node, 0)
-        if first == 0 || first > last || last > f.horizon || columns == 0 || columns - 1 > f.horizon - last {
-            fail Invalid { reason: "a span needs 1 <= first <= last, a column, and a last column inside the horizon" }
+        if first == 0 || first > last || columns == 0 {
+            fail Invalid { reason: "the target has the steps $first to $last and $columns columns: start at step 1 or later, end at the first step or later, and give at least 1 column" }
+        }
+        if last > f.horizon || columns - 1 > f.horizon - last {
+            let need = std.u64.saturating_add(last, columns - 1)
+            fail Invalid { reason: "the target needs $need steps and the forecasts have ${f.horizon}: forecast at least $need steps" }
         }
         if !f.quantiles.is_empty() && first != last { fail Invalid { reason: "a sum of quantiles is no quantile of the sum: these columns need one step" } }
     }

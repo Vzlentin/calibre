@@ -38,7 +38,7 @@ pub fn main() needs { std.sys.Stdio } fails { calibre.Invalid, std.sys.IoError }
 
         // Every method gets the same forecasts, the same days and the same level.
         let week = calibre.Target.Span { first: 1, last: 7 }
-        std.sys.Stdio.write_out("method         coverage   pinball loss\n")?
+        std.sys.Stdio.write_out("method         coverage   pinball loss   no bound\n")?
         report("SettlingAci  ", calibre.replay(forecasts, SettlingAci {}, sales, target: week, level: [0.9])?)?
         report("Aci          ", calibre.replay(forecasts, calibre.Aci {}, sales, target: week, level: [0.9])?)?
         report("RollingSplit ", calibre.replay(forecasts, calibre.RollingSplit {}, sales, target: week, level: [0.9])?)?
@@ -46,10 +46,13 @@ pub fn main() needs { std.sys.Stdio } fails { calibre.Invalid, std.sys.IoError }
     }
 }
 
-/// One line of the table. A good bound covers 90% of the weeks, with a low loss.
+/// One line of the table. A good bound covers 90% of the weeks, with a low loss. A week without a bound counts as covered,
+/// and has no loss.
 priv fn report(name: str, bounds: calibre.Bounds) needs { std.sys.Stdio } fails { calibre.Invalid, std.sys.IoError } {
-    let loss = calibre.pinball_loss(bounds.all(.Truth), bounds.all(.Upper), 0.9)?
-    std.sys.Stdio.write_out("$name  ${std.text.fmt_f64_fixed(100.0 * bounds.coverage(), 1)}%      ${std.text.fmt_f64_fixed(loss, 2)}\n")?
+    let upper = bounds.all(.Upper)
+    let loss = calibre.pinball_loss(bounds.all(.Truth), upper, 0.9)?
+    let open = upper.filter({ x => x.is_infinite() }).len().to_f64() / upper.len().to_f64()
+    std.sys.Stdio.write_out("$name  ${std.text.fmt_f64_fixed(100.0 * bounds.coverage(), 1)}%      ${std.text.fmt_f64_fixed(loss, 2)}           ${std.text.fmt_f64_fixed(100.0 * open, 1)}%\n")?
 }
 
 /// Daily sales with a weekly shape. On day 200, half of the shops start to sell twice as much.

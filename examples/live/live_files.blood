@@ -22,7 +22,7 @@ priv fn read_rows(path: str) -> Rows needs { std.sys.Fs } fails { std.sys.IoErro
         out.names.push(cells[0].clone())
         for c in 1..width {
             let x = std.num.parse_f32(cells[c]) ?? std.f32.NAN
-            if !x.is_finite() { fail BadFile { path: path.clone(), reason: "line ${i + 1}: ${cells[c]} is not a number" } }
+            if !x.is_finite() { fail BadFile { path: path.clone(), reason: "line ${i + 1} has '${cells[c]}' in column ${c + 1}, and it must be a number: each line is a product, then a number per column" } }
             out.values.push(x)
         }
     }
@@ -36,7 +36,7 @@ priv fn read_sales(path: str) -> calibre.Panel needs { std.sys.Fs } fails { std.
     calibre.Panel.complete(move names, move values)?
 }
 
-/// The stock, then the units that arrive one week later, two weeks later, and so on.
+/// The stock, then the units that arrive in the week after the last sales, in the week after that one, and so on.
 priv fn read_stock(path: str, products: [str]) -> calibre.InventoryState needs { std.sys.Fs } fails { std.sys.IoError, BadFile, calibre.Invalid } {
     let Rows { names, values } = read_rows(path)?
     if !names.view_of().eq(products) { fail BadFile { path: path.clone(), reason: "it needs the products of the sales, in the same order" } }
@@ -46,8 +46,9 @@ priv fn read_stock(path: str, products: [str]) -> calibre.InventoryState needs {
     calibre.InventoryState.new(move on_hand, move in_transit)?
 }
 
-priv fn write_orders(path: str, products: [str], orders: [f32]) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let text = "product,order\n"
-    for s in 0..products.len() { text.push("${products[s]},${orders[s].to_u64()}\n") }
+/// The orders, each with the bound that it comes from: `inf` while the past errors are too few for one.
+priv fn write_orders(path: str, products: [str], orders: [f32], bounds: calibre.Bounds) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let text = "product,order,at_most\n"
+    for s in 0..products.len() { text.push("${products[s]},${orders[s].to_u64()},${bounds.last(s, .Upper)}\n") }
     std.sys.write_text(path, text)?
 }

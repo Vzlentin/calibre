@@ -4,7 +4,7 @@ const PRODUCTS: u64 = 3
 const FIRST_MONDAY: u64 = 70
 const MONDAYS: u64 = 6
 
-/// Units on the first Monday, then those that arrive one and two weeks later.
+/// Units on the first Monday, then those that arrive in the week that starts then, and in the week after it.
 const ON_HAND: [f32; 3] = [20.0, 35.0, 5.0]
 const IN_TRANSIT: [f32; 6] = [12.0, 8.0, 0.0, 9.0, 14.0, 14.0]
 
@@ -66,6 +66,8 @@ test "six Mondays give the orders of one backtest, and no Monday orders twice" {
                 assert cells[0] == "p$s"
                 let order = std.num.parse_f32(cells[1])?
                 assert order == backtest.orders[s * backtest.periods + monday]
+                // The first Monday is origin number 51 of the backtest.
+                assert std.num.parse_f32(cells[2])? == bounds.of(s, .Upper)[51 + monday]
                 let left = stock[s] + transit[s * LEAD_TIME] - sold[s * weeks + known]
                 stock[s] = if left > 0.0 { left } else { 0.0 }
                 transit[s * LEAD_TIME] = transit[s * LEAD_TIME + 1]

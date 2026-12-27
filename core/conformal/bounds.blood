@@ -5,6 +5,9 @@ namespace calibre
 ///     bounds.last(0, .Upper)      the bound of the first node at the last origin
 ///     bounds.of(0, .Upper)        those of all its columns and origins
 ///     bounds.coverage()           the share of the truths inside their bounds
+///
+/// With a span and point forecasts, `bounds.points[(s * C + c) * O + o]` is the forecast behind the bound of node `s` in
+/// column `c` at origin number `o`.
 pub struct Bounds {
     /// `[N, fields, C, O]`, with the fields in the order of `Field`. There is no `LowThreshold` without
     /// `Score.Asymmetric`.

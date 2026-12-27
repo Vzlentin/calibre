@@ -30,6 +30,9 @@ pub struct SeedScores {
 /// A late or changed score counts from the next step on, in the window and in the scales. It does not
 /// change what the method remembers: a method learns from a score once, when its target is complete.
 /// `NexCp`, `EnbPi`, `Spci` and `RiskControl` have no steps.
+///
+/// A stepper lives in one run. A program that starts again each period saves its forecasts with `Forecasts.to_bytes`, and
+/// calls `replay` on all of them.
 pub struct CalibratorStepper<S, M> {
     priv method: M
     priv setup: Setup

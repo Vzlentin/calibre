@@ -38,6 +38,9 @@ pub trait Calibrator<S> {
     priv fn is_saturated(m: Self, now: S) -> bool { false }
 
     /// Refuse settings, levels, a score or a law that the method cannot take. There is one level per node.
+    ///
+    /// The default refuses `Score.Asymmetric`, and a `check` of your own replaces it. So refuse that score there too, or
+    /// write `interval`. Else the lower bound is minus infinity.
     fn check(m: Self, levels: [f64], score: Score, law: Option<Law>) -> () fails { Invalid } { check_single("this method", score)? }
 
     /// Refuse a run where no node can ever get a finite bound. `seeded` is true when a finite score of a seed is known

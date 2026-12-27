@@ -30,9 +30,14 @@ priv const MOST: u64 = std.u64.MAX
 // Panels.
 
 test "a panel names the series and the period of a value that is not finite" {
-    refused(try calibre.Panel.complete(["a", "b"], [1.0, 2.0, 3.0, NAN]), "the value of series b at the period 1 is NaN: it must be finite")
+    let change = "it must be finite. Write 0 where nothing happened, or use Panel.new for a series that starts late or ends early"
+    refused(try calibre.Panel.complete(["a", "b"], [1.0, 2.0, 3.0, NAN]), "the value of series b at the period 1 is NaN: $change")
     // The series b starts at the period 3.
-    refused(try calibre.Panel.new(["a", "b"], 6, [1.0, 2.0, 3.0, 5.0, INF], [0, 3, 5], [0, 3]), "the value of series b at the period 4 is inf: it must be finite")
+    refused(try calibre.Panel.new(["a", "b"], 6, [1.0, 2.0, 3.0, 5.0, INF], [0, 3, 5], [0, 3]), "the value of series b at the period 4 is inf: $change")
+}
+
+test "a panel names the series without a value" {
+    refused(try calibre.Panel.new(["a", "b"], 4, [1.0, 2.0], [0, 2, 2], [0, 0]), "series b has no value: leave it out until it has one")
 }
 
 test "a panel says which part of indptr or starts is wrong" {

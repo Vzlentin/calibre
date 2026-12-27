@@ -43,10 +43,16 @@ tea: at most 50.0 in the next two weeks
 
 The bounds come from the errors of the past forecasts. That is conformal prediction, and it works with any model.
 
+| You have | Start from |
+|---|---|
+| sales | the program above |
+| sales and a stock, and you want to know what to order | [Order every Monday](#order-every-monday) |
+| forecasts from another tool | `blood show --docs calibre.Forecasts.new`, then `replay` as above |
+| a method of your own | [Add a method](#add-a-method) |
+
 The whole pipeline is five verbs: `forecast`, `combine`, `reconcile`, `replay` and `rollout`.
 [`core/package.blood`](core/package.blood) says what each one does, and defines the words and the letters of the docs.
 [`vn2/pipeline.blood`](vn2/pipeline.blood) runs all five, from the sales to the orders.
-[`examples/live`](examples/live/live.blood) is a shop that orders every Monday from its files.
 
 This starts a program of your own from the first one, then lists what the library has:
 
@@ -59,9 +65,39 @@ blood map core --docs
 ```
 
 `blood show calibre.RollingSplit` gives the settings of a method and their defaults, and `blood show --docs calibre.replay`
-the doc of a function.
+the doc of a function. The map leaves out the functions of a contract, such as `policy.order`: `blood show calibre.Policy`
+has them.
+
+To keep your program outside of this repository, put a `workspace.blood` in the folder that holds both. Then run
+`blood pkg add` with the path from your program to `core`:
+
+```text
+Workspace { members: ["my_shop", "calibre/core"] }
+```
 
 This branch is a rewrite of the Python library on `main`. It's early, and Blood itself is pre-alpha.
+
+## Order every Monday
+
+[`examples/live`](examples/live/live.blood) is a shop that orders once a week from its files:
+
+```rust
+    // The new sales say how wrong the forecasts were, and that gives the bounds of this week.
+    let policy = calibre.ProjectedOrderUpTo { lead_time: LEAD_TIME, round_orders: true }
+    let bounds = calibre.replay(made, calibre.ConformalPid {}, sales, target: policy.target(), level: [COSTS.critical_ratio()?])?
+    let placed = policy.order(made, bounds, last_week, stock)?
+```
+
+`made` holds the forecasts of each week so far, and `last_week` is the last week with sales. An order is the bound on the
+sales that it is for, minus the stock that should be left when it arrives. `live` writes both the order and the bound, and
+[`live.blood`](examples/live/live.blood) shows the lines of the files:
+
+```sh
+blood run live.main -- ~/shop     # reads sales.csv and stock.csv, writes orders.csv and forecasts.bin
+```
+
+`lead_time` and `review` count periods. On daily sales, `lead_time: 2, review: 7` is an order each Monday for a truck on
+Wednesday, and the forecasts need `lead_time + review` steps, so 9.
 
 ## Add a method
 
@@ -108,14 +144,15 @@ blood run new_method.main
 ```
 
 ```text
-method         coverage   pinball loss
-SettlingAci    88.3%      8.59
-Aci            89.6%      8.12
-RollingSplit   89.1%      8.51
-ConformalPid   86.9%      7.65
+method         coverage   pinball loss   no bound
+SettlingAci    88.3%      8.59           17.2%
+Aci            89.6%      8.12           38.5%
+RollingSplit   89.1%      8.51           7.5%
+ConformalPid   86.9%      7.65           7.5%
 ```
 
-A bound at 90% should cover 90% of the weeks, with a low loss.
+A bound at 90% should cover 90% of the weeks, with a low loss. A week without a bound counts as covered and has no loss,
+so read the last column first: `Aci` has the second lowest loss, but only on 61% of the weeks.
 
 The other steps of the pipeline have a contract too:
 

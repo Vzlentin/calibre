@@ -1,0 +1,30 @@
+// What a first program for orders gets wrong: too few steps, no units in transit, and a series without a forecast.
+namespace cases
+
+/// Forecasts of 5 for two series at one origin.
+priv fn steps_of_five(steps: u64) -> calibre.Forecasts fails { calibre.Invalid } {
+    calibre.Forecasts.new(["a", "b"], Vec.filled<f32>(2 * steps, 5.0), steps, [3])?
+}
+
+test "a target past the horizon says how many steps it needs" {
+    provide { std.tasks.PoolTasks } {
+        let sales = calibre.Panel.complete(["a", "b"], Vec.filled<f32>(8, 5.0))?
+        let policy = calibre.OrderUpTo { lead_time: 2, review: 7 }
+        refused(try calibre.replay(steps_of_five(7)?, calibre.RollingSplit {}, sales, target: policy.target(), level: [0.9]), "the target needs 9 steps and the forecasts have 7: forecast at least 9 steps")
+        assert (try calibre.replay(steps_of_five(9)?, calibre.RollingSplit {}, sales, target: policy.target(), level: [0.9])).is_ok()
+        refused(try calibre.replay(steps_of_five(3)?, calibre.RollingSplit {}, sales, target: .Span { first: 1, last: 3, columns: 2 }, level: [0.9]), "the target needs 4 steps and the forecasts have 3: forecast at least 4 steps")
+        refused(try calibre.replay(steps_of_five(3)?, calibre.RollingSplit {}, sales, target: .Span { first: 0, last: 3 }, level: [0.9]), "the target has the steps 0 to 3 and 1 columns: start at step 1 or later, end at the first step or later, and give at least 1 column")
+    }
+}
+
+test "an order says which units in transit it needs, and what to do for a series without a forecast" {
+    provide { std.tasks.PoolTasks } {
+        let sales = calibre.Panel.complete(["a", "b"], Vec.filled<f32>(8, 5.0))?
+        let policy = calibre.OrderUpTo { lead_time: 2 }
+        let ahead = calibre.Forecasts.new(["a", "b"], [5.0, 5.0, 5.0, NAN, NAN, NAN], 3, [3])?
+        let bounds = calibre.replay(ahead, calibre.RollingSplit {}, sales, target: policy.target(), level: [0.9])?
+        refused(try policy.order(ahead, bounds, 3, calibre.InventoryState.new([1.0, 1.0], [])?), "the state has 0 periods of units in transit and the policy has a lead time of 2: give InventoryState.new 2 values per series, 0 where nothing arrives")
+        refused(try policy.order(ahead, bounds, 3, calibre.InventoryState.new([1.0, 1.0], [0.0, 0.0, 0.0, 0.0])?), "there are 2 orders for 2 series: give one per series, finite and at least 0. An order is NaN when its series has no forecast: give it one, or leave the series out")
+        refused(try calibre.InventoryState.new([1.0, 1.0], [0.0]), "there are 1 values in transit for 2 series: give each series one for each period of the lead time, 0 where nothing arrives")
+    }
+}

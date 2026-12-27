@@ -22,6 +22,9 @@ pub struct PolicyStepper<P> {
 }
 
 /// Each origin of `decisions` orders, one per period. The first nodes of the forecasts are the series of the stock.
+///
+/// `decisions` are periods of the calendar, not positions in the forecasts. The order of the origin `t` comes before the
+/// demand of the period `t + 1`.
 pub fn PolicyStepper.new<P: Policy>(move policy: P, forecasts: Forecasts, bounds: Bounds, decisions: std.Range) -> PolicyStepper<P> fails { Invalid } {
     PolicyStepper { policy: move policy, plan: plan_of(forecasts, bounds, decisions)? }
 }
@@ -91,8 +94,11 @@ pub fn RolloutResult.total_cost(r: RolloutResult) -> f64 { r.cost_from(0) }
 
 /// Order, sell and pay in each period of `demand [S, T]`, from the stock `initial`.
 ///
-///     let orders = calibre.PolicyStepper.new(move policy, forecasts, bounds, decisions)?
-///     let result = calibre.rollout(stock, mut orders, demand, costs)?
+///     let orders = calibre.PolicyStepper.new(move policy, forecasts, bounds, timeline.decisions())?
+///     let result = calibre.rollout(stock, mut orders, sales.values(timeline.settled())?, costs)?
+///
+/// The demand starts one period after the first decision, as `Timeline.settled` does. With the same start, an order
+/// already knows the sales of its own period, and nothing here can see it.
 ///
 /// A demand below 0 is valid: it adds stock.
 pub fn rollout<O: OrderStepper>(initial: InventoryState, mut orders: O, demand: [f32], costs: UnitCosts) -> RolloutResult fails { Invalid } {

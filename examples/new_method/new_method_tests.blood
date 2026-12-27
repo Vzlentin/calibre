@@ -18,3 +18,15 @@ test "the program prints a line for the new method and for each method of the li
         }
     }
 }
+
+test "the last column is the share of weeks without a bound" {
+    provide { std.sys.Stdio.Capture } {
+        main()?
+        let lines = std.sys.Stdio.Capture.stdout_text()?.lines()
+        assert lines[0].ends_with("no bound")
+        // At 90%, a split needs 9 past scores, and the score of a week is known 7 days after its origin. So the first 15 of
+        // the 200 origins have no bound.
+        let split = lines.filter({ line => line.starts_with("RollingSplit ") })
+        assert split[0].ends_with(" 7.5%")
+    }
+}

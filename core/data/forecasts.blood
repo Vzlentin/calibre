@@ -18,6 +18,13 @@ pub struct Forecasts {
 
 /// Forecasts from another tool: `points` is `[S, H, O]`, or `[S, H, O, Q]` with `quantiles`, all of the first series
 /// first. NaN is no forecast.
+///
+/// The forecast of series `s` for step `h`, from 1, at origin number `o` is `points[(s * H + h - 1) * O + o]`. So all the
+/// origins of step 1 come first. A file often has all the steps of an origin first: reorder them, because the size is the
+/// same and nothing here can see the difference.
+///
+/// An origin is the last period that a forecast has seen, as a position on the calendar of the truth. So that calendar
+/// starts at the first origin or before it.
 pub fn Forecasts.new(move series: Vec<str>, move points: Vec<f32>, horizon: u64, move origins: Vec<u64>, move quantiles: Vec<f64> = []) -> Forecasts fails { Invalid } {
     let f = Forecasts { count: series.len(), series: move series, points: move points, horizon, origins: move origins, quantiles: move quantiles }
     check_shape(f)?
@@ -126,11 +133,14 @@ priv fn check_last_target(f: Forecasts) fails { Invalid } {
 }
 
 /// Add the forecasts of later origins, for the same series. A live run adds one origin per period.
+///
+/// When a series comes or goes, call `forecast` again from the past origins, with the series of now. A model that
+/// forecasts each series alone gives the other series the same forecasts as before.
 pub fn Forecasts.append(mut f: Forecasts, later: Forecasts) fails { Invalid } {
-    if later.count != f.count { fail Invalid { reason: "the later forecasts have ${later.count} series and the first ones have ${f.count}: give them the same series in the same order" } }
+    if later.count != f.count { fail Invalid { reason: "the later forecasts have ${later.count} series and the first ones have ${f.count}: give them the same series in the same order, or make the first ones again with these series" } }
     if later.series != f.series {
         let s = first_difference(f.series, later.series)
-        fail Invalid { reason: "series $s is ${later.series[s]} in the later forecasts and ${f.series[s]} in the first ones: give them the same series in the same order" }
+        fail Invalid { reason: "series $s is ${later.series[s]} in the later forecasts and ${f.series[s]} in the first ones: give them the same series in the same order, or make the first ones again with these series" }
     }
     if later.horizon != f.horizon { fail Invalid { reason: "the later forecasts have ${later.horizon} steps and the first ones have ${f.horizon}: give them the same steps" } }
     if later.quantiles != f.quantiles { fail Invalid { reason: "the later forecasts have the quantiles ${later.quantiles} and the first ones have ${f.quantiles}: give them the same quantiles" } }
@@ -189,7 +199,7 @@ pub fn Forecasts.from_bytes(bytes: [u8]) -> Forecasts fails { Invalid } {
         bind.finished(bytes, r)?
         read
     } catch {
-        bind.TooLarge { .. } | std.Malformed { .. } => fail Invalid { reason: "these bytes are not saved forecasts" }
+        bind.TooLarge { .. } | std.Malformed { .. } => fail Invalid { reason: "these bytes are not saved forecasts, or a part of them is missing: read the whole file, or make the forecasts again" }
     }
     Forecasts.new(move series, move points, horizon, move origins, move quantiles)?
 }
