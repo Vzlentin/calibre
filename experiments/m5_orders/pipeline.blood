@@ -22,7 +22,7 @@ priv const RULE_QUANTILE: f64 = 0.967421566
 
 /// Weekly origins between two fits of the trees: the last fit is at the first order.
 priv const REFIT_EVERY: u64 = 26
-/// Trees of a fit, and the days that it reads. With twice as many trees, a run on one thread can take more than 15 minutes.
+/// Trees of a fit, and the days that it reads.
 priv const TREES: u64 = 50
 priv const FIT_DAYS: u64 = 400
 

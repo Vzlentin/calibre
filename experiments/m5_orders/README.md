@@ -3,12 +3,12 @@
 This runs the library on M5 at its full size: 30,490 series, 42,840 nodes and 1,941 days. It forecasts every node, bounds the demand, and places
 an order each week for the last 8 weeks. [`vn2/pipeline.blood`](../../vn2/pipeline.blood) does the same on 599 series.
 
-The library holds at that size. The whole run takes 35 seconds and 10 GB of memory on an M5 Pro.
+The library holds at that size. The whole run takes 13 seconds and 8 GB of memory on an M5 Pro.
 With window averages it costs 6.5% less than the plain rule of a planner, and with boosted trees 9.1% less.
 
 ```sh
 ./run.py            # build, run on all of M5 with all the threads, print the tables
-./run.py one        # the same with one thread, 6 to 15 minutes
+./run.py one        # the same with one thread, about 2 minutes
 ./run.py check      # the two checks at the end, needs the Python calibre in $CALIBRE_PYTHON
 ./run.py tables     # print the tables again, with the fastest run of each kind so far
 ```
@@ -40,7 +40,7 @@ week that the order covers. So the difference comes from the forecasts, the boun
 - **Start**: M5 has no stock. The opening stock comes from the mean of the last 4 weeks before the first order. Each series has that much in stock, as much
   again that arrives the next day, and as much a week later. All setups share it. The 14 days before the first order arrives are not in the cost.
 - **Calibration**: 52 weekly origins before the first order choose the models and calibrate the bounds.
-- **Trees**: 50 trees on the last 400 days, fitted 3 times, with one seed. The size is what one thread can do in 15 minutes, unless the machine is very busy. 100 trees at
+- **Trees**: 50 trees on the last 400 days, fitted 3 times, with one seed. 100 trees at
   half the rate cost 653,437, or 9.6% less than the plain rule. I did not try other seeds, or tune anything on the cost.
 - **Prices and events** of the 3 weeks after an order are known when it is placed. No order reads a sale from after its day.
 
@@ -57,35 +57,33 @@ At that rate they hide 4.9% of the units sold. Some can be items that the store 
 
 | Stage, in seconds | All threads | One thread |
 |---|---:|---:|
-| read the files | 0.28 | 0.32 |
-| sum the levels | 0.11 | 0.26 |
-| plain rule | 0.03 | 0.03 |
-| window averages | 0.05 | 0.28 |
-| averages: choose | 0.09 | 1.92 |
-| averages: reconcile | 2.74 | 64.96 |
-| averages: bound | 0.04 | 0.38 |
-| build the covariates | 0.61 | 0.98 |
-| fit the trees | 14.29 | 104.72 |
-| build their features and predict | 13.11 | 154.34 |
-| averages and trees: choose | 0.08 | 0.72 |
-| averages and trees: reconcile | 3.04 | 24.09 |
-| averages and trees: bound | 0.04 | 0.17 |
-| order and settle | 0.29 | 0.25 |
-| **total** | 34.8 | 353.4 |
-| **peak memory** | 10.2 GB | 6.7 GB |
-| load of the machine before | 6 | 21 |
+| read the files | 0.39 | 0.35 |
+| sum the levels | 0.11 | 0.12 |
+| plain rule | 0.02 | 0.02 |
+| window averages | 0.05 | 0.07 |
+| averages: choose | 0.15 | 0.90 |
+| averages: reconcile | 0.10 | 0.33 |
+| averages: bound | 0.04 | 0.14 |
+| build the covariates | 0.55 | 0.33 |
+| fit the trees | 7.69 | 67.53 |
+| build their features and predict | 2.84 | 19.79 |
+| averages and trees: choose | 0.17 | 1.30 |
+| averages and trees: reconcile | 0.10 | 0.32 |
+| averages and trees: bound | 0.03 | 0.13 |
+| order and settle | 0.25 | 0.23 |
+| **total** | 12.5 | 91.6 |
+| **peak memory** | 8.3 GB | 7.9 GB |
+| load of the machine before | 17 | 18 |
 
-An M5 Pro with 18 cores, which other programs kept busy all the time, so these times are upper limits. Each column is the fastest run. The runs on one
-thread took 353 to 802 seconds, and with a load above 50 one of them reached the limit of 15 minutes and was stopped. The two `reconcile` stages do the
-same work, and the load fell during the run, so 65 s against 24 s is most likely the noise of the machine. The orders are the same with one thread and
+An M5 Pro with 18 cores, which other programs kept busy all the time, so these times are upper limits. The orders are the same with one thread and
 with all.
 
 With all the threads, the slowest stage is the fit of the trees. Each of the 3 fits has up to 17 million rows of 20 features. Each of its 50 trees
-reads 70% of them for its first split, and a part of them again for each of the next 126. The forecasts of the trees cost nearly as much, and more in
-most runs on one thread. Every row walks down every tree: 60 origins, 21 days, 50 trees and 42,840 nodes make 2.7 billion walks. 52 of the 60 origins
+reads 70% of them for its first split, and a part of them again for each of the next 126. Then come the
+forecasts of the trees. Every row walks down every tree: 60 origins, 21 days, 50 trees and 42,840 nodes make 2.7 billion walks. 52 of the 60 origins
 only serve the calibration.
 
-`MinTShrink` factors a matrix of 12,350 aggregates. With all the threads, everything else takes less than a second.
+`MinTShrink` factors a matrix of 12,350 aggregates, and most of it is zeros. With all the threads, everything but the trees takes 2 seconds.
 
 ## What was hard or slow at that size
 

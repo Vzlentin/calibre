@@ -10,7 +10,7 @@
   there, so `Booster` wins with all of them.
 - silvi has one idea that would lower the error of `Booster` a little: splits on names. See [below](#what-each-can-learn).
 
-silvi is at commit `80ae138` and pre-alpha, so this is a snapshot.
+silvi is at commit `80ae138` and pre-alpha, and the times of `Booster` are those of calibre at `6c41a71`, so this is a snapshot.
 
 ## Run it
 
