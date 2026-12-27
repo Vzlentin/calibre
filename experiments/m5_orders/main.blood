@@ -1,0 +1,165 @@
+namespace m5_orders
+
+/// Time and memory of a stage.
+@derive(std.Json)
+pub struct Stage {
+    pub name: str
+    pub seconds: f64
+    /// Most resident memory since the start of the program, in GB.
+    pub peak: f64
+}
+
+pub struct Clock { pub last: u64, pub stages: Vec<Stage> }
+
+pub fn Clock.start() -> Clock { Clock { last: std.perf.now_ns(), stages: [] } }
+
+/// End a stage.
+pub fn Clock.lap(mut c: Clock, name: str) {
+    c.add(name, (std.perf.now_ns() - c.last).to_f64() / 1e9)
+    c.last = std.perf.now_ns()
+}
+
+/// End two stages that took turns: the first one took `seconds`.
+pub fn Clock.split(mut c: Clock, name: str, seconds: f64, rest: str) {
+    c.add(name, seconds)
+    c.add(rest, (std.perf.now_ns() - c.last).to_f64() / 1e9 - seconds)
+    c.last = std.perf.now_ns()
+}
+
+pub fn Clock.add(mut c: Clock, name: str, seconds: f64) {
+    c.stages.push(Stage { name: name.clone(), seconds, peak: (std.perf.peak_rss_bytes() ?? 0).to_f64() / 1e9 })
+}
+
+/// The orders of a setup, and what became of them.
+pub struct Settled {
+    pub setup: str
+    /// Share of the bounds that are at least the demand.
+    pub covered: f64
+    pub last_model: Vec<f64>
+    pub rollout: calibre.RolloutResult
+}
+
+/// Days that look like stockouts: their share of all the days, and the units of their usual rate over the units sold.
+@derive(Copy, std.Json)
+pub struct Silence { pub days: f64, pub units: f64 }
+
+pub struct Study {
+    pub series: Vec<str>
+    pub nodes: u64
+    /// Position of the day of each order.
+    pub order_days: Vec<u64>
+    pub stages: Vec<Stage>
+    pub silence: Silence
+    pub results: Vec<Settled>
+}
+
+/// A number, and its range when the series are drawn again.
+@derive(Copy, std.Json)
+pub struct Range { pub estimate: f64, pub lower: f64, pub upper: f64 }
+
+@derive(std.Json)
+pub struct Row {
+    pub setup: str
+    pub holding: f64
+    pub shortage: f64
+    pub total: Range
+    /// Percent above the total of the first setup, on the same draws of the series.
+    pub change: Range
+    pub covered: f64
+    /// Share of the days that end without stock.
+    pub empty: f64
+    /// Share of the forecasts of each level from the last model.
+    pub last_model: Vec<f64>
+}
+
+@derive(std.Json)
+pub struct Report { pub series: u64, pub nodes: u64, pub order_days: Vec<u64>, pub stages: Vec<Stage>, pub silence: Silence, pub rows: Vec<Row> }
+
+/// Holding and shortage cost of each series, in the weeks that the orders drive.
+///
+/// The library charges the stock of each day. As in VN2, only that of the last day of a week counts.
+priv fn costs_of(r: calibre.RolloutResult) -> (Vec<f32>, Vec<f32>) {
+    let holding: Vec<f32> = Vec.filled<f32>(r.count, 0.0)
+    let shortage: Vec<f32> = Vec.filled<f32>(r.count, 0.0)
+    for s in 0..r.count {
+        for day in LEAD_TIME..r.periods {
+            if (day - LEAD_TIME) % REVIEW == REVIEW - 1 { holding[s] += r.holding_cost[s * r.periods + day] }
+            shortage[s] += r.shortage_cost[s * r.periods + day]
+        }
+    }
+    (move holding, move shortage)
+}
+
+priv fn total(xs: [f32]) -> f64 {
+    let sum: f64 = 0.0
+    for x in xs { sum += x.to_f64() }
+    sum
+}
+
+/// Sum of a value per series, or its change in percent from `base`, with a range of 95%.
+priv fn range_of(values: [f32], move base: Option<calibre.Baseline>) -> Range fails { calibre.Invalid } {
+    let random = std.rand.seeded(1)
+    let i = calibre.bootstrap_ci(values, 1, statistic: .Sum, baseline: base, n_boot: 1000) { size => random.below(size) }?
+    Range { estimate: i.estimate, lower: i.lower, upper: i.upper }
+}
+
+priv fn report(move study: Study) -> Report fails { calibre.Invalid } {
+    let rows: Vec<Row> = []
+    let first: Vec<f32> = []
+    for one in study.results {
+        let r = one.rollout
+        let (holding, shortage) = costs_of(r)
+        let both = [holding[s] + shortage[s] for s in 0..r.count]
+        if first.is_empty() { first = both.clone() }
+        let empty: u64 = 0
+        for i in 0..r.end_inventory.len() { empty += if i % r.periods >= LEAD_TIME && r.end_inventory[i] == 0.0 { 1 } else { 0 } }
+        rows.push(Row {
+            setup: one.setup.clone()
+            holding: total(holding)
+            shortage: total(shortage)
+            total: range_of(both, .None)?
+            change: range_of(both, .Some(calibre.Baseline { values: first.clone(), relative: true }))?
+            covered: one.covered
+            empty: empty.to_f64() / (r.count * (r.periods - LEAD_TIME)).to_f64()
+            last_model: one.last_model.clone()
+        })
+    }
+    Report { series: study.series.len(), nodes: study.nodes, order_days: move study.order_days, stages: move study.stages, silence: study.silence, rows: move rows }
+}
+
+/// A line per setup and series, with its holding cost, its shortage cost, and a column per order.
+priv fn to_csv(study: Study) -> str {
+    let text = std.bytes.Bytes.new()
+    for one in study.results {
+        let r = one.rollout
+        let (holding, shortage) = costs_of(r)
+        for s in 0..r.count {
+            text.push_str("${one.setup},${study.series[s]},${holding[s]},${shortage[s]}")
+            for k in 0..ORDERS { text.push_str(",${r.orders[s * r.periods + k * REVIEW].to_u64()}") }
+            text.push_str("\n")
+        }
+    }
+    text.to_str() ?? ""
+}
+
+/// `m5_orders FOLDER [ORDERS]`: print the costs, the times and the memory of the three setups on the M5 files of
+/// FOLDER, and write the orders of each series and what they cost to the file ORDERS.
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let args = std.os.args()
+    if args.is_empty() || args.len() > 2 {
+        std.sys.Stdio.eprintln("usage: m5_orders FOLDER [ORDERS]")
+        return 2
+    }
+    provide { std.tasks.PoolTasks } {
+        try {
+            let study = run(args[0])?
+            if args.len() == 2 { std.sys.write_text(args[1], to_csv(study))? }
+            std.sys.Stdio.write_out("${std.json.encode_pretty(report(move study)?)}\n")?
+            0
+        } catch {
+            BadFile { path, reason } => { std.sys.Stdio.eprintln("m5_orders: ${path}: ${reason}"); 1 }
+            calibre.Invalid { reason } => { std.sys.Stdio.eprintln("m5_orders: ${reason}"); 1 }
+            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("m5_orders: ${path}: ${kind}"); 1 }
+        }
+    }
+}

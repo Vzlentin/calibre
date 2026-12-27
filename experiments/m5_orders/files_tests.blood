@@ -1,0 +1,92 @@
+namespace m5_orders
+
+/// The first columns of the sales file.
+priv const SALES_HEADER: str = "\"item_id\",\"dept_id\",\"cat_id\",\"store_id\",\"state_id\""
+
+/// The header of a file with two days.
+priv const TWO_DAYS: str = "$SALES_HEADER,\"d_1\",\"d_2\""
+
+/// The five attributes of a series.
+priv const LABELS: str = "\"A_1\",\"A\",\"FOODS\",\"CA_1\",\"CA\""
+
+/// `read_sales` on a file with these lines.
+priv fn sales_of(lines: [str]) -> Sales needs { std.sys.Fs } fails { std.sys.IoError, BadFile } {
+    std.sys.Fs.make_dir_all("m5")?
+    std.sys.write_text("m5/sales_train_evaluation.csv", "${std.text.join(lines.to_vec(), "\r\n")}\r\n")?
+    read_sales("m5")?
+}
+
+/// Why `read_sales` refuses these lines, or an empty text.
+priv fn sales_refusal(lines: [str]) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    try {
+        let _ = sales_of(lines)?
+        ""
+    } catch {
+        BadFile { reason, .. } => reason
+        _ => ?
+    }
+}
+
+test "a series is its item and its store, with the units of each day" {
+    provide { std.sys.MemFs } {
+        let sales = sales_of([TWO_DAYS, "$LABELS,0,12", "\"B_1\",\"B\",\"FOODS\",\"TX_1\",\"TX\",3,0"])?
+        assert sales.series == ["A_1_CA_1", "B_1_TX_1"]
+        assert sales.days == 2
+        assert sales.units == [0.0, 12.0, 3.0, 0.0]
+        assert sales.attributes[4].name == "state_id"
+        assert sales.attributes[4].values == ["CA", "TX"]
+    }
+}
+
+test "a sales file with other columns, a row of another length, or a cell that is not a count is an error" {
+    provide { std.sys.MemFs } {
+        let columns = "the columns must be item_id,dept_id,cat_id,store_id,state_id, then d_1, d_2 and so on"
+        for header in [SALES_HEADER, "\"id\",$SALES_HEADER,\"d_1\"", "$SALES_HEADER,\"d_1\",\"d_3\""] {
+            assert sales_refusal([header.clone(), "$LABELS,1"])? == columns
+        }
+        for row in ["$LABELS,1", "$LABELS,1,2,3"] { assert sales_refusal([TWO_DAYS, row.clone()])? == "line 2 does not have 7 cells" }
+        for cell in ["", "-1", "1.5", "NaN"] {
+            assert sales_refusal([TWO_DAYS, "$LABELS,4,5", "$LABELS,4,$cell"])? == "line 3 has '$cell' in the column d_2: it must be a count"
+        }
+    }
+}
+
+priv const HEADER: str = "\"store_id\",\"item_id\",\"wm_yr_wk\",\"sell_price\""
+
+/// `read_prices` of the series `A_1_CA_1` and `B_1_CA_1` in the weeks 11101 and 11102, on a file with these lines.
+priv fn prices_of(lines: [str]) -> Vec<f32> needs { std.sys.Fs } fails { std.sys.IoError, BadFile } {
+    std.sys.Fs.make_dir_all("m5")?
+    std.sys.write_text("m5/sell_prices.csv", "${std.text.join(lines.to_vec(), "\r\n")}\r\n")?
+    let weeks: Map<str, u64> = Map.new()
+    weeks.insert("11101", 0)
+    weeks.insert("11102", 1)
+    read_prices("m5", ["A_1_CA_1", "B_1_CA_1"], weeks)?
+}
+
+/// Why `read_prices` refuses these lines, or an empty text.
+priv fn refusal(lines: [str]) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    try {
+        let _ = prices_of(lines)?
+        ""
+    } catch {
+        BadFile { reason, .. } => reason
+        _ => ?
+    }
+}
+
+test "each price goes to its series and week, and a week without a price is 0" {
+    provide { std.sys.MemFs } {
+        let prices = prices_of([HEADER, "\"CA_1\",\"B_1\",11102,2.5", "\"CA_1\",\"A_1\",11101,1.5", "\"CA_1\",\"A_1\",11102,1.25", "\"CA_1\",\"A_1\",11103,9"])?
+        assert prices == [1.5, 1.25, 0.0, 2.5]
+    }
+}
+
+test "a price file with other columns, a longer row, or no price for a series is an error" {
+    provide { std.sys.MemFs } {
+        let swapped = refusal(["\"item_id\",\"store_id\",\"wm_yr_wk\",\"sell_price\"", "\"A_1\",\"CA_1\",11101,1.5", "\"B_1\",\"CA_1\",11101,2.5"])?
+        assert swapped == "the columns must be store_id,item_id,wm_yr_wk,sell_price"
+        let longer = refusal([HEADER, "\"CA_1\",\"A_1\",11101,1.5,7", "\"CA_1\",\"B_1\",11101,2.5"])?
+        assert longer == "a row needs a store, an item, a week and a price"
+        assert refusal([HEADER, "\"CA_1\",\"A_1\",11101,1.5"])? == "there is no price for the series B_1_CA_1"
+    }
+}

@@ -53,6 +53,7 @@ The bounds come from the errors of the past forecasts. That is conformal predict
 The whole pipeline is five verbs: `forecast`, `combine`, `reconcile`, `replay` and `rollout`.
 [`core/package.blood`](core/package.blood) says what each one does, and defines the words and the letters of the docs.
 [`vn2/pipeline.blood`](vn2/pipeline.blood) runs all five, from the sales to the orders.
+[`experiments/m5_orders`](experiments/m5_orders) does the same on all of M5.
 
 This starts a program of your own from the first one, then lists what the library has:
 

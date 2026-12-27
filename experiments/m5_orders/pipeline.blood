@@ -1,0 +1,361 @@
+namespace m5_orders
+
+/// Days between two orders, and between an order and its arrival, as in VN2.
+priv const REVIEW: u64 = 7
+priv const LEAD_TIME: u64 = 14
+/// Days from an order to the end of the week that it covers.
+priv const HORIZON: u64 = LEAD_TIME + REVIEW
+priv const ORDERS: u64 = 8
+
+/// Weekly origins before the first order. They choose the models, and calibrate the bounds.
+priv const CALIBRATION: u64 = 52
+
+/// Cost of a unit in stock at the end of a week, and of a unit of lost sales.
+priv const COSTS: calibre.UnitCosts = calibre.UnitCosts { holding: 0.2, shortage: 1.0 }
+
+/// Days of each window average.
+priv const WINDOWS: [u64; 2] = [28, 91]
+
+/// Weeks that the plain rule reads, and the normal quantile of its service level, 1 / 1.2.
+priv const RULE_WEEKS: u64 = 13
+priv const RULE_QUANTILE: f64 = 0.967421566
+
+/// Weekly origins between two fits of the trees: the last fit is at the first order.
+priv const REFIT_EVERY: u64 = 26
+/// Trees of a fit, and the days that it reads. With twice as many trees, a run on one thread can take more than 15 minutes.
+priv const TREES: u64 = 50
+priv const FIT_DAYS: u64 = 400
+
+/// The ten aggregate levels of M5, as positions in item, dept, cat, store, state.
+priv fn levels() -> Vec<Vec<u64>> { [[4], [3], [2], [1], [4, 2], [4, 1], [3, 2], [3, 1], [0], [0, 4]] }
+
+/// What a setup orders with: a policy, and the forecasts and the bounds that it reads.
+///
+/// The first nodes are the series, and the last `ORDERS` origins are the days that order.
+priv struct Plan<P> {
+    setup: str
+    policy: P
+    nodes: calibre.Forecasts
+    bounds: calibre.Bounds
+    /// Share of the forecasts at the orders, for each level, that come from the last model.
+    last_model: Vec<f64>
+}
+
+/// Read the files of `folder`, and place the orders of each setup.
+///
+/// An order reads the sales up to its day. The sales after it only settle the stock.
+priv fn run(folder: str) -> Study needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, BadFile, calibre.Invalid } {
+    let clock = Clock.start()
+    let sales = read_sales(folder)?
+    let calendar = read_calendar(folder, sales.days)?
+    let prices = read_prices(folder, sales.series, calendar.weeks)?
+    clock.lap("read the files")
+
+    // The series from their first sale on, and the sums of each level.
+    let tree = calibre.Hierarchy.from_attributes(sales.series, sales.attributes, levels: levels(), total: true)?
+    let truth = tree.aggregate(panel_of(sales)?)?
+    clock.lap("sum the levels")
+
+    // The week that the last order covers is the last one of the file.
+    if sales.days < (CALIBRATION + ORDERS) * REVIEW + LEAD_TIME + 1 { fail calibre.Invalid { reason: "the sales are too short" } }
+    let last = sales.days - 1 - HORIZON
+    let origins = [last - (CALIBRATION + ORDERS - 1 - o) * REVIEW for o in 0..CALIBRATION + ORDERS]
+    let order_days = origins.view_of()[CALIBRATION..].to_vec()
+    let first = order_days[0]
+
+    // Every setup starts from the same stock, and meets the same demand.
+    let state = opening_state(sales, first)?
+    let demand = [sales.units[i / SETTLED * sales.days + first + 1 + i % SETTLED] for i in 0..sales.series.len() * SETTLED]
+    let plain = plan_rule(sales, truth.starts(), order_days)?
+    clock.lap("plain rule")
+
+    // Every model forecasts every node.
+    let models = [calibre.forecast(truth, calibre.WindowAverage { window, min_samples: .Some(0) }, origins, HORIZON)? for window in WINDOWS]
+    clock.lap("window averages")
+    let plans: Vec<Plan<calibre.ProjectedOrderUpTo>> = [plan_library("averages", models, tree, truth, mut clock)?]
+
+    let known = calibre.Calendar.new(calendar.days.clone()).with_covariates(covariates_of(tree, sales.attributes, calendar, prices))
+    clock.lap("build the covariates")
+    let (trees, fitting) = forecast_trees(truth, move known, origins)?
+    clock.split("fit the trees", fitting, "build their features and predict")
+    models.push(move trees)
+    plans.push(plan_library("averages and trees", models, tree, truth, mut clock)?)
+
+    let results: Vec<Settled> = [settle(move plain, first, state, demand)?]
+    for plan in move plans { results.push(settle(move plan, first, state, demand)?) }
+    clock.lap("order and settle")
+    Study { series: sales.series.clone(), nodes: tree.count(), order_days: move order_days, stages: move clock.stages, silence: silence_of(sales, first + 1 + LEAD_TIME), results: move results }
+}
+
+/// Units of each day of series `s`.
+priv fn units_of(sales: Sales, s: u64) -> [f32] { sales.units.view_of()[s * sales.days..(s + 1) * sales.days] }
+
+/// Look for stockouts from the day `from` on: a week or more without a sale, in a series that sold at least a unit a day
+/// in the 4 weeks before.
+priv fn silence_of(sales: Sales, from: u64) -> Silence {
+    let days: u64 = 0
+    let missed: f64 = 0.0
+    let units: f64 = 0.0
+    for s in 0..sales.series.len() {
+        let sold = units_of(sales, s)
+        for x in sold[from..] { units += x.to_f64() }
+        let t = from
+        while t < sold.len() {
+            if sold[t] > 0.0 {
+                t += 1
+                continue
+            }
+            // The days `start..end` around `t` without a sale.
+            let start = t
+            while start > 0 && sold[start - 1] == 0.0 { start -= 1 }
+            let end = t
+            while end < sold.len() && sold[end] == 0.0 { end += 1 }
+            // A sum of units is exact, and a sum of their fractions can end just below 1.
+            let before: f64 = 0.0
+            for back in 1..=std.num.min(start, 4 * REVIEW) { before += sold[start - back].to_f64() }
+            let rate = before / (4 * REVIEW).to_f64()
+            if end >= start + REVIEW && rate >= 1.0 {
+                days += end - t
+                missed += rate * (end - t).to_f64()
+            }
+            t = end
+        }
+    }
+    Silence { days: days.to_f64() / (sales.series.len() * (sales.days - from)).to_f64(), units: missed / units }
+}
+
+/// M5 has no stock, so each series starts as if it had ordered its mean week each week: one week in stock, one that
+/// arrives the next day, and one a week later. The mean is that of the last 4 weeks.
+priv fn opening_state(sales: Sales, origin: u64) -> calibre.InventoryState fails { calibre.Invalid } {
+    let on_hand: Vec<f32> = []
+    let in_transit = Vec.filled<f32>(sales.series.len() * LEAD_TIME, 0.0)
+    for s in 0..sales.series.len() {
+        let sum: f64 = 0.0
+        for x in units_of(sales, s)[origin + 1 - 4 * REVIEW..=origin] { sum += x.to_f64() }
+        let week = std.f64.round_ties_even(sum / 4.0).to_f32()
+        on_hand.push(week)
+        for slot in 0..LEAD_TIME / REVIEW { in_transit[s * LEAD_TIME + slot * REVIEW] = week }
+    }
+    calibre.InventoryState.new(move on_hand, move in_transit)?
+}
+
+/// The rule of a planner: the mean week, times the weeks up to the arrival of the next order, plus a safety stock of
+/// `RULE_QUANTILE` deviations of a week times the root of these weeks. It orders up to that, less all it has and waits for.
+///
+/// It reads each series from its first sale on, at the day `starts[s]`.
+priv fn plan_rule(sales: Sales, starts: [u64], origins: [u64]) -> Plan<calibre.OrderUpTo> fails { calibre.Invalid } {
+    let ahead = (HORIZON / REVIEW).to_f64()
+    let count = sales.series.len()
+    // The stock to reach `[S, ORDERS]`, and the bounds that have it as their upper end.
+    let stock: Vec<f32> = []
+    let cells: Vec<f32> = []
+    for s in 0..count {
+        // The truth, the score, the threshold and the lower bound, which no order reads.
+        for _ in 0..4 * origins.len() { cells.push(std.f32.NAN) }
+        for origin in origins {
+            let seen = units_of(sales, s)[std.num.min(starts[s], origin + 1)..origin + 1]
+            let weeks: Vec<f64> = []
+            for w in 0..std.num.min(RULE_WEEKS, seen.len() / REVIEW) {
+                let sum: f64 = 0.0
+                for x in seen[seen.len() - (w + 1) * REVIEW..seen.len() - w * REVIEW] { sum += x.to_f64() }
+                weeks.push(sum)
+            }
+            let n = std.f64.max(weeks.len().to_f64(), 1.0)
+            let sum: f64 = 0.0
+            for x in weeks { sum += x }
+            let squares: f64 = 0.0
+            for x in weeks { squares += (x - sum / n) * (x - sum / n) }
+            let deviation = if weeks.len() > 1 { (squares / (n - 1.0)).sqrt() } else { 0.0 }
+            let reach = (ahead * sum / n + RULE_QUANTILE * deviation * ahead.sqrt()).to_f32()
+            stock.push(reach)
+            cells.push(reach)
+        }
+    }
+    let policy = calibre.OrderUpTo { lead_time: LEAD_TIME, review: REVIEW, round_orders: true }
+    let bounds = calibre.Bounds { cells: move cells, points: stock.clone(), censored: [], count, columns: 1, origins: origins.to_vec(), claim: calibre.Claim {} }
+    // An order reads a point only when its bound is not finite, and these all are.
+    let nodes = calibre.Forecasts.new(sales.series.clone(), move stock, 1, origins.to_vec())?
+    Plan { setup: "plain rule", policy: move policy, nodes: move nodes, bounds: move bounds, last_model: [] }
+}
+
+/// The library from the forecasts of every node to the bounds of the series.
+priv fn plan_library(setup: str, models: [calibre.Forecasts], tree: calibre.Hierarchy, truth: calibre.Panel, mut clock: Clock) -> Plan<calibre.ProjectedOrderUpTo> needs { std.tasks.Tasks } fails { calibre.Invalid } {
+    // Each level takes the best model of each step so far. An order covers a sum of days, so the mean matters: the squared error finds it.
+    let chosen = calibre.combine(models, calibre.BestPerStratum { loss: .Rmse }, truth, tree.level())?
+    // The trees have no forecast for a series before its first sale.
+    let mixed = calibre.Forecasts.new(chosen.series().to_vec(), [if x.is_nan() { 0.0 } else { x } for x in chosen.points()], HORIZON, chosen.origins().to_vec())?
+    let last_model = shares_of(mixed, models[models.len() - 1], tree.level())
+    clock.lap("$setup: choose")
+
+    // The forecast of each group is then the sum of the forecasts of its series.
+    let errors = calibre.one_step_errors(mixed, truth, mixed.origins()[0..CALIBRATION])?
+    let nodes = calibre.reconcile(mixed, calibre.MinTShrink { errors: move errors }, tree)?
+    clock.lap("$setup: reconcile")
+
+    // An upper bound on the demand of the week that each order covers.
+    let policy = calibre.ProjectedOrderUpTo { lead_time: LEAD_TIME, review: REVIEW, round_orders: true }
+    let bounds = calibre.replay(nodes, calibre.ConformalPid {}, truth, target: policy.target(), level: [COSTS.critical_ratio()?])?
+    clock.lap("$setup: bound")
+    Plan { setup: setup.clone(), policy: move policy, nodes: move nodes, bounds: move bounds, last_model: move last_model }
+}
+
+/// Share of the forecasts at the orders that are those of `model`, for each level. The nodes of a level share the choice, so
+/// its first node tells. `BestPerStratum` does not say what it chose.
+priv fn shares_of(mixed: calibre.Forecasts, model: calibre.Forecasts, level: [u32]) -> Vec<f64> {
+    let width = CALIBRATION + ORDERS
+    let out: Vec<f64> = []
+    for node in 0..level.len() {
+        if node > 0 && level[node] == level[node - 1] { continue }
+        let same: u64 = 0
+        for step in 0..HORIZON {
+            let row = (node * HORIZON + step) * width
+            for i in row + CALIBRATION..row + width { same += if mixed.points()[i] == model.points()[i] { 1 } else { 0 } }
+        }
+        out.push(same.to_f64() / (HORIZON * ORDERS).to_f64())
+    }
+    out
+}
+
+/// Days from the first order to the last day that an order covers.
+priv const SETTLED: u64 = LEAD_TIME + ORDERS * REVIEW
+
+/// A policy that orders on one day of each week, and 0 on the other days.
+priv struct Weekly<P> {
+    policy: P
+    nodes: calibre.Forecasts
+    bounds: calibre.Bounds
+    /// Day of the first order.
+    first: u64
+}
+
+impl<P: calibre.Policy> calibre.OrderStepper for Weekly<P> {
+    fn step(mut w: Self, t: u64, state: calibre.InventoryState) -> calibre.OrderResult fails { calibre.Invalid } {
+        let count = state.count()
+        if t % REVIEW != 0 { return calibre.OrderResult { orders: Vec.filled<f32>(count, 0.0), capped: Vec.filled<bool>(count, false) } }
+        w.policy.order(w.nodes, w.bounds, w.first + t, state)?
+    }
+
+    fn order_steps(w: Self) -> u64 { ORDERS * REVIEW }
+}
+
+/// Order each week on `plan` from the day `first` on, and settle each day after it.
+priv fn settle<P: calibre.Policy>(move plan: Plan<P>, first: u64, state: calibre.InventoryState, demand: [f32]) -> Settled fails { calibre.Invalid } {
+    let Plan { setup, policy, nodes, bounds, last_model } = move plan
+    // The days that the bound of an order covers, from 1 for the day after it.
+    let .Span { first: from, last: to, .. } = policy.target() else { fail calibre.Invalid { reason: "a weekly order needs a bound on a sum of days" } }
+    // Share of the bounds that hold, at the last `ORDERS` origins.
+    let before = bounds.origins.len() - ORDERS
+    let held: u64 = 0
+    for s in 0..state.count() {
+        let upper = bounds.of(s, .Upper)
+        for k in 0..ORDERS {
+            let sum: f64 = 0.0
+            for step in from..=to { sum += demand[s * SETTLED + k * REVIEW + step - 1].to_f64() }
+            held += if sum <= upper[before + k].to_f64() { 1 } else { 0 }
+        }
+    }
+    let orders = Weekly { policy: move policy, nodes: move nodes, bounds: move bounds, first }
+    let rollout = calibre.rollout(state, mut orders, demand, COSTS)?
+    Settled { setup: move setup, covered: held.to_f64() / (state.count() * ORDERS).to_f64(), last_model: move last_model, rollout: move rollout }
+}
+
+/// Each series starts at its first sale: before it, a zero says nothing of the demand.
+priv fn panel_of(sales: Sales) -> calibre.Panel fails { calibre.Invalid } {
+    let data = Vec.with_capacity<f32>(sales.units.len())
+    let starts: Vec<u64> = []
+    let indptr: Vec<u64> = [0]
+    for s in 0..sales.series.len() {
+        let row = units_of(sales, s)
+        // A series without a sale keeps its last day, which no origin sees.
+        let start = row.find_index({ x => x > 0.0 }) ?? sales.days - 1
+        data.append_copy(row[start..].to_vec())
+        starts.push(start)
+        indptr.push(data.len())
+    }
+    calibre.Panel.new(sales.series.clone(), sales.days, move data, move indptr, move starts)?
+}
+
+/// The covariates `[K, N, T]` of `python/m5_accuracy.py`: the price, the event, the food stamp days, then the attributes.
+///
+/// An aggregate has the mean price of the series on sale, and the share of its series in a state that pays that day.
+/// An order also reads the prices and the events of the days that it forecasts: a planner sets them ahead.
+priv fn covariates_of(tree: calibre.Hierarchy, attributes: [calibre.Attribute], c: Calendar, prices: [f32]) -> Vec<f32> needs { std.tasks.Tasks } {
+    let nodes = tree.count()
+    let days = c.days.len()
+    let weeks = c.weeks.len()
+    let codes = [codes_of(a.values) for a in attributes]
+    let values = Vec.filled<f32>((3 + codes.len()) * nodes * days, 0.0)
+    std.tasks.par_for_chunks_mut(mut values, days) { i, mut row =>
+        let members = tree.children(i % nodes)
+        match i / nodes {
+            0 => {
+                let price: Vec<f32> = [mean_price(prices, weeks, members, w) for w in 0..weeks]
+                for t in 0..days { row[t] = price[c.week[t]] }
+            }
+            1 => { let _ = std.slice.copy_from(mut row, c.events) }
+            2 => {
+                for state in 0..STATES.len() {
+                    let count: f32 = 0.0
+                    for s in members { count += if attributes[4].values[s.to_u64()] == STATES[state] { 1.0 } else { 0.0 } }
+                    for t in 0..days { row[t] += count * c.snap[state * days + t] }
+                }
+                for t in 0..days { row[t] /= members.len().to_f32() }
+            }
+            k => {
+                let code = codes[k - 3][members[0].to_u64()]
+                std.slice.fill(mut row, if members.all({ s => codes[k - 3][s.to_u64()] == code }) { code } else { MIXED })
+            }
+        }
+    }
+    values
+}
+
+/// Code of an attribute that the series of a node do not share.
+priv const MIXED: f32 = -1.0
+
+/// Position of each value among the sorted ones.
+priv fn codes_of(values: [str]) -> Vec<f32> {
+    let names = values.to_vec()
+    names.sort()
+    names.dedup()
+    [std.slice.partition_point(names, { x => x < value }).to_f32() for value in values]
+}
+
+priv fn mean_price(prices: [f32], weeks: u64, members: [u32], week: u64) -> f32 {
+    let sum: f64 = 0.0
+    let sold: f64 = 0.0
+    for s in members {
+        let price = prices[s.to_u64() * weeks + week]
+        if price > 0.0 {
+            sum += price.to_f64()
+            sold += 1.0
+        }
+    }
+    if sold > 0.0 { (sum / sold).to_f32() } else { 0.0 }
+}
+
+/// One model: boosted trees with a Tweedie loss, on every node, with the features of `python/m5_accuracy.py`.
+priv fn forecast_trees(truth: calibre.Panel, move known: calibre.Calendar, origins: [u64]) -> (calibre.Forecasts, f64) needs { std.tasks.Tasks } fails { calibre.Invalid } {
+    let booster = calibre.Booster {
+        loss: .Tweedie { power: 1.1 }, trees: TREES, rate: 0.3, leaves: 128, min_leaf: 100
+        row_share: 0.7, column_share: 0.7, l2: 0.1, seed: 1
+    }
+    let features = calibre.Features {
+        lags: [1, 7, 14, 28]
+        means: [.Rolling { lag: 1, window: 7 }, .Rolling { lag: 1, window: 28 }, .Rolling { lag: 7, window: 7 }, .Rolling { lag: 7, window: 28 }, .Rolling { lag: 28, window: 28 }]
+        dates: [.DayOfWeek, .Month, .Day]
+    }
+    let forecaster = calibre.GlobalForecaster { calendar: move known, features: move features, refit_every: REFIT_EVERY, fit_periods: .Some(FIT_DAYS), counts: true }
+    let fitting = std.sync.Atomic.new<u64>(0)
+    let found = forecaster.forecast_with<calibre.Boosted>(truth, origins, HORIZON, 1, { x, y => try timed_fit(booster, x, y, fitting) }, { trees, x => try trees.predict(x) })?
+    let .Some(trees) = found.try_pop() else { fail calibre.Invalid { reason: "the trees gave no forecast" } }
+    (move trees, fitting.load(.Relaxed).to_f64() / 1e9)
+}
+
+/// Fit, and add the time to `fitting`.
+priv fn timed_fit(booster: calibre.Booster, x: calibre.Table, y: [f32], fitting: std.sync.Atomic<u64>) -> Vec<calibre.Boosted> needs { std.tasks.Tasks } fails { calibre.Invalid } {
+    let start = std.perf.now_ns()
+    let trees = booster.fit(x, y)?
+    let _ = fitting.fetch_add(std.perf.now_ns() - start, .Relaxed)
+    [move trees]
+}

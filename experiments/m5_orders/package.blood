@@ -1,0 +1,7 @@
+/// All of M5, from the sales to the orders and their cost, on the Blood core.
+Package {
+    name: "m5_orders"
+    entry: "m5_orders.main"
+    caps: [.Fs, .Env, .Stdio, .Scheduler]
+    deps: [Dep { name: "calibre", caps: [] }]
+}

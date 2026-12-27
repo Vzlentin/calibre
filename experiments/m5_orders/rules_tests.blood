@@ -1,0 +1,137 @@
+namespace m5_orders
+
+priv const M5_FOLDER: str = "data/m5"
+
+/// 63 weeks. The first order is on the day at position 370, the last one of the week 52.
+priv const M5_DAYS: u64 = 441
+/// 2011-01-29, in days since 1970-01-01.
+priv const M5_FIRST_DAY: i64 = 15003
+
+/// The state of each series, in the order of the food stamp columns.
+priv const PAYING: [str; 3] = ["CA", "TX", "WI"]
+
+/// The state at position `s` pays every fourth day, and never on the same day as another. Nobody pays on the fourth one.
+priv fn pays(s: u64, day: u64) -> bool { day % 4 == s }
+
+/// Units of each series: a week sells only on its first day. The weeks that the rule must not read sell far less.
+priv fn units_on(day: u64) -> u64 {
+    if day % 7 != 0 { return 0 }
+    let week = day / 7
+    if week == 40 { return 100 }
+    if week < 40 || week > 52 { return 10 }
+    if week % 2 == 0 { 120 } else { 80 }
+}
+
+/// Write a file of `M5_FOLDER`.
+priv fn write_m5_file(name: str, header: str, rows: [str]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text(std.path.join(M5_FOLDER, name), "$header\n${std.text.join(rows.to_vec(), "\n")}\n")?
+}
+
+/// Write the three files of M5 for an item in the stores `CA_1`, `TX_1` and `WI_1`.
+///
+/// `last_state` is the state of the last series in the sales file. `stamp` is the cell of TX on its first day with food stamps.
+priv fn write_m5(last_state: str, stamp: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(M5_FOLDER)?
+    let states: Vec<str> = ["CA", "TX", last_state.clone()]
+    let sales: Vec<str> = []
+    let prices: Vec<str> = []
+    for s in 0..PAYING.len() {
+        let units = std.text.join(["${units_on(t)}" for t in 0..M5_DAYS], ",")
+        sales.push("\"FOODS_1_001\",\"FOODS_1\",\"FOODS\",\"${PAYING[s]}_1\",\"${states[s]}\",$units")
+        for week in 0..M5_DAYS / 7 { prices.push("\"${PAYING[s]}_1\",\"FOODS_1_001\",${11101 + week},2.5") }
+    }
+    let names = std.text.join(["\"d_${t + 1}\"" for t in 0..M5_DAYS], ",")
+    write_m5_file("sales_train_evaluation.csv", "\"item_id\",\"dept_id\",\"cat_id\",\"store_id\",\"state_id\",$names", sales)?
+    write_m5_file("sell_prices.csv", "\"store_id\",\"item_id\",\"wm_yr_wk\",\"sell_price\"", prices)?
+
+    let calendar: Vec<str> = []
+    for t in 0..M5_DAYS {
+        let date = std.time.civil_from_days(M5_FIRST_DAY + t.to_i64())
+        let cells: Vec<str> = [if pays(s, t) { "1" } else { "0" } for s in 0..PAYING.len()]
+        if t == 1 { cells[1] = stamp.clone() }
+        let weekday = std.time.weekday_long(std.time.weekday(date))
+        calendar.push("${std.time.format_date(date)},${11101 + t / 7},\"$weekday\",${t % 7 + 1},${date.month.to_u64()},${date.year},NA,NA,NA,NA,${std.text.join(cells, ",")}")
+    }
+    let columns = "\"date\",\"wm_yr_wk\",\"weekday\",\"wday\",\"month\",\"year\",\"event_name_1\",\"event_type_1\",\"event_name_2\",\"event_type_2\",\"snap_CA\",\"snap_TX\",\"snap_WI\""
+    write_m5_file("calendar.csv", columns, calendar)?
+}
+
+/// `run` failed, but not with `BadFile`.
+@derive(Copy)
+priv struct OtherFailure {}
+
+/// The file that `run` refuses, and why. `.None` when it takes them all.
+priv fn refused_file() -> Option<BadFile> needs { std.sys.Fs, std.tasks.Tasks } fails { OtherFailure } {
+    try {
+        let _ = run(M5_FOLDER)?
+        .None
+    } catch {
+        BadFile { path, reason } => .Some(BadFile { path, reason })
+        _ => fail OtherFailure {}
+    }
+}
+
+test "the first order of the plain rule reaches 3 mean weeks and the safety stock" {
+    // The order on the day 370 has seen 371 days, so 53 weeks. The rule reads the last 13, from the week 40 to the week 52:
+    // 100, then six of 80 and six of 120.
+    // mean          (100 + 6 x 80 + 6 x 120) / 13 = 100
+    // deviation     sqrt(12 x 20 x 20 / 12) = sqrt(4800 / 12) = 20
+    // safety stock  0.967421566 x 20 x sqrt(3) = 33.51
+    // to reach      3 x 100 + 33.51 = 333.51
+    // The last 4 weeks have a mean of 100. The series has that once on hand and twice in transit: 300.
+    // to order      333.51 - 300 = 33.51, so 34 whole units
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        write_m5("WI", "1")?
+        let study = run(M5_FOLDER)?
+        let .Some(i) = study.results.find_index({ one => one.setup == "plain rule" }) else { std.test.fail_msg("there is no plain rule"); return }
+        let r = study.results[i].rollout
+        assert r.count == 3
+        for s in 0..r.count { std.test.assert_eq("order of the series $s", r.orders[s * r.periods], 34.0) }
+    }
+}
+
+test "each series has the food stamp days of its own state, and the total has their share" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        write_m5("WI", "1")?
+        let series: Vec<str> = ["FOODS_1_001_${state}_1" for state in PAYING]
+        let attributes = [
+            calibre.Attribute { name: "item_id", values: ["FOODS_1_001", "FOODS_1_001", "FOODS_1_001"] }
+            calibre.Attribute { name: "dept_id", values: ["FOODS_1", "FOODS_1", "FOODS_1"] }
+            calibre.Attribute { name: "cat_id", values: ["FOODS", "FOODS", "FOODS"] }
+            calibre.Attribute { name: "store_id", values: ["CA_1", "TX_1", "WI_1"] }
+            calibre.Attribute { name: "state_id", values: ["CA", "TX", "WI"] }
+        ]
+        // An attribute here has one value for all the series, or one for each. So the only group is the total.
+        let tree = calibre.Hierarchy.from_attributes(series, attributes)?
+        assert tree.count() == 4
+        let calendar = read_calendar(M5_FOLDER, M5_DAYS)?
+        let prices = read_prices(M5_FOLDER, series, calendar.weeks)?
+        let values = covariates_of(tree, attributes, calendar, prices)
+        // `[K, N, T]`: the price, the event, the food stamps, then the five attributes.
+        assert values.len() == (3 + 5) * 4 * M5_DAYS
+        let stamps = values.view_of()[2 * 4 * M5_DAYS..3 * 4 * M5_DAYS]
+        for t in 0..M5_DAYS {
+            for s in 0..3u64 { std.test.assert_eq("series $s, day $t", stamps[s * M5_DAYS + t], if pays(s, t) { 1.0 } else { 0.0 }) }
+            std.test.assert_eq("total, day $t", stamps[3 * M5_DAYS + t], if t % 4 < 3 { 1.0 / 3.0 } else { 0.0 })
+        }
+    }
+}
+
+test "a state without a food stamp column is an error that names it" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        // The store stays `WI_1`, so only the state can put these letters in the reason.
+        write_m5("NY", "1")?
+        let .Some(bad) = refused_file()? else { std.test.fail_msg("it runs with the state NY"); return }
+        assert bad.reason.contains("NY")
+    }
+}
+
+test "a food stamp value that is not 0 or 1 is an error of the calendar" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        for stamp in ["2", ""] {
+            write_m5("WI", stamp)?
+            let .Some(bad) = refused_file()? else { std.test.fail_msg("it runs with the food stamp value '$stamp'"); return }
+            std.test.assert_eq("path", bad.path, std.path.join(M5_FOLDER, "calendar.csv"))
+        }
+    }
+}

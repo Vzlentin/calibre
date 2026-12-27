@@ -1,0 +1,21 @@
+namespace m5_orders
+
+/// `silence_of` for one series: 4 weeks with 2 units every other day and `last` on their last day, a week without a sale,
+/// then a day with 7 units.
+priv fn silence_after(last: f32) -> Silence {
+    let from = 4 * REVIEW
+    let values: Vec<f32> = [if t % 2 == 1 { 2.0 } else { 0.0 } for t in 0..from]
+    values[from - 1] = last
+    for _ in 0..REVIEW { values.push(0.0) }
+    values.push(7.0)
+    silence_of(Sales { series: ["a"], attributes: [], days: values.len(), units: move values }, from)
+}
+
+test "a week without a sale counts from exactly one unit a day on" {
+    let one = silence_after(2.0)
+    assert one.days == 7.0 / 8.0
+    assert one.units == 1.0
+    let less = silence_after(1.0)
+    assert less.days == 0.0
+    assert less.units == 0.0
+}

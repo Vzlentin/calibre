@@ -1,0 +1,181 @@
+namespace m5_orders
+
+/// The kinds of `event_type_1`. The code of a kind is its position, and 0 is a day without an event.
+priv const EVENTS: [str; 5] = ["NA", "Cultural", "National", "Religious", "Sporting"]
+
+/// The states, in the order of the food stamp columns. Each series is in one of them.
+priv const STATES: [str; 3] = ["CA", "TX", "WI"]
+
+/// The first columns of the sales file. A column for each day follows, from `d_1` on.
+priv const ATTRIBUTES: [str; 5] = ["item_id", "dept_id", "cat_id", "store_id", "state_id"]
+
+/// The header of the price file.
+priv const PRICE_COLUMNS: str = "store_id,item_id,wm_yr_wk,sell_price"
+
+/// A file that does not have the layout of M5.
+priv struct BadFile { path: str, reason: str }
+
+/// The units that each series sold.
+priv struct Sales {
+    /// The item, `_`, then the store.
+    series: Vec<str>
+    /// The columns of `ATTRIBUTES`.
+    attributes: Vec<calibre.Attribute>
+    /// Number of days `T`.
+    days: u64
+    /// `[S, T]`, 0 before the first sale too.
+    units: Vec<f32>
+}
+
+/// What the calendar says of the first `T` days.
+priv struct Calendar {
+    /// In days since 1970-01-01.
+    days: Vec<i64>
+    /// Code of the event of each day.
+    events: Vec<f32>
+    /// `[STATES, T]`: 1 on a day when the state pays food stamps.
+    snap: Vec<f32>
+    /// Position of the price week of each day.
+    week: Vec<u64>
+    /// Position of each `wm_yr_wk`.
+    weeks: Map<str, u64>
+}
+
+/// Text of a cell without its quotes.
+priv fn unquoted(cell: str) -> str { cell.replace("\"", "").trim() }
+
+/// The first `count` days of `calendar.csv`.
+priv fn read_calendar(folder: str, count: u64) -> Calendar needs { std.sys.Fs } fails { std.sys.IoError, BadFile } {
+    let path = std.path.join(folder, "calendar.csv")
+    let text = std.sys.Fs.read_text(path) catch {
+        std.Malformed { .. } => fail BadFile { path: path.clone(), reason: "the file is not UTF-8" }
+        _ => ?
+    }
+    let rows = [[unquoted(cell) for cell in line.split(",")] for line in text.lines() if !line.trim().is_empty()]
+    if rows.len() <= count { fail BadFile { path: move path, reason: "the calendar has fewer days than the sales" } }
+    let at: Vec<u64> = []
+    for name in ["date", "wm_yr_wk", "event_type_1", "snap_CA", "snap_TX", "snap_WI"] {
+        let .Some(c) = rows[0].find_index({ cell => cell == name }) else { fail BadFile { path: path.clone(), reason: "there is no column ${name}" } }
+        at.push(c)
+    }
+    let out = Calendar { days: [], events: [], snap: [], week: [], weeks: Map.new() }
+    for r in 1..=count {
+        let row = rows[r].view_of()
+        if row.len() != rows[0].len() { fail BadFile { path: path.clone(), reason: "line ${r + 1} has ${row.len()} cells" } }
+        let date = std.time.parse_date(row[at[0]]) catch {
+            std.Malformed { .. } => fail BadFile { path: path.clone(), reason: "line ${r + 1} has no date" }
+        }
+        let .Some(event) = EVENTS.find_index({ kind => kind == row[at[2]] }) else { fail BadFile { path: path.clone(), reason: "line ${r + 1} has an unknown event" } }
+        out.days.push(std.time.days_from_civil(date))
+        out.events.push(event.to_f32())
+        if !out.weeks.contains(row[at[1]]) { out.weeks.insert(row[at[1]].clone(), out.weeks.len()) }
+        out.week.push(out.weeks.len() - 1)
+    }
+    for state in 0..STATES.len() {
+        for r in 1..=count {
+            let value = rows[r][at[3 + state]].clone()
+            if value != "0" && value != "1" { fail BadFile { path: path.clone(), reason: "line ${r + 1} has the food stamp value '$value' for ${STATES[state]}: it must be 0 or 1" } }
+            out.snap.push(if value == "1" { 1.0 } else { 0.0 })
+        }
+    }
+    out
+}
+
+/// End of the cell that starts at `at`: the next comma or line end.
+priv fn cell_end(text: [u8], at: u64) -> u64 {
+    let i = at
+    while i < text.len() && text[i] != ',' && text[i] != '\n' && text[i] != '\r' { i += 1 }
+    i
+}
+
+/// Start of the line after the one that ends at `at`.
+priv fn next_line(text: [u8], at: u64) -> u64 {
+    let i = at
+    while i < text.len() && (text[i] == '\n' || text[i] == '\r') { i += 1 }
+    i
+}
+
+/// The whole number of a cell, `.None` when it holds anything else.
+priv fn count_in(cell: [u8]) -> Option<f32> {
+    let units: f64 = 0.0
+    for digit in cell {
+        if digit < '0' || digit > '9' { return .None }
+        units = units * 10.0 + (digit - '0').to_f64()
+    }
+    if cell.is_empty() { .None } else { .Some(units.to_f32()) }
+}
+
+/// Every series of `sales_train_evaluation.csv`.
+priv fn read_sales(folder: str) -> Sales needs { std.sys.Fs } fails { std.sys.IoError, BadFile } {
+    let path = std.path.join(folder, "sales_train_evaluation.csv")
+    let text = std.sys.Fs.read(path)?
+    let at: u64 = 0
+    while at < text.len() && text[at] != '\n' { at += 1 }
+    let columns = [unquoted(cell) for cell in cell_text(text[0..at]).split(",")]
+    let days = std.u64.saturating_sub(columns.len(), ATTRIBUTES.len())
+    let wanted = ATTRIBUTES.to_vec()
+    for t in 0..days { wanted.push("d_${t + 1}") }
+    if days == 0 || columns != wanted { fail BadFile { path: move path, reason: "the columns must be ${std.text.join(ATTRIBUTES.to_vec(), ",")}, then d_1, d_2 and so on" } }
+    let out = Sales { series: [], attributes: [calibre.Attribute { name: name.clone(), values: [] } for name in ATTRIBUTES], days, units: [] }
+    let line: u64 = 1
+    at = next_line(text, at)
+    while at < text.len() {
+        line += 1
+        for c in 0..columns.len() {
+            let end = cell_end(text, at)
+            // A comma follows every cell but the last one.
+            if (end < text.len() && text[end] == ',') != (c + 1 < columns.len()) { fail BadFile { path: move path, reason: "line $line does not have ${columns.len()} cells" } }
+            if c < ATTRIBUTES.len() {
+                out.attributes[c].values.push(unquoted(cell_text(text[at..end])))
+            } else {
+                let .Some(units) = count_in(text[at..end]) else { fail BadFile { path: move path, reason: "line $line has '${cell_text(text[at..end])}' in the column ${columns[c]}: it must be a count" } }
+                out.units.push(units)
+            }
+            at = if c + 1 < columns.len() { end + 1 } else { next_line(text, end) }
+        }
+        let row = out.series.len()
+        let state = out.attributes[4].values[row].clone()
+        if STATES.find_index({ name => name == state }).is_none() { fail BadFile { path: move path, reason: "line $line has the state '$state': it must be one of ${std.text.join(STATES.to_vec(), ", ")}" } }
+        out.series.push("${out.attributes[0].values[row]}_${out.attributes[3].values[row]}")
+    }
+    out
+}
+
+/// Prices `[S, weeks]` of `sell_prices.csv`, 0 in the weeks when a store does not sell the item. Each series needs a price.
+priv fn read_prices(folder: str, series: [str], weeks: Map<str, u64>) -> Vec<f32> needs { std.sys.Fs } fails { std.sys.IoError, BadFile } {
+    let path = std.path.join(folder, "sell_prices.csv")
+    let text = std.sys.Fs.read(path)?
+    let places: Map<str, u64> = Map.new()
+    for s in 0..series.len() { places.insert(series[s].clone(), s) }
+    let prices: Vec<f32> = Vec.filled<f32>(series.len() * weeks.len(), 0.0)
+    // The rows of a series follow each other, so its place is looked up once.
+    let last: Vec<u8> = []
+    let place: Option<u64> = .None
+    let at: u64 = 0
+    while at < text.len() && text[at] != '\n' { at += 1 }
+    if unquoted(cell_text(text[0..at])) != PRICE_COLUMNS { fail BadFile { path: move path, reason: "the columns must be ${PRICE_COLUMNS}" } }
+    at += 1
+    while at < text.len() {
+        let store = cell_end(text, at)
+        let item = cell_end(text, store + 1)
+        let week = cell_end(text, item + 1)
+        let end = cell_end(text, week + 1)
+        if end > text.len() || week >= text.len() || (end < text.len() && text[end] == ',') { fail BadFile { path: move path, reason: "a row needs a store, an item, a week and a price" } }
+        if !text[at..item].eq(last) {
+            last = text[at..item].to_vec()
+            place = places.lookup("${unquoted(cell_text(text[store + 1..item]))}_${unquoted(cell_text(text[at..store]))}")
+        }
+        if place is .Some(s) && weeks.lookup(cell_text(text[item + 1..week])) is .Some(w) {
+            let price = std.num.parse_f32(cell_text(text[week + 1..end])) ?? std.f32.NAN
+            if !price.is_finite() { fail BadFile { path: move path, reason: "a price of ${series[s]} is not a number" } }
+            prices[s * weeks.len() + w] = price
+        }
+        at = next_line(text, end)
+    }
+    for s in 0..series.len() {
+        if prices[s * weeks.len()..(s + 1) * weeks.len()].all({ x => x == 0.0 }) { fail BadFile { path: move path, reason: "there is no price for the series ${series[s]}" } }
+    }
+    prices
+}
+
+priv fn cell_text(cell: [u8]) -> str { std.text.from_utf8_slice(cell) ?? "" }
