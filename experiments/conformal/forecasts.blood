@@ -1,0 +1,37 @@
+namespace conformal
+
+/// Weeks between two fits of the trees.
+priv const REFIT_EVERY: u64 = 13
+
+/// Weeks of the simple model. A younger series averages what it has.
+priv const WINDOW: u64 = 13
+
+priv const DAYS_PER_WEEK: i64 = 7
+
+/// Fit both models on the series, and write the forecasts of every node: a group is the sum of its series.
+///
+/// Each file is `[N, HORIZON, O]`, without a value before the first sale of a node.
+priv fn fit(folder: str) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, calibre.Invalid } {
+    let study = read_study(folder)?
+    let average = calibre.forecast(study.series, calibre.WindowAverage { window: WINDOW, min_samples: .Some(1) }, study.origins, HORIZON)?
+    let trees = forecast_trees(study.series, study.days, study.origins)?
+    write_floats(folder, "average", calibre.reconcile(average, calibre.BottomUp {}, study.tree)?.points())?
+    write_floats(folder, "trees", calibre.reconcile(trees, calibre.BottomUp {}, study.tree)?.points())?
+    write_floats(folder, "truth", study.truth.values(0..study.truth.periods())?)?
+    write_floats(folder, "level", [level.to_f32() for level in study.tree.level()])?
+}
+
+/// The trees of `vn2/pipeline.blood`: a Tweedie loss, and the same features.
+priv fn forecast_trees(series: calibre.Panel, days: [i64], origins: [u64]) -> calibre.Forecasts needs { std.tasks.Tasks } fails { calibre.Invalid } {
+    let booster = calibre.Booster { loss: .Tweedie { power: 1.3 }, trees: 100, rate: 0.05, row_share: 0.8, column_share: 0.8 }
+    let features = calibre.Features {
+        lags: [1, 2, 3, 4, 8, 13, 52]
+        means: [.Rolling { lag: 1, window: 4 }, .Rolling { lag: 1, window: 13 }, .Expanding { lag: 1 }]
+        dates: [.Week, .Month]
+    }
+    // The calendar goes on after the sales, for the steps of the last origins.
+    let calendar = days.to_vec()
+    for _ in 0..HORIZON { calendar.push(calendar[calendar.len() - 1] + DAYS_PER_WEEK) }
+    let forecaster = calibre.GlobalForecaster { calendar: calibre.Calendar.new(move calendar), features: move features, refit_every: REFIT_EVERY, counts: true }
+    forecaster.forecast(series, booster, origins, HORIZON)?
+}

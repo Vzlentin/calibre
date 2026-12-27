@@ -1,0 +1,98 @@
+namespace conformal
+
+/// A method of the library. `replay` is generic over the method, and a list needs one type.
+priv enum Method {
+    Aci { with: calibre.Aci },
+    Bci { with: calibre.Bci },
+    ConformalPid { with: calibre.ConformalPid },
+    DtAci { with: calibre.DtAci },
+    EnbPi { with: calibre.EnbPi },
+    NexCp { with: calibre.NexCp },
+    OnlineRiskControl { with: calibre.OnlineRiskControl },
+    QuantileTracker { with: calibre.QuantileTracker },
+    RiskControl { with: calibre.RiskControl },
+    RollingSplit { with: calibre.RollingSplit },
+    Spci { with: calibre.Spci },
+}
+
+/// A method with its settings. The name is that of the method, then what differs from its default
+/// settings after a comma. The first entry of a method has the default ones.
+priv struct Entry {
+    name: str
+    method: Method
+    law: Option<calibre.Law> = .None
+    score: calibre.Score = .Signed
+    /// Columns of the target. The first one is the week of the order.
+    lookahead: u64 = 1
+}
+
+/// The method of the entry with this name.
+priv fn family_of(name: str) -> str { name.split(",")[0].clone() }
+
+/// Weeks of history, as in the Python calibre.
+priv const YEAR: u64 = 52
+
+/// Weeks that a Bellman plan covers.
+priv const LOOKAHEAD: u64 = 3
+
+/// Every method that `replay` takes. The defaults are those of the Python calibre. It has none for the
+/// window of EnbPI, the window and the lags of SPCI, the step of the quantile tracker and the grid of
+/// risk control: these are the choices of this experiment.
+priv fn entries(level: [u32]) -> Vec<Entry> {
+    [
+        // The threshold is too small for an `f32`, so it is 0 and the orders follow the forecast alone.
+        Entry { name: "Forecast alone", method: .QuantileTracker(calibre.QuantileTracker { lr: 1e-60 }) },
+        Entry { name: "Split", method: split(YEAR) },
+        Entry { name: "Split, 26 weeks", method: split(YEAR / 2) },
+        Entry { name: "Split, all weeks", method: split(std.u64.MAX) },
+        Entry { name: "NexCP", method: .NexCp(calibre.NexCp {}) },
+        Entry { name: "NexCP, rho 0.97", method: .NexCp(calibre.NexCp { rho: 0.97 }) },
+        Entry { name: "NexCP, rho 0.995", method: .NexCp(calibre.NexCp { rho: 0.995 }) },
+        Entry { name: "ACI", method: .Aci(calibre.Aci { window: YEAR }) },
+        Entry { name: "ACI, capped", method: .Aci(calibre.Aci { window: YEAR, cap: true }) },
+        Entry { name: "ACI, gamma 0.01", method: .Aci(calibre.Aci { gamma: 0.01, window: YEAR }) },
+        Entry { name: "DtACI", method: .DtAci(calibre.DtAci { window: YEAR }) },
+        Entry { name: "DtACI, capped", method: .DtAci(calibre.DtAci { window: YEAR, cap: true }) },
+        Entry { name: "PID", method: .ConformalPid(calibre.ConformalPid {}) },
+        Entry { name: "PID, ki 0.1", method: .ConformalPid(calibre.ConformalPid { ki: 0.1 }) },
+        Entry { name: "PID, ki 0", method: .ConformalPid(calibre.ConformalPid { ki: 0.0 }) },
+        Entry { name: "Quantile tracker", method: .QuantileTracker(calibre.QuantileTracker { lr: 1.0 }) },
+        Entry { name: "Quantile tracker, lr 0.2", method: .QuantileTracker(calibre.QuantileTracker { lr: 0.2 }) },
+        Entry { name: "Quantile tracker, lr 5", method: .QuantileTracker(calibre.QuantileTracker { lr: 5.0 }) },
+        Entry { name: "Risk control", method: .RiskControl(calibre.RiskControl { grid: calibre.Grid { upper: candidates() } }) },
+        Entry { name: "KM split", method: split(YEAR), law: .Some(calibre.Law {}) },
+        Entry { name: "KM split, pooled", method: split(YEAR), law: .Some(pooled(level)) },
+        Entry { name: "KM ACI", method: .Aci(calibre.Aci { window: YEAR }), law: .Some(calibre.Law {}) },
+        Entry { name: "KM ACI, gamma 0.01", method: .Aci(calibre.Aci { gamma: 0.01, window: YEAR }), law: .Some(calibre.Law {}) },
+        Entry { name: "Online risk", method: online_risk(.Exponential { rate: 1.0 }), law: .Some(calibre.Law {}) },
+        Entry { name: "Online risk, misses", method: online_risk(.Miss), law: .Some(calibre.Law {}) },
+        Entry { name: "Online risk, misses scaled", method: online_risk(.Miss), law: .Some(calibre.Law { scale: ROOT }) },
+        Entry { name: "Bellman", lookahead: LOOKAHEAD, method: bellman(0.5), law: .Some(calibre.Law { censoring: .AsObserved }) },
+        Entry { name: "Bellman, gamma 0.1", lookahead: LOOKAHEAD, method: bellman(0.1), law: .Some(calibre.Law { censoring: .AsObserved }) },
+        Entry { name: "EnbPI", score: .Asymmetric, method: .EnbPi(calibre.EnbPi { window: YEAR }) },
+        Entry { name: "EnbPI, 26 weeks", score: .Asymmetric, method: .EnbPi(calibre.EnbPi { window: YEAR / 2 }) },
+        Entry { name: "EnbPI, all weeks", score: .Asymmetric, method: .EnbPi(calibre.EnbPi { window: std.u64.MAX }) },
+        Entry { name: "Split interval", score: .Asymmetric, method: split(YEAR) },
+        Entry { name: "SPCI", score: .Asymmetric, method: .Spci(calibre.Spci { window: YEAR, lags: 4 }) },
+    ]
+}
+
+priv fn split(window: u64) -> Method { .RollingSplit(calibre.RollingSplit { window }) }
+
+priv fn online_risk(loss: calibre.Loss) -> Method { .OnlineRiskControl(calibre.OnlineRiskControl { loss, window: YEAR }) }
+
+priv fn bellman(gamma: f64) -> Method { .Bci(calibre.Bci { gamma, window: YEAR, lookahead: LOOKAHEAD }) }
+
+/// Scores in units of the root of the forecast.
+priv const ROOT: calibre.Scale = calibre.Scale.Forecast { power: 0.5, floor: 1.0 }
+
+/// The nodes of a level share their scores.
+priv fn pooled(level: [u32]) -> calibre.Law { calibre.Law { scale: ROOT, pool: .Some(calibre.Pool { groups: level.to_vec() }) } }
+
+/// Thresholds of risk control for a node of any size: quarters of a unit up to 5, then steps of 8%.
+/// No sale chooses them.
+priv fn candidates() -> Vec<f64> {
+    let out: Vec<f64> = [k.to_f64() / 4.0 for k in 0..=20]
+    while out[out.len() - 1] < 1e6 { out.push(out[out.len() - 1] * 1.08) }
+    out
+}

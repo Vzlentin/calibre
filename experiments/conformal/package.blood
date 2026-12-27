@@ -1,0 +1,7 @@
+/// Every conformal method of the core on the same forecasts, down to the cost of the orders.
+Package {
+    name: "conformal"
+    entry: "conformal.main"
+    caps: [.Fs, .Env, .Stdio, .Scheduler]
+    deps: [Dep { name: "calibre", caps: [] }]
+}

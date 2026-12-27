@@ -1,0 +1,35 @@
+namespace conformal
+
+priv const USAGE: str = "usage: conformal.main list | fit FOLDER | bounds FOLDER MODEL LEVEL OUT METHOD... | time FOLDER MODEL LEVEL METHOD..."
+
+/// Run a command. `.None` when the words do not follow `USAGE`.
+priv fn command(words: [str]) -> Option<str> needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, calibre.Invalid } {
+    let n = words.len()
+    if n == 1 && words[0] == "list" { return .Some(std.text.join([e.name.clone() for e in entries([])], "\n")) }
+    if n == 2 && words[0] == "fit" {
+        fit(words[1])?
+        return .Some("")
+    }
+    if n < 5 { return .None }
+    let level = std.num.parse_f64(words[3]) ?? return .None
+    if n > 5 && words[0] == "bounds" { return .Some(write_bounds(read_bench(words[1], words[2], level)?, words[4], words[5..])?) }
+    if words[0] == "time" { return .Some(time_replays(read_bench(words[1], words[2], level)?, words[4..])?) }
+    .None
+}
+
+/// The Blood side of `run.py`, which writes `FOLDER/study` and reads what this program writes.
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    provide { std.tasks.PoolTasks } {
+        try {
+            let .Some(text) = command(std.os.args())? else {
+                std.sys.Stdio.eprintln(USAGE)
+                return 2
+            }
+            std.sys.Stdio.write_out(text)?
+            0
+        } catch {
+            calibre.Invalid { reason } => { std.sys.Stdio.eprintln("conformal: ${reason}"); 1 }
+            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("conformal: ${path}: ${kind}"); 1 }
+        }
+    }
+}
