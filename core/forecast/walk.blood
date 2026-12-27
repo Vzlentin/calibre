@@ -1,0 +1,174 @@
+namespace calibre
+
+/// Most rows that walk down a tree in one call. An array of that length says 512, because Blood wants a literal there.
+priv const WALK_ROWS: u64 = 512
+
+/// Rows that take each step together, so that the processor works on one while it waits for the values of another.
+priv const WALK_LANES: u64 = 8
+
+/// A node as a walk reads it. A row goes left when its key plus `shift` is at most `last`, and right to the node after `left`.
+@derive(Copy)
+priv struct Step { last: u32, shift: u32, column: u32, left: u32 }
+
+/// A tree that many rows walk down together. A leaf leads to itself.
+priv struct Path {
+    steps: Vec<Step>
+    /// What each node adds to the score, 0 unless it is a leaf.
+    values: Vec<f64>
+}
+
+/// The key of a missing value. The shift of a node that sends it left wraps it to 0.
+priv const MISSING_KEY: u32 = std.u32.MAX
+
+/// A whole number in the order of the values.
+@inline(always)
+priv fn key_of_value(x: f32) -> u32 {
+    // 0.0 and -0.0 are equal, so they need the same key.
+    let bits = (x + 0.0).to_bits()
+    if x.is_nan() { MISSING_KEY } else if bits >> 31 == 1 { bits ^ MISSING_KEY } else { bits | 0x8000_0000 }
+}
+
+/// A whole number in the order of the codes, with the key of a missing value for `MISSING`.
+@inline(always)
+priv fn key_of_code(code: u8) -> u32 { code.to_u32() * 0x0101_0101 }
+
+/// The largest shifted key of a code that a split sends left.
+priv fn last_key(s: BinSplit) -> u32 { key_of_code(s.bin) + shift_of(s).to_u32() }
+
+/// The path of a grown tree. `key` gives the largest key that a split sends left.
+priv fn path_of(tree: [Branch], key: BinSplit -> u32) -> Path {
+    let steps: Vec<Step> = []
+    let values: Vec<f64> = []
+    let nodes: Vec<u64> = [0]
+    let i: u64 = 0
+    while i < nodes.len() {
+        let node = tree[nodes[i]]
+        if node.kept && node.best is .Some(cut) {
+            let shift = shift_of(cut.split).to_u32()
+            steps.push(Step { last: key(cut.split) + shift, shift, column: cut.split.column, left: nodes.len().to_u32() })
+            values.push(0.0)
+            nodes.push(node.left)
+            nodes.push(node.left + 1)
+        } else {
+            steps.push(leaf_step(i.to_u32()))
+            values.push(node.value)
+        }
+        i += 1
+    }
+    Path { steps: move steps, values: move values }
+}
+
+/// The smallest and the largest key of some rows in a column, after a shift.
+@derive(Copy)
+priv struct KeyRange { low: u32, high: u32 }
+
+/// The part of a tree that some rows can reach, from the `ranges` `[columns, shifts]` of their keys. A split that sends all of
+/// them to one side is left out.
+@overflow(wrap)
+priv fn prune(p: Path, ranges: [KeyRange], mut out: Path) {
+    out.steps.clear()
+    out.values.clear()
+    // Until its turn, a step only holds the number of its node in `p`.
+    out.steps.push(leaf_step(0))
+    let i: u64 = 0
+    while i < out.steps.len() {
+        let node = out.steps[i].left.to_u64()
+        let step = p.steps[node]
+        while step.left.to_u64() != node {
+            let range = ranges[step.column.to_u64() * 2 + step.shift.to_u64()]
+            if range.low <= step.last && range.high > step.last { break }
+            node = step.left.to_u64() + (if range.low > step.last { 1 } else { 0 })
+            step = p.steps[node]
+        }
+        out.values.push(p.values[node])
+        if step.left.to_u64() == node { out.steps[i] = leaf_step(i.to_u32()) } else {
+            out.steps[i] = Step { left: out.steps.len().to_u32(), ..step }
+            out.steps.push(leaf_step(step.left))
+            out.steps.push(leaf_step(step.left + 1))
+        }
+        i += 1
+    }
+}
+
+@inline(always)
+priv fn leaf_step(left: u32) -> Step { Step { last: MISSING_KEY, shift: 0, column: 0, left } }
+
+/// Where a walk reads the keys of its rows.
+priv trait Keys { fn key(k: Self, row: u64, column: u64) -> u32 }
+
+/// Keys `[columns, rows]` of the values of a table.
+@derive(Copy)
+priv struct ValueKeys { keys: [u32], rows: u64 }
+
+impl Keys for ValueKeys {
+    @inline(always)
+    @overflow(wrap)
+    fn key(k: Self, row: u64, column: u64) -> u32 { k.keys[column * k.rows + row] }
+}
+
+/// The codes `[.., columns]` of some rows of a block.
+@derive(Copy)
+priv struct CodeKeys { codes: [u8], rows: [u32], columns: u64 }
+
+impl Keys for CodeKeys {
+    @inline(always)
+    @overflow(wrap)
+    fn key(k: Self, row: u64, column: u64) -> u32 { key_of_code(k.codes[k.rows[row].to_u64() * k.columns + column]) }
+}
+
+/// The node after `at` for a row, or `at` itself when it is a leaf.
+@inline(always)
+@overflow(wrap)
+priv fn next_step<K: Keys>(steps: [Step], keys: K, row: u64, at: u32) -> u32 {
+    let step = steps[at.to_u64()]
+    step.left + (if keys.key(row, step.column.to_u64()) + step.shift > step.last { 1 } else { 0 })
+}
+
+/// Add to each score the value of the leaf that its row reaches. `ends` is scratch of the same length.
+priv fn add_leaves<K: Keys>(p: Path, keys: K, mut ends: [u32], mut scores: [f64]) requires ends.len() == scores.len() {
+    walk(p, keys, mut ends)
+    for i in 0..scores.len() { scores[i] += p.values[ends[i].to_u64()] }
+}
+
+/// The leaf that each row reaches.
+@overflow(wrap)
+priv fn walk<K: Keys>(p: Path, keys: K, mut ends: [u32]) {
+    let steps = p.steps.view_of()
+    let from: u64 = 0
+    while from + WALK_LANES <= ends.len() {
+        let at: [u32; 8] = [0; 8]
+        loop {
+            let moved: u32 = 0
+            for k in 0..WALK_LANES {
+                let next = next_step(steps, keys, from + k, at[k])
+                moved |= next ^ at[k]
+                at[k] = next
+            }
+            if moved == 0 { break }
+        }
+        for k in 0..WALK_LANES { ends[from + k] = at[k] }
+        from += WALK_LANES
+    }
+    for i in from..ends.len() {
+        let at: u32 = 0
+        loop {
+            let next = next_step(steps, keys, i, at)
+            if next == at { break }
+            at = next
+        }
+        ends[i] = at
+    }
+}
+
+/// Add the ranges of the keys of a column, without a shift and with it.
+@overflow(wrap)
+priv fn push_ranges(keys: [u32], mut out: Vec<KeyRange>) {
+    let same = KeyRange { low: MISSING_KEY, high: 0 }
+    let next = same
+    for key in keys {
+        same = KeyRange { low: std.num.min(same.low, key), high: std.num.max(same.high, key) }
+        next = KeyRange { low: std.num.min(next.low, key + 1), high: std.num.max(next.high, key + 1) }
+    }
+    out.push(same)
+    out.push(next)
+}

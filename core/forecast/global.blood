@@ -32,6 +32,13 @@ priv enum Trained<F> {
     Fitted { fits: Vec<F> },
 }
 
+/// What a pool gives to a fit, with the cases of `Trained` that need none.
+priv enum Lesson {
+    Zero,
+    Empty { longest: u64 },
+    Rows { x: TrainingRows, y: Vec<f32> },
+}
+
 priv struct TrainedPool<F> { rows: Vec<u64>, trained: Trained<F> }
 
 /// Models that `GlobalForecaster.fit_with` trained at one origin.
@@ -158,7 +165,9 @@ priv fn without_rows(reach: u64, longest: u64) -> Invalid {
 
 /// Forecasts of a `Booster`, with a new fit every `refit_every` origins. A forecast above float32 is refused.
 pub fn GlobalForecaster.forecast(g: GlobalForecaster, panel: Panel, booster: Booster, origins: [u64], horizon: u64) -> Forecasts needs { std.tasks.Tasks } fails { Invalid } {
-    g.run<Boosted>(panel, origins, horizon, 1, .Some(booster.loss), { x, y => try { [booster.fit(x, y)?] } }, { trees, x => try trees.predict(x) })?[0].clone()
+    let found = g.run<Boosted>(panel, origins, horizon, 1, .Some(booster.loss), { x, y => try { [fit_trees(booster, x, y)?] } }, { l, rows, trained, from, to, mut out => try g.place_trees(l, panel, rows, trained, from, to, mut out[0]) })?
+    let .Some(forecasts) = found.try_pop() else { fail Invalid { reason: "a booster gives one forecast" } }
+    move forecasts
 }
 
 /// Forecasts of `models` regressors that share one table per fit, for any regressor.
@@ -178,10 +187,35 @@ pub fn GlobalForecaster.forecast_with<F>(
     fit: (Table, [f32]) -> Result<Vec<F>, Invalid>,
     predict: (F, Table) -> Result<Vec<f32>, Invalid>,
 ) -> Vec<Forecasts> needs { std.tasks.Tasks } fails { Invalid } {
-    g.run<F>(panel, origins, horizon, models, .None, fit, predict)?
+    // The tables of the fits share their memory. Each one is large and the system takes back what is free later, so new ones add up.
+    let memory = std.sync.Mutex.new<Vec<f32>>([])
+    let found = try g.run<F>(panel, origins, horizon, models, .None, { x, y =>
+        let table = table_of(x, take_memory(memory), g.count_rows(panel, origins[origins.len() - 1]))
+        let fits = fit(table, y)
+        keep_memory(memory, move table)
+        fits
+    }, { l, rows, trained, from, to, mut out =>
+        try { for o in from..to { g.place(l, panel, rows, trained, o, mut out, predict)? } }
+    })
+    let _ = std.sync.Mutex.into_inner(move memory)
+    (move found)?
+}
+
+priv fn take_memory(memory: std.sync.Mutex<Vec<f32>>) -> Vec<f32> { memory.with { mut m => std.mem.take(mut m) } }
+
+priv fn keep_memory(memory: std.sync.Mutex<Vec<f32>>, move x: Table) { memory.with { mut m => m = move x.values } }
+
+/// The rows of a fit at `origin` on every series, with those that `drop_missing` leaves out.
+priv fn GlobalForecaster.count_rows(g: GlobalForecaster, p: Panel, origin: u64) -> u64 {
+    let rows: u64 = 0
+    for s in 0..p.count() { rows += length(last_of(g.seen(p, s, origin), g.fit_periods)) }
+    rows
 }
 
 /// `forecast_with`, where the regressors can have a `loss` of the library.
+///
+/// `fit` gets the rows of the fit and their targets. `place` gets the series that share a fit, and writes their forecasts from the
+/// origins number `from..to`.
 priv fn GlobalForecaster.run<F>(
     g: GlobalForecaster,
     panel: Panel,
@@ -189,9 +223,9 @@ priv fn GlobalForecaster.run<F>(
     horizon: u64,
     models: u64,
     loss: Option<Objective>,
-    fit: (Table, [f32]) -> Result<Vec<F>, Invalid>,
-    predict: (F, Table) -> Result<Vec<f32>, Invalid>,
-) -> Vec<Forecasts> needs { std.tasks.Tasks } fails { Invalid } {
+    fit: (TrainingRows, [f32]) -> Result<Vec<F>, Invalid>,
+    place: (Layout, [u64], Trained<F>, u64, u64, mut [Forecasts]) -> Result<(), Invalid>,
+) -> Vec<Forecasts> fails { Invalid } {
     g.check(panel)?
     g.check_counts(panel)?
     g.check_horizon(panel, origins, horizon)?
@@ -202,18 +236,28 @@ priv fn GlobalForecaster.run<F>(
     for rows in g.populations(panel.count()) {
         let trained: Option<Trained<F>> = .None
         let last: u64 = 0
+        // The origins from this one on have no forecast yet.
+        let from: u64 = 0
         for o in 0..origins.len() {
             let due = if g.pools.is_some() { o % g.refit_every == 0 } else { trained.is_none() || o - last >= g.refit_every }
-            if due {
-                let fresh = g.train(layout, panel, rows, origins[o], models, loss, fit)?
-                if fresh is .Some(t) {
-                    if t is .Empty { longest: values } { longest = std.num.max(longest, values) } else { learned = true }
-                    trained = move fresh
-                    last = o
+            if !due { continue }
+            if trained is .Some(t) { place(layout, rows, t, from, o, mut out)? }
+            from = o
+            let fresh: Trained<F> = match move g.lesson(layout, panel, rows, origins[o], loss)? {
+                .None => continue
+                .Some(.Zero) => .Zero
+                .Some(.Empty { longest: values }) => .Empty { longest: values }
+                .Some(.Rows { x, y }) => {
+                    let fits = fit(x, y)?
+                    check_fits(fits.len(), models, origins[o])?
+                    .Fitted { fits: move fits }
                 }
             }
-            if trained is .Some(t) { g.place(layout, panel, rows, t, o, mut out, predict)? }
+            if fresh is .Empty { longest: values } { longest = std.num.max(longest, values) } else { learned = true }
+            trained = .Some(move fresh)
+            last = o
         }
+        if trained is .Some(t) { place(layout, rows, t, from, origins.len(), mut out)? }
     }
     // Counts that are all 0 have a forecast without a row.
     if longest > 0 && !learned && out.view_of().all({ f => f.points.view_of().all({ x => x.is_nan() }) }) { fail without_rows(layout.reach, longest) }
@@ -230,10 +274,18 @@ pub fn GlobalForecaster.fit_with<F>(g: GlobalForecaster, panel: Panel, origin: u
     let learned = false
     let longest: u64 = 0
     for rows in move g.populations(panel.count()) {
-        if g.train(layout, panel, rows, origin, models, .None, fit)? is .Some(trained) {
-            if trained is .Empty { longest: values } { longest = std.num.max(longest, values) } else { learned = true }
-            pools.push(TrainedPool { rows: move rows, trained: move trained })
+        let trained: Trained<F> = match move g.lesson(layout, panel, rows, origin, .None)? {
+            .None => continue
+            .Some(.Zero) => .Zero
+            .Some(.Empty { longest: values }) => .Empty { longest: values }
+            .Some(.Rows { x, y }) => {
+                let fits = fit(table_of(x, [], x.count), y)?
+                check_fits(fits.len(), models, origin)?
+                .Fitted { fits: move fits }
+            }
         }
+        if trained is .Empty { longest: values } { longest = std.num.max(longest, values) } else { learned = true }
+        pools.push(TrainedPool { rows: move rows, trained: move trained })
     }
     if longest > 0 && !learned { fail without_rows(layout.reach, longest) }
     GlobalFit { series: panel.series.clone(), origin, models, features: g.features_in_words(panel.count()), scaled: g.features.scaled, pools: move pools }
@@ -279,17 +331,8 @@ priv fn all_zeros(p: Panel, spans: [Span]) -> bool {
     any
 }
 
-/// Train on the series of `rows`. None have a history: no value.
-priv fn GlobalForecaster.train<F>(
-    g: GlobalForecaster,
-    layout: Layout,
-    p: Panel,
-    rows: [u64],
-    origin: u64,
-    models: u64,
-    loss: Option<Objective>,
-    fit: (Table, [f32]) -> Result<Vec<F>, Invalid>,
-) -> Option<Trained<F>> needs { std.tasks.Tasks } fails { Invalid } {
+/// What the series of `rows` give to a fit. None have a history: no value.
+priv fn GlobalForecaster.lesson(g: GlobalForecaster, layout: Layout, p: Panel, rows: [u64], origin: u64, loss: Option<Objective>) -> Option<Lesson> from { g, layout, p } fails { Invalid } {
     let spans: Vec<Span> = []
     for s in rows {
         let w = last_of(g.seen(p, s, origin), g.fit_periods)
@@ -297,16 +340,18 @@ priv fn GlobalForecaster.train<F>(
     }
     if spans.is_empty() { return .None }
     if g.only_zeros(p, spans) { return .Some(.Zero) }
-    let (x, y) = training(g.features, layout, p, g.calendar, spans, if g.drop_missing { layout.reach } else { 0 })
-    if x.rows == 0 {
+    let (x, y) = training_rows(g.features, layout, p, g.calendar, move spans, if g.drop_missing { layout.reach } else { 0 })
+    if x.count == 0 {
         let longest: u64 = 0
-        for w in spans { longest = std.num.max(longest, length(w)) }
+        for w in x.spans { longest = std.num.max(longest, length(w)) }
         return .Some(.Empty { longest })
     }
-    if loss is .Some(known) { g.check_targets(known, y, p, spans, origin)? }
-    let fits = fit(x, y)?
-    if fits.len() != models { fail Invalid { reason: "fit returned ${fits.len()} models at the origin $origin and models is $models: return one for each" } }
-    .Some(.Fitted(move fits))
+    if loss is .Some(known) { g.check_targets(known, y, p, x.spans, origin)? }
+    .Some(.Rows { x: move x, y: move y })
+}
+
+priv fn check_fits(found: u64, models: u64, origin: u64) fails { Invalid } {
+    if found != models { fail Invalid { reason: "fit returned $found models at the origin $origin and models is $models: return one for each" } }
 }
 
 /// Write the forecasts of the series of `rows` at origin number `o`. A series that does not end at the origin has none.
@@ -342,11 +387,11 @@ priv fn GlobalForecaster.place<F>(
         let sums = recent.sums.clone()
         for h in 0..horizon {
             if h > 0 { advance_sums(recent, layout, h, mut sums) }
-            step_features(recent, layout, g.calendar, h, origin + h + 1, sums, mut x)
+            std.tasks.par_for_chunks_mut(mut x.values, n) { c, mut column => step_column(recent, layout, g.calendar, layout.columns[c], h, origin + h + 1, sums, mut column) }
             let y = predict(fits[m], x)?
             if y.len() != n { fail Invalid { reason: "predict returned ${y.len()} values at the origin $origin for a table of $n rows: return one per row" } }
             for i in 0..n {
-                recent.tail[i * recent.width + layout.reach + h] = y[i]
+                recent.tail[(layout.reach + h) * n + i] = y[i]
                 let s = recent.spans[i].s
                 let point = unscale(recent.scales[i], y[i])
                 if point.is_infinite() { fail too_large(p.series[s], origin, h + 1) }
@@ -354,4 +399,72 @@ priv fn GlobalForecaster.place<F>(
             }
         }
     }
+}
+
+/// Most series that forecast together, from one origin after another. A walk takes at most `WALK_ROWS`.
+priv const COMPANY: u64 = 256
+
+/// `place` for the trees of a `Booster`, at the origins number `from..to`. The forecasts of a series need no other series, so each
+/// task takes some of them through all the steps.
+priv fn GlobalForecaster.place_trees(g: GlobalForecaster, layout: Layout, p: Panel, rows: [u64], trained: Trained<Boosted>, from: u64, to: u64, mut out: Forecasts) needs { std.tasks.Tasks } fails { Invalid } {
+    if rows.is_empty() { return }
+    let (horizon, width, least) = (out.horizon, out.origins.len(), g.lookback ?? 1)
+    // At these origins every value is 0, and so is every forecast.
+    let zeros = [trained is .Zero || (g.counts && all_zeros(p, [g.seen(p, s, out.origins[o]) for s in rows])) for o in from..to]
+    if trained is .Empty && !zeros.any({ z => z }) { return }
+    let origins = out.origins.clone()
+    // The series lie apart when they are a pool, so a task takes a part of the forecasts with about `COMPANY` of them.
+    let first = rows[0]
+    let all = rows[rows.len() - 1] + 1 - first
+    let share = (all * COMPANY + rows.len() - 1) / rows.len()
+    let passed = std.sync.Atomic.new<bool>(false)
+    std.tasks.par_for_chunks_mut(mut out.points.slice_mut(first * horizon * width, (first + all) * horizon * width), share * horizon * width) { k, mut points =>
+        let start = first + k * share
+        let own = rows[std.slice.partition_point(rows, { s => s < start })..std.slice.partition_point(rows, { s => s < start + share })]
+        for part in 0..(own.len() + COMPANY - 1) / COMPANY {
+            let company = own[part * COMPANY..std.num.min((part + 1) * COMPANY, own.len())]
+            for o in from..to {
+                let origin = origins[o]
+                let spans = [last_of(w, g.lookback) for w in [g.seen(p, s, origin) for s in company] if length(w) >= least && p.starts[w.s] + w.to == origin + 1]
+                if spans.is_empty() { continue }
+                if zeros[o - from] {
+                    for w in spans { for h in 0..horizon { points[((w.s - start) * horizon + h) * width + o] = 0.0 } }
+                    continue
+                }
+                let .Fitted(fits) = trained else { continue }
+                let recent = recent_of(g.features, layout, p, move spans, horizon)
+                if place_company(fits[0], mut recent, layout, g.calendar, origin, horizon, start, width, o, mut points) { passed.store(true, .Relaxed) }
+            }
+        }
+    }
+    if !passed.load(.Relaxed) { return }
+    for o in from..to { for h in 0..horizon { for s in rows {
+        if out.points[(s * horizon + h) * width + o].is_infinite() { fail too_large(p.series[s], out.origins[o], h + 1) }
+    } } }
+}
+
+/// Forecast the spans of `recent` step by step, into the `points` `[series, H, O]` of the series from `start` on. True when a
+/// forecast is above float32.
+priv fn place_company(m: Boosted, mut recent: Recent, layout: Layout, calendar: Calendar, origin: u64, horizon: u64, start: u64, width: u64, o: u64, mut points: [f32]) -> bool {
+    let n = recent.spans.len()
+    let sums = recent.sums.clone()
+    let values = Vec.filled<f32>(n, 0.0)
+    let keys = Vec.with_capacity<u32>(n * layout.columns.len())
+    let passed = false
+    for h in 0..horizon {
+        if h > 0 { advance_sums(recent, layout, h, mut sums) }
+        keys.clear()
+        for c in layout.columns {
+            step_column(recent, layout, calendar, c, h, origin + h + 1, sums, mut values)
+            for v in values { keys.push(key_of_value(v)) }
+        }
+        fill_trees(m, keys, mut values)
+        for i in 0..n {
+            recent.tail[(layout.reach + h) * n + i] = values[i]
+            let point = unscale(recent.scales[i], values[i])
+            passed = passed || point.is_infinite()
+            points[((recent.spans[i].s - start) * horizon + h) * width + o] = point
+        }
+    }
+    passed
 }

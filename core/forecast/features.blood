@@ -187,66 +187,102 @@ priv fn Column.fill(c: Column, x: [f32], skip: u64, mut out: [f32]) {
     }
 }
 
-/// Feature table and targets of the rows of `spans`, without the first `skip` rows of each.
-priv fn training(f: Features, l: Layout, p: Panel, calendar: Calendar, spans: [Span], skip: u64) -> (Table, Vec<f32>) needs { std.tasks.Tasks } {
-    let data: Vec<f32> = []
+/// The rows that a fit learns from: one for each value of `spans`, without the first `skip` of each.
+priv struct TrainingRows {
+    layout: view Layout
+    panel: view Panel
+    calendar: view Calendar
+    spans: Vec<Span>
+    skip: u64
+    /// Number of rows.
+    count: u64
+    /// The first row of each span.
+    starts: Vec<u64>
+    /// Where the values of each span start in `scaled`.
+    places: Vec<u64>
+    /// The values of the spans when the features scale them, empty otherwise.
+    scaled: Vec<f32>
+}
+
+/// The rows of `spans`, and their targets.
+priv fn training_rows(f: Features, l: Layout, p: Panel, calendar: Calendar, move spans: Vec<Span>, skip: u64) -> (TrainingRows, Vec<f32>) from { l, p, calendar } {
     let y: Vec<f32> = []
-    let indptr: Vec<u64> = [0]
+    let starts: Vec<u64> = []
+    let places: Vec<u64> = []
+    let scaled: Vec<f32> = []
     for w in spans {
         let x = observed(w, p)
-        let scale = scale_of(f, x)
-        for i in 0..x.len() {
-            let v = scale.apply(x[i])
-            data.push(v)
-            if i >= skip { y.push(v) }
+        starts.push(y.len())
+        places.push(scaled.len())
+        if f.scaled {
+            let scale = Standard.of(x)
+            for v in x { scaled.push(scale.apply(v)) }
+            if x.len() > skip { for v in scaled.view_of()[scaled.len() - x.len() + skip..] { y.push(v) } }
+        } else if x.len() > skip {
+            y.append_copy(x[skip..].to_vec())
         }
-        indptr.push(data.len())
     }
-    let rows = y.len()
-    let periods = calendar.days.len()
-    let columns = l.columns.len()
-    let values = Vec.filled<f32>(rows * columns, 0.0)
-    if rows > 0 {
-        std.tasks.par_for_chunks_mut(mut values, rows) { c, mut out =>
-            let column = l.columns[c]
-            let at: u64 = 0
-            for i in 0..spans.len() {
-                let w = spans[i]
-                if length(w) <= skip { continue }
-                let n = length(w) - skip
-                let first = p.starts[w.s] + w.from + skip
+    (TrainingRows { layout: l, panel: p, calendar, spans: move spans, skip, count: y.len(), starts: move starts, places: move places, scaled: move scaled }, move y)
+}
+
+impl Columns for TrainingRows {
+    fn width(t: Self) -> u64 { t.layout.columns.len() }
+
+    fn height(t: Self) -> u64 { t.count }
+
+    fn read(t: Self, c: u64, first: u64, mut out: [f32]) -> () {
+        let column = t.layout.columns[c]
+        let periods = t.calendar.days.len()
+        let i = std.slice.partition_point(t.starts, { start => start <= first }) - 1
+        let at: u64 = 0
+        while at < out.len() {
+            let w = t.spans[i]
+            // Values of the span before the next row to write.
+            let before = t.skip + first + at - t.starts[i]
+            if before < length(w) {
+                let n = std.num.min(length(w) - before, out.len() - at)
+                let day = t.panel.starts[w.s] + w.from + before
                 match column {
-                    .Covariate { from } => { let _ = std.slice.copy_from(mut out[at..at + n], covariate_row(calendar, from, w.s)[first..first + n]) }
-                    .Date { at: d } => { let _ = std.slice.copy_from(mut out[at..at + n], l.dates.view_of()[d * periods + first..d * periods + first + n]) }
-                    .Lag { .. } | .Rolling { .. } | .Expanding { .. } => column.fill(data.view_of()[indptr[i]..indptr[i + 1]], skip, mut out[at..at + n])
+                    .Covariate { from } => { let _ = std.slice.copy_from(mut out[at..at + n], covariate_row(t.calendar, from, w.s)[day..day + n]) }
+                    .Date { at: d } => { let _ = std.slice.copy_from(mut out[at..at + n], t.layout.dates.view_of()[d * periods + day..d * periods + day + n]) }
+                    .Lag { .. } | .Rolling { .. } | .Expanding { .. } => {
+                        let x = if t.scaled.is_empty() { observed(w, t.panel) } else { t.scaled.view_of()[t.places[i]..t.places[i] + length(w)] }
+                        column.fill(x, before, mut out[at..at + n])
+                    }
                 }
                 at += n
             }
+            i += 1
         }
     }
-    (Table { values: move values, rows, columns }, move y)
+}
+
+/// The rows as a table, in `memory` when it is large enough. Otherwise the table makes room for `most` rows.
+priv fn table_of(t: TrainingRows, move memory: Vec<f32>, most: u64) -> Table needs { std.tasks.Tasks } {
+    let columns = t.width()
+    let values = if memory.len() >= t.count * columns { move memory } else { Vec.filled<f32>(std.num.max(t.count, most) * columns, 0.0) }
+    if t.count > 0 { std.tasks.par_for_chunks_mut(mut values.slice_mut(0, t.count * columns), t.count) { c, mut out => t.read(c, 0, mut out) } }
+    Table { values: move values, rows: t.count, columns }
 }
 
 /// The last targets of several series, to forecast one step after another.
 priv struct Recent {
     spans: Vec<Span>
     scales: Vec<Standard>
-    /// `[spans, reach + H]`: the last targets, then room for the forecasts. NaN is before the first target.
+    /// `[reach + H, spans]`: the last targets, then room for the forecasts. NaN is before the first target.
     tail: Vec<f32>
-    width: u64
     /// Sums of the expanding means at the first step, one mean after another, with a value per span.
     sums: Vec<f64>
 }
 
 priv fn recent_of(f: Features, l: Layout, p: Panel, move spans: Vec<Span>, horizon: u64) -> Recent {
-    let width = l.reach + horizon
     let n = spans.len()
-    let tail = Vec.filled<f32>(n * width, std.f32.NAN)
+    let tail = Vec.filled<f32>((l.reach + horizon) * n, std.f32.NAN)
     let scales = [scale_of(f, observed(w, p)) for w in spans]
     let sums: Vec<f64> = []
     for i in 0..n {
         let x = observed(last_of(spans[i], .Some(l.reach)), p)
-        for j in 0..x.len() { tail[i * width + l.reach - x.len() + j] = scales[i].apply(x[j]) }
+        for j in 0..x.len() { tail[(l.reach - x.len() + j) * n + i] = scales[i].apply(x[j]) }
     }
     for c in l.columns {
         let .Expanding { lag, .. } = c else { continue }
@@ -258,7 +294,13 @@ priv fn recent_of(f: Features, l: Layout, p: Panel, move spans: Vec<Span>, horiz
             sums.push(sum)
         }
     }
-    Recent { spans: move spans, scales: move scales, tail: move tail, width, sums: move sums }
+    Recent { spans: move spans, scales: move scales, tail: move tail, sums: move sums }
+}
+
+/// The targets `lag` periods before step `h`, one per span.
+priv fn targets_at(r: Recent, l: Layout, h: u64, lag: u64) -> [f32] {
+    let n = r.spans.len()
+    r.tail.view_of()[(l.reach + h - lag) * n..(l.reach + h - lag + 1) * n]
 }
 
 /// Move the expanding sums to step `h`, which is not the first.
@@ -266,27 +308,31 @@ priv fn advance_sums(r: Recent, l: Layout, h: u64, mut sums: [f64]) {
     let n = r.spans.len()
     for c in l.columns {
         let .Expanding { lag, at } = c else { continue }
-        for i in 0..n { sums[at * n + i] += r.tail[i * r.width + l.reach + h - lag].to_f64() }
+        let past = targets_at(r, l, h, lag)
+        for i in 0..n { sums[at * n + i] += past[i].to_f64() }
     }
 }
 
-/// Write the features of step `h`, at `period`, into `x`.
-priv fn step_features(r: Recent, l: Layout, calendar: Calendar, h: u64, period: u64, sums: [f64], mut x: Table) needs { std.tasks.Tasks } {
-    let n = r.spans.len()
-    std.tasks.par_for_chunks_mut(mut x.values, n) { c, mut out =>
-        match l.columns[c] {
-            .Covariate { from } => for i in 0..n { out[i] = covariate_row(calendar, from, r.spans[i].s)[period] }
-            .Date { at } => std.slice.fill(mut out, l.dates[at * calendar.days.len() + period])
-            .Lag { lag } => for i in 0..n { out[i] = r.tail[i * r.width + l.reach + h - lag] }
-            .Rolling { lag, window } => {
-                for i in 0..n {
-                    let end = i * r.width + l.reach + h - lag + 1
-                    let sum: f64 = 0.0
-                    for v in r.tail.view_of()[end - window..end] { sum += v.to_f64() }
-                    out[i] = (sum / window.to_f64()).to_f32()
-                }
-            }
-            .Expanding { lag, at } => for i in 0..n { out[i] = (sums[at * n + i] / ((length(r.spans[i]) + h + 1).to_f64() - lag.to_f64())).to_f32() }
+/// Write the column `c` of step `h`, at `period`, one value per span.
+priv fn step_column(r: Recent, l: Layout, calendar: Calendar, c: Column, h: u64, period: u64, sums: [f64], mut out: [f32]) {
+    let n = out.len()
+    match c {
+        .Covariate { from } => {
+            let days = calendar.days.len()
+            let known = calendar.covariates.view_of()[from..]
+            for i in 0..n { out[i] = known[r.spans[i].s * days + period] }
         }
+        .Date { at } => std.slice.fill(mut out, l.dates[at * calendar.days.len() + period])
+        .Lag { lag } => { let _ = std.slice.copy_from(mut out, targets_at(r, l, h, lag)) }
+        .Rolling { lag, window } => {
+            // The oldest value first, for each span.
+            let totals = Vec.filled<f64>(n, 0.0)
+            for back in 0..window {
+                let past = targets_at(r, l, h, lag + window - 1 - back)
+                for i in 0..n { totals[i] += past[i].to_f64() }
+            }
+            for i in 0..n { out[i] = (totals[i] / window.to_f64()).to_f32() }
+        }
+        .Expanding { lag, at } => for i in 0..n { out[i] = (sums[at * n + i] / ((length(r.spans[i]) + h + 1).to_f64() - lag.to_f64())).to_f32() }
     }
 }

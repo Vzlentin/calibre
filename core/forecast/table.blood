@@ -2,7 +2,7 @@ namespace calibre
 
 /// What a regressor reads: a row per target, and a column per feature. NaN is a missing value.
 pub struct Table {
-    /// One column after another.
+    /// One column after another. It can have more room than the columns need.
     priv values: Vec<f32>
     priv rows: u64
     priv columns: u64
@@ -17,6 +17,24 @@ pub fn Table.from_rows(values: [f32], columns: u64) -> Table fails { Invalid } {
         for r in 0..rows { turned.push(values[r * columns + c]) }
     }
     Table { values: move turned, rows, columns }
+}
+
+/// Where a fit reads the columns of its rows.
+priv trait Columns {
+    fn width(x: Self) -> u64
+
+    fn height(x: Self) -> u64
+
+    /// Write the values of the column `c` from the row `first` on.
+    fn read(x: Self, c: u64, first: u64, mut out: [f32]) -> ()
+}
+
+impl Columns for Table {
+    fn width(x: Self) -> u64 { x.columns }
+
+    fn height(x: Self) -> u64 { x.rows }
+
+    fn read(x: Self, c: u64, first: u64, mut out: [f32]) -> () { let _ = std.slice.copy_from(mut out, x.column(c)[first..first + out.len()]) }
 }
 
 /// Number of rows.

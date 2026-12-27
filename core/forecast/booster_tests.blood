@@ -34,6 +34,36 @@ test "leaves, depth, min_leaf and l2 limit a tree" {
     }
 }
 
+test "a leaf holds the mean of its rows, also with more rows than a block" {
+    provide { std.tasks.PoolTasks } {
+        // An attribute that changes every 500 rows, a value that misses in some rows, and one that says nothing.
+        let random = std.rand.seeded(11)
+        let x: Vec<f32> = []
+        let y: Vec<f32> = []
+        for r in 0..70000u64 {
+            let (group, v) = (r / 500 % 7, random.below(50))
+            x.append_move([group.to_f32(), if v < 5 { std.f32.NAN } else { v.to_f32() }, random.unit_f32()])
+            y.push((3 * group + (if v > 20 { 10 } else { v }) + random.below(3)).to_f32())
+        }
+        let table = Table.from_rows(x, 3)?
+        let p = Booster { trees: 1, rate: 1.0, leaves: 40, min_leaf: 50 }.fit(table, y)?.predict(table)?
+        let leaves: Map<u32, (f64, f64)> = Map.new()
+        for r in 0..y.len() {
+            let (sum, count) = leaves.lookup(p[r].to_bits()) ?? (0.0, 0.0)
+            leaves.insert(p[r].to_bits(), (sum + y[r].to_f64(), count + 1.0))
+        }
+        assert leaves.len() == 40
+        let squares: f64 = 0.0
+        for r in 0..y.len() {
+            let (sum, count) = leaves.lookup(p[r].to_bits()) ?? (0.0, 0.0)
+            assert count >= 50.0 && std.f64.abs(sum / count - p[r].to_f64()) < 0.00001
+            squares += (y[r].to_f64() - p[r].to_f64()) * (y[r].to_f64() - p[r].to_f64())
+        }
+        // The noise alone leaves 0.7. Without the attribute, more than 20 are left.
+        assert squares / 70000.0 < 2.0
+    }
+}
+
 test "a leaf of the quantile loss holds the quantile of its rows" {
     provide { std.tasks.PoolTasks } {
         let b = Booster { loss: .Quantile { level: 0.75 }, leaves: 2, min_leaf: 5, ..stump() }
@@ -48,6 +78,17 @@ test "the Poisson and the Tweedie loss predict the mean of a constant target" {
             let got = learned(Booster { loss, trees: 5, ..stump() }, [1.0, 2.0, 3.0], [4.0, 4.0, 4.0], [1.0, 7.0])?
             for v in got { assert std.f32.abs(v - 4.0) < 0.00001 }
         }
+    }
+}
+
+test "exp_each gives the bits of std.f64.exp" {
+    let random = std.rand.seeded(7)
+    for reach in [1.0f64, 40.0, 699.0, 800.0] {
+        let xs = [(random.unit() * 2.0 - 1.0) * reach for _ in 0..1000u64]
+        xs.append_move([0.0f64, -0.0, reach, -reach])
+        let ys = xs.clone()
+        exp_each(mut ys)
+        for i in 0..xs.len() { assert ys[i].to_bits() == xs[i].exp().to_bits() }
     }
 }
 

@@ -27,21 +27,65 @@ priv fn loss_name(loss: Objective) -> str {
 /// Poisson curvature is taken this much higher on the log scale, to keep steps small. The value is that of LightGBM and XGBoost.
 priv const POISSON_MARGIN: f64 = 0.7
 
-/// The slope of the loss of a row at `score`.
-@inline
-priv fn slope_of(loss: Objective, y: f64, score: f64) -> Slope {
+/// The slopes of the loss of some rows at their scores. It uses `scores` as scratch.
+priv fn slopes_of(loss: Objective, y: [f32], mut scores: [f64], mut slopes: [Slope]) requires y.len() == scores.len() && y.len() == slopes.len() {
     match loss {
-        .Squared => Slope { pull: (score - y).to_f32(), curve: 1.0 }
+        .Squared => for i in 0..y.len() { slopes[i] = Slope { pull: (scores[i] - y[i].to_f64()).to_f32(), curve: 1.0 } }
         .Poisson => {
-            let mean = score.exp()
-            Slope { pull: (mean - y).to_f32(), curve: (score + POISSON_MARGIN).exp().to_f32() }
+            let raised = [score + POISSON_MARGIN for score in scores]
+            exp_each(mut scores)
+            exp_each(mut raised)
+            for i in 0..y.len() { slopes[i] = Slope { pull: (scores[i] - y[i].to_f64()).to_f32(), curve: raised[i].to_f32() } }
         }
         .Tweedie { power } => {
-            let a = y * ((1.0 - power) * score).exp()
-            let b = ((2.0 - power) * score).exp()
-            Slope { pull: (b - a).to_f32(), curve: ((2.0 - power) * b - (1.0 - power) * a).to_f32() }
+            let falling = [(1.0 - power) * score for score in scores]
+            for score in mut scores { score = (2.0 - power) * score }
+            exp_each(mut falling)
+            exp_each(mut scores)
+            for i in 0..y.len() {
+                let a = y[i].to_f64() * falling[i]
+                let b = scores[i]
+                slopes[i] = Slope { pull: (b - a).to_f32(), curve: ((2.0 - power) * b - (1.0 - power) * a).to_f32() }
+            }
         }
-        .Quantile { level } => Slope { pull: (if score >= y { 1.0 - level } else { -level }).to_f32(), curve: 1.0 }
+        .Quantile { level } => for i in 0..y.len() {
+            slopes[i] = Slope { pull: (if scores[i] >= y[i].to_f64() { 1.0 - level } else { -level }).to_f32(), curve: 1.0 }
+        }
+    }
+}
+
+/// What ln 2 has below 0.693147175014019, which has few enough bits for an exact product with an exponent.
+priv const LN2_REST: f64 = 0.000000005545926273775592 + 0.000000000000000023190468138462996
+
+/// `std.f64.exp` of each value, bit by bit.
+///
+/// It is the same formula without the branches for the largest and the smallest exponents, so the compiler can take several
+/// values at once.
+@overflow(wrap)
+priv fn exp_each(mut xs: [f64]) {
+    let far: u64 = 0
+    for x in xs { far += if std.f64.abs(x) < 700.0 { 0 } else { 1 } }
+    if far > 0 {
+        for x in mut xs { x = x.exp() }
+        return
+    }
+    for x in mut xs {
+        // `x` is `k` times ln 2 and a rest `w - t`. The lowest bits of `z` hold `k`.
+        let z = x * 1.4426950408889634 + 6755399441055744.0
+        let k = z - 6755399441055744.0
+        let w = x - k * 0.693147175014019
+        let t = k * LN2_REST
+        let r = w - t
+        let r2 = r * r
+        let r4 = r2 * r2
+        let a = 0.5 + r * 0.16666666666666669
+        let b = 0.041666666666666664 + r * 0.008333333333330063
+        let c = 0.0013888888888886554 + r * 0.00019841269863048088
+        let d = 0.00002480158731714055 + r * 0.000002755726846858861
+        let e = 0.0000002755728297568536 + r * 0.000000025100381408718377
+        let series = r2 * (a + r2 * b) + r4 * (r2 * (c + r2 * d) + r4 * r2 * (e + r2 * 0.000000002091123371180266))
+        let s = 1.0 + w
+        x = (s + (((1.0 - s) + w) + (series - t))) * std.f64.from_bits((z.to_bits() + 1023) << 52)
     }
 }
 
