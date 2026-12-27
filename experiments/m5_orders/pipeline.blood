@@ -26,9 +26,6 @@ priv const REFIT_EVERY: u64 = 26
 priv const TREES: u64 = 50
 priv const FIT_DAYS: u64 = 400
 
-/// The ten aggregate levels of M5, as positions in item, dept, cat, store, state.
-priv fn levels() -> Vec<Vec<u64>> { [[4], [3], [2], [1], [4, 2], [4, 1], [3, 2], [3, 1], [0], [0, 4]] }
-
 /// The policy of the library: each order covers one week.
 priv fn weekly_policy() -> calibre.ProjectedOrderUpTo { calibre.ProjectedOrderUpTo { lead_time: LEAD_TIME, review: REVIEW, round_orders: true } }
 
@@ -55,7 +52,7 @@ priv fn run(folder: str) -> Study needs { std.sys.Fs, std.tasks.Tasks } fails { 
     clock.lap("read the files")
 
     // The series from their first sale on, and the sums of each level.
-    let tree = calibre.Hierarchy.from_attributes(sales.series, sales.attributes, levels: levels(), total: true)?
+    let tree = calibre.Hierarchy.from_attributes(sales.series, sales.attributes, levels: m5.levels(), total: true)?
     let truth = tree.aggregate(panel_of(sales)?)?
     clock.lap("sum the levels")
 

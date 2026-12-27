@@ -11,20 +11,11 @@ pub enum Objective {
     Quantile { level: f64 },
 }
 
-/// True for a loss whose scores are logarithms.
-priv fn is_log(loss: Objective) -> bool { loss is .Poisson | .Tweedie { .. } }
+/// First and second derivative of the loss of a row by its score.
+@derive(Copy)
+priv struct Slope { pull: f32, curve: f32 }
 
-/// The name of a loss, as the user writes it.
-priv fn loss_name(loss: Objective) -> str {
-    match loss {
-        .Squared => "Squared"
-        .Poisson => "Poisson"
-        .Tweedie { .. } => "Tweedie"
-        .Quantile { .. } => "Quantile"
-    }
-}
-
-/// Poisson curvature is taken this much higher on the log scale, to keep steps small. The value is that of LightGBM and XGBoost.
+/// Poisson curvature is taken this much higher on the log scale, to keep steps small. It is `poisson_max_delta_step` of LightGBM.
 priv const POISSON_MARGIN: f64 = 0.7
 
 /// The slopes of the loss of some rows at their scores. It uses `scores` as scratch.
@@ -103,4 +94,18 @@ priv fn start_of(loss: Objective, y: [f32]) -> f64 {
             quantile(values, level)
         }
     }
+}
+
+/// What a leaf adds to the scores, from the sums `(pull, curve)` of its slopes: a Newton step, times `rate`.
+///
+/// With the Poisson loss, that step grows with the mean target over the mean forecast, and the best step with the logarithm of it.
+/// So a leaf with targets hundreds of times its forecast would pass its mean by many powers of ten. It stops at the best step.
+priv fn step_of(loss: Objective, slopes: (f64, f64), l2: f64, rate: f64) -> f64 {
+    let (pull, curve) = slopes
+    let step = -pull / (curve + l2) * rate
+    if !(loss is .Poisson) { return step }
+    // The curvature is that of a mean forecast that is `e^POISSON_MARGIN` times as high.
+    // Without a target above 0, the best step is infinite, and rounding may put the mean just below 0.
+    let best = std.f64.max(1.0 - POISSON_MARGIN.exp() * pull / curve, 0.0).ln()
+    if std.f64.abs(step) < std.f64.abs(best) { step } else { best }
 }

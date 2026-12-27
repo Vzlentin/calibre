@@ -92,21 +92,10 @@ priv fn study_of(move design: Design, move units: Vec<f32>, move codes: Vec<u32>
 
 /// The sales that `run.py` wrote in `folder`.
 priv fn read_study(folder: str, move design: Design) -> Study needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, calibre.Invalid } {
-    study_of(move design, read_floats(folder, "units")?, read_counts(folder, "codes")?)?
-}
-
-priv fn read_floats(folder: str, name: str) -> Vec<f32> needs { std.sys.Fs } fails { std.sys.IoError } {
-    let bytes = std.sys.Fs.read(std.path.join(folder, name))?
-    [std.f32.from_bits(std.bytes.load_u32_le(bytes, 4 * i)) for i in 0..bytes.len() / 4]
+    study_of(move design, cases.read_reals(std.path.join(folder, "units"))?, read_counts(folder, "codes")?)?
 }
 
 priv fn read_counts(folder: str, name: str) -> Vec<u32> needs { std.sys.Fs } fails { std.sys.IoError } {
     let bytes = std.sys.Fs.read(std.path.join(folder, name))?
     [std.bytes.load_u32_le(bytes, 4 * i) for i in 0..bytes.len() / 4]
-}
-
-priv fn write_floats(folder: str, name: str, values: [f32]) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let bytes = std.bytes.Bytes.with_capacity(4 * values.len())
-    for x in values { bytes.push_u32_le(x.to_bits()) }
-    std.sys.Fs.write(std.path.join(folder, name), std.bytes.Bytes.into_vec(move bytes))?
 }

@@ -1,0 +1,161 @@
+// The rows that a forecast reads, one step after the other: the forecast of a step is a past target of the next ones.
+namespace calibre
+
+/// The rows of one step of a forecast from `origin`, one for each of several series.
+priv struct StepRows {
+    layout: view Layout
+    origin: u64
+    /// Number of the step, from 0.
+    step: u64
+    spans: Vec<Span>
+    scales: Vec<Standard>
+    /// `[reach + H, spans]`: the last targets, then room for the forecasts. NaN is before the first target.
+    tail: Vec<f32>
+    /// Sums of the expanding means at the step, one mean after another, with a value per span.
+    sums: Vec<f64>
+}
+
+/// The rows of the first step after the `spans`.
+priv fn step_rows(l: Layout, spans: [Span], origin: u64, horizon: u64) -> StepRows from { l } {
+    let n = spans.len()
+    let scales = [scale_of(l, observed(w, l.panel)) for w in spans]
+    let tail = Vec.filled<f32>((l.reach + horizon) * n, std.f32.NAN)
+    for i in 0..n {
+        let x = observed(last_of(spans[i], .Some(l.reach)), l.panel)
+        for j in 0..x.len() { tail[(l.reach - x.len() + j) * n + i] = scale(scales[i], x[j]) }
+    }
+    let sums: Vec<f64> = []
+    for c in l.columns {
+        let .Expanding { lag, .. } = c else { continue }
+        for i in 0..n {
+            let x = observed(spans[i], l.panel)
+            // As in coreforecast, a mean without a value on the history stays without one over the horizon.
+            let sum = if x.len() > lag { 0.0 } else { std.f64.NAN }
+            if x.len() > lag { for v in x[0..x.len() - lag + 1] { sum += scale(scales[i], v).to_f64() } }
+            sums.push(sum)
+        }
+    }
+    StepRows { layout: l, origin, step: 0, spans: spans.to_vec(), scales: move scales, tail: move tail, sums: move sums }
+}
+
+/// The targets `lag` periods before the step, one per span.
+priv fn StepRows.targets(r: StepRows, lag: u64) -> [f32] {
+    let first = (r.layout.reach + r.step - lag) * r.spans.len()
+    r.tail.view_of()[first..first + r.spans.len()]
+}
+
+/// Take the forecasts of the step as targets, and go to the next one.
+priv fn StepRows.advance(mut r: StepRows, y: [f32]) {
+    let n = r.spans.len()
+    let next = r.layout.reach + r.step + 1
+    let _ = std.slice.copy_from(mut r.tail.slice_mut((next - 1) * n, next * n), y)
+    r.step += 1
+    for k in 0..r.layout.columns.len() {
+        let .Expanding { lag, at } = r.layout.columns[k] else { continue }
+        let past = (next - lag) * n
+        for i in 0..n { r.sums[at * n + i] += r.tail[past + i].to_f64() }
+    }
+}
+
+impl Columns for StepRows {
+    fn width(r: Self) -> u64 { r.layout.columns.len() }
+
+    fn height(r: Self) -> u64 { r.spans.len() }
+
+    fn read(r: Self, c: u64, first: u64, mut out: [f32]) -> () {
+        let l = r.layout
+        let n = out.len()
+        let spans = r.spans.view_of()[first..first + n]
+        let period = r.origin + r.step + 1
+        match l.columns[c] {
+            .Covariate { at } => {
+                let (values, node_step) = (l.calendar.known[at].values.view_of(), l.calendar.known[at].node_step)
+                let from = period * l.calendar.known[at].period_step
+                for i in 0..n { out[i] = values[spans[i].s * node_step + from] }
+            }
+            .Date { at } => std.slice.fill(mut out, dates_from(l, at, period)[0])
+            .Lag { lag } => { let _ = std.slice.copy_from(mut out, r.targets(lag)[first..first + n]) }
+            .Rolling { lag, window } => {
+                // The oldest value first, for each span.
+                let totals = Vec.filled<f64>(n, 0.0)
+                for back in 0..window {
+                    let past = r.targets(lag + window - 1 - back)[first..first + n]
+                    for i in 0..n { totals[i] += past[i].to_f64() }
+                }
+                for i in 0..n { out[i] = (totals[i] / window.to_f64()).to_f32() }
+            }
+            .Expanding { lag, at } => {
+                let sums = r.sums.view_of()[at * r.spans.len() + first..]
+                for i in 0..n { out[i] = (sums[i] / ((length(spans[i]) + r.step + 1).to_f64() - lag.to_f64())).to_f32() }
+            }
+        }
+    }
+}
+
+/// Forecasts `[spans, H]` after `origin`. `predict` gives one for each row of a step. An infinite one ends them, and the later steps then
+/// have none.
+priv fn forecast_steps(l: Layout, spans: [Span], origin: u64, horizon: u64, predict: StepRows -> Vec<f32> fails E) -> Vec<f32> fails E {
+    let points = Vec.filled<f32>(spans.len() * horizon, std.f32.NAN)
+    let rows = step_rows(l, spans, origin, horizon)
+    for h in 0..horizon {
+        let y = predict(rows)?
+        let infinite = false
+        for i in 0..y.len() {
+            let point = unscale(rows.scales[i], y[i])
+            points[i * horizon + h] = point
+            infinite = infinite || point.is_infinite()
+        }
+        if infinite { break }
+        rows.advance(y)
+    }
+    points
+}
+
+/// Most series that a task forecasts together.
+priv const COMPANY: u64 = 256
+
+/// `forecast_steps` for trees. They need no other series for the forecasts of one, so each task takes some series through all the steps.
+priv fn forecast_companies(l: Layout, trees: Boosted, spans: [Span], origin: u64, horizon: u64) -> Vec<f32> needs { std.tasks.Tasks } fails { Invalid } {
+    let firsts = [k * COMPANY for k in 0..(spans.len() + COMPANY - 1) / COMPANY]
+    let parts = std.tasks.par_map_dynamic(firsts, 1) { first =>
+        let company = spans[first..std.num.min(first + COMPANY, spans.len())]
+        try forecast_company(l, trees, company, origin, horizon)
+    }
+    let points = Vec.with_capacity<f32>(spans.len() * horizon)
+    for part in move parts { points.append_move((move part)?) }
+    points
+}
+
+priv fn forecast_company(l: Layout, trees: Boosted, spans: [Span], origin: u64, horizon: u64) -> Vec<f32> needs { std.tasks.Tasks } fails { Invalid } {
+    forecast_steps(l, spans, origin, horizon) { rows => trees.predict(rows)? }?
+}
+
+/// The columns as a table, in `memory` when it is large enough. Otherwise the table makes room for `most` rows.
+priv fn table_of<X: Columns>(x: X, move memory: Vec<f32>, most: u64) -> Table needs { std.tasks.Tasks } {
+    let (rows, columns) = (x.height(), x.width())
+    let values = if memory.len() >= rows * columns { move memory } else { Vec.filled<f32>(std.num.max(rows, most) * columns, 0.0) }
+    if rows > 0 { std.tasks.par_for_chunks_mut(mut values.slice_mut(0, rows * columns), rows) { c, mut out => x.read(c, 0, mut out) } }
+    Table { values: move values, rows, columns }
+}
+
+/// `forecast_steps` for the regressor of a user, with one table for all the series of a step.
+priv fn forecast_tables<F>(
+    l: Layout,
+    model: F,
+    spans: [Span],
+    origin: u64,
+    horizon: u64,
+    predict: (F, Table) -> Result<Vec<f32>, Invalid>,
+) -> Vec<f32> needs { std.tasks.Tasks } fails { Invalid } {
+    let memory: Vec<f32> = []
+    forecast_steps(l, spans, origin, horizon) { rows =>
+        let table = table_of(rows, std.mem.take(mut memory), 0)
+        let y = predict(model, table)?
+        memory = std.mem.take(mut table.values)
+        if y.len() != spans.len() {
+            let found = "predict returned ${y.len()} values at the origin $origin"
+            fail Invalid { reason: "$found for a table of ${spans.len()} rows: return one per row" }
+        }
+        y
+    }?
+}

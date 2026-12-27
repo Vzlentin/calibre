@@ -68,10 +68,10 @@ priv fn read_calendar(folder: str) -> calibre.Calendar needs { std.sys.Fs } fail
 
 /// The covariates of `experiments/m5_orders`: the price, the event, the food stamp days, then the attributes.
 priv fn covariates_of(s: Study, folder: str) -> Vec<calibre.Covariate> needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
-    let prices = read_floats(folder, "prices")?
+    let prices = cases.read_reals(std.path.join(folder, "prices"))?
     let week = read_counts(folder, "price_week")?
     // A row of days for each state, in the order of their codes.
-    let snap = read_floats(folder, "snap")?
+    let snap = cases.read_reals(std.path.join(folder, "snap"))?
     let days = s.periods
     let nodes = s.tree.count()
     let weeks = prices.len() / s.count
@@ -91,7 +91,7 @@ priv fn covariates_of(s: Study, folder: str) -> Vec<calibre.Covariate> needs { s
     }
     let covariates: Vec<calibre.Covariate> = [
         .PerNodeAndPeriod { name: "price", values: move price }
-        .PerPeriod { name: "event", values: read_floats(folder, "events")? }
+        .PerPeriod { name: "event", values: cases.read_reals(std.path.join(folder, "events"))? }
         .PerNodeAndPeriod { name: "food stamps", values: move stamps }
     ]
     for k in 0..s.codes.len() / s.count {

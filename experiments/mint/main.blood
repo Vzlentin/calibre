@@ -16,17 +16,17 @@ priv fn measure(s: Study, folder: str, name: str, final_ones: bool) needs { std.
     let out = std.path.join(folder, "$name-${if final_ones { "final" } else { "early" }}")
     std.sys.Fs.make_dir_all(out)?
     for v in versions() {
-        write_floats(out, "${v.name}.errors", errors_of(s, f, v.method, places)?)?
+        cases.write_reals(std.path.join(out, "${v.name}.errors"), errors_of(s, f, v.method, places)?)?
         let costs: Vec<f32> = []
         for first in blocks { costs.append_copy(settle_block(s, f, v.method, first)?.costs) }
         // `[B, S, FACTS]`
-        write_floats(out, "${v.name}.costs", costs)?
+        cases.write_reals(std.path.join(out, "${v.name}.costs"), costs)?
     }
     for (file, lesson) in [("step", Lesson { recent: true }), ("covered", Lesson { covered: true })] {
         let past: Vec<f32> = []
         for first in blocks { past.append_copy(past_errors(s, f, taught_by(lesson, first), lesson)?.errors().to_vec()) }
         // `[B, N, P]`
-        write_floats(out, "$file.past", past)?
+        cases.write_reals(std.path.join(out, "$file.past"), past)?
     }
 }
 
@@ -41,10 +41,10 @@ priv fn command(words: [str]) -> Option<bool> needs { std.sys.Fs, std.sys.Stdio,
         "forecast" => {
             let s = read_study(folder, move design)?
             std.sys.Fs.write(std.path.join(folder, "${words[3]}.forecasts"), forecast_nodes(s, folder, words[3])?.to_bytes())?
-            write_floats(folder, "level", [level.to_f32() for level in s.tree.level()])?
+            cases.write_reals(std.path.join(folder, "level"), [level.to_f32() for level in s.tree.level()])?
             let members: Vec<f32> = []
             for node in s.count..s.tree.count() { for m in s.tree.children(node) { members.append_copy([node.to_f32(), m.to_f32()].to_vec()) } }
-            write_floats(folder, "members", members)?
+            cases.write_reals(std.path.join(folder, "members"), members)?
         }
         "early" | "final" => measure(read_study(folder, move design)?, folder, words[3], words[0] == "final")?
         _ => { return .None }

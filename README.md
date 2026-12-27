@@ -204,8 +204,7 @@ The other steps of the pipeline have a contract too:
 
 Each folder is a module: it says which others it may use, and which of its files are its doors. The methods in
 `core/conformal/methods`, `core/forecast/models`, `combiners.blood` and `reconcilers.blood` may use only what your own method
-can use. [`python/lint.py`](python/lint.py) checks this with the call graph of the compiler, and
-[`python/debts.txt`](python/debts.txt) lists what does not follow it yet.
+can use. [`python/lint.py`](python/lint.py) checks this with the call graph of the compiler.
 
 ## Accuracy
 

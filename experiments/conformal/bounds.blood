@@ -19,7 +19,7 @@ priv struct Bench {
 
 priv fn read_bench(folder: str, model: str, level: f64) -> Bench needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, calibre.Invalid } {
     let study = read_study(folder)?
-    let points = floats_of(std.sys.Fs.read(std.path.join(folder, model))?)
+    let points = cases.read_reals(std.path.join(folder, model))?
     let forecasts = calibre.Forecasts.new(study.tree.nodes().to_vec(), move points, HORIZON, study.origins.clone())?
     Bench { study: move study, forecasts: move forecasts, level }
 }
@@ -105,10 +105,10 @@ priv fn write_or_time(mut v: Visit, name: str, bounds: calibre.Bounds, start: u6
         let i = v.count - 1
         let costs: Vec<f32> = []
         for trade in b.study.trades { costs.append_move(b.cost(trade, bounds)?) }
-        write_floats(out, "$i.upper", first_column(bounds, .Upper))?
-        write_floats(out, "$i.cost", costs)?
+        cases.write_reals(std.path.join(out, "$i.upper"), first_column(bounds, .Upper))?
+        cases.write_reals(std.path.join(out, "$i.cost"), costs)?
         // An interval has a level for each end.
-        if bounds.levels.len() > bounds.count { write_floats(out, "$i.lower", first_column(bounds, .Lower))? }
+        if bounds.levels.len() > bounds.count { cases.write_reals(std.path.join(out, "$i.lower"), first_column(bounds, .Lower))? }
         v.text.push("$name\n")
     } else {
         v.text.push("$name\t${std.text.fmt_f64_fixed(ns.to_f64() / 1e9, 6)}\n")

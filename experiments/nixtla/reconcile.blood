@@ -43,9 +43,9 @@ priv fn run_base(s: Base) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } f
     let before = [date - 1 for date in s.dates]
     let errors = calibre.one_step_errors(calibre.forecast(truth, model, before, 1)?, truth, before)?
     finish()?
-    write_reals(std.path.join(s.out, "base.f32"), base.points())?
-    write_reals(std.path.join(s.out, "errors.f32"), errors.errors())?
-    write_reals(std.path.join(s.out, "truth.f32"), truth.values(truth.periods() - s.origins - s.horizon + 1..truth.periods())?)?
+    cases.write_reals(std.path.join(s.out, "base.f32"), base.points())?
+    cases.write_reals(std.path.join(s.out, "errors.f32"), errors.errors())?
+    cases.write_reals(std.path.join(s.out, "truth.f32"), truth.values(truth.periods() - s.origins - s.horizon + 1..truth.periods())?)?
     std.sys.write_text(std.path.join(s.out, "nodes.txt"), std.text.join(tree.nodes().to_vec(), "\n"))?
 }
 
@@ -53,8 +53,8 @@ priv fn run_reconcile(s: Reconcile) needs { std.sys.Fs, std.sys.Stdio, std.tasks
     let start = std.perf.now_ns()
     let sales = read_sales(s.sales, s.labels.len())?
     let panel = calibre.Panel.complete(sales.names.clone(), sales.units.clone())?
-    let points = read_reals(std.path.join(s.base, "base.f32"))?
-    let past = read_reals(s.errors)?
+    let points = cases.read_reals(std.path.join(s.base, "base.f32"))?
+    let past = cases.read_reals(s.errors)?
     lap("load", start)?
 
     let building = std.perf.now_ns()
@@ -84,7 +84,7 @@ priv fn run_reconcile(s: Reconcile) needs { std.sys.Fs, std.sys.Stdio, std.tasks
         if std.perf.now_ns() - from > SLOW { break }
     }
     finish()?
-    if !s.out.is_empty() { write_reals(std.path.join(s.out, "0.f32"), found[0].points())? }
+    if !s.out.is_empty() { cases.write_reals(std.path.join(s.out, "0.f32"), found[0].points())? }
 }
 
 /// Every group of each level. `Hierarchy.from_attributes` leaves out a group of one series and a group that comes twice, and

@@ -1,0 +1,134 @@
+// The models of the library, one series at a time: what they need, what they read, and what they forecast.
+namespace tests
+
+priv fn fits<M: calibre.Forecaster>(m: M, max_history: Option<u64>) -> bool needs { std.tasks.Tasks } fails { calibre.Invalid } {
+    let p = lone([1.0, 3.0, 2.0, 5.0])?
+    (try calibre.forecast(p, m, [3], 2, max_history: max_history)).is_ok()
+}
+
+test "a model refuses a window, a season or a limit outside its range" {
+    provide { std.tasks.PoolTasks } {
+        for min_samples in [0u64, 2u64] { assert fits(calibre.WindowAverage { window: 2, min_samples: .Some(min_samples) }, .None)? }
+        assert !fits(calibre.WindowAverage { window: 2, min_samples: .Some(3) }, .None)?
+        for (size, valid) in [(1u64, true), (0u64, false)] {
+            assert fits(calibre.WindowAverage { window: size }, .None)? == valid
+            assert fits(calibre.SeasonalNaive { season: size }, .None)? == valid
+            assert fits(calibre.SeasonalArima { season: size }, .None)? == valid
+            assert fits(calibre.SeasonalNaive { season: 1 }, .Some(size))? == valid
+            assert (try calibre.forecast(lone([1.0, 3.0])?, calibre.SeasonalNaive { season: 1 }, [1], size)).is_ok() == valid
+        }
+    }
+}
+
+test "the window average counts its samples in the limit, and reads the mean past it" {
+    provide { std.tasks.PoolTasks } {
+        // The series starts at the period 1.
+        let p = calibre.Panel.new(["a"], 4, [2.0, 4.0, 9.0], [0, 3], [1])?
+        let m = calibre.WindowAverage { window: 3, min_samples: .Some(1) }
+        assert calibre.forecast(p, m, [1, 2, 3], 1, max_history: .Some(1))?.points() == [2.0, 3.0, 5.0]
+        assert calibre.forecast(p, m, [0], 1)?.points()[0].is_nan()
+        assert calibre.forecast(p, calibre.WindowAverage { window: 3, min_samples: .Some(0) }, [0], 1)?.points() == [0.0]
+        assert (try calibre.forecast(p, calibre.WindowAverage { window: 3, min_samples: .Some(2) }, [3], 1, max_history: .Some(1))).is_err()
+    }
+}
+
+test "AR1 forgets the sales before its history, and a constant history stays constant" {
+    provide { std.tasks.PoolTasks } {
+        let p = lone([90.0, 5.0, 5.0, 5.0])?
+        assert calibre.forecast(p, calibre.Ar1 { slope_limit: 0.9 }, [3], 2, max_history: .Some(3))?.points() == [5.0, 5.0]
+        assert (try calibre.forecast(p, calibre.Ar1 { slope_limit: 0.9 }, [3], 1, max_history: .Some(2))).is_err()
+    }
+}
+
+test "SeasonalArima reads the last observations of the limit only" {
+    provide { std.tasks.PoolTasks } {
+        let long = lone([90.0, 7.0, 1.0, 3.0, 2.0, 5.0, 4.0, 4.0, 6.0])?
+        let short = lone([3.0, 2.0, 5.0, 4.0, 4.0, 6.0])?
+        let m = calibre.SeasonalArima { season: 1 }
+        assert calibre.forecast(long, m, [8], 2, max_history: .Some(6))?.points() == calibre.forecast(short, m, [5], 2)?.points()
+        assert (try calibre.forecast(long, m, [8], 1, max_history: .Some(4))).is_err()
+    }
+}
+
+/// It writes the first step only, and nothing without a history.
+@derive(Copy)
+priv struct FirstStep {}
+
+impl calibre.Forecaster for FirstStep {
+    fn predict(m: Self, history: [f32], mut ahead: [f32]) { if history.len() > 0 { ahead[0] = history[history.len() - 1] } }
+}
+
+/// It writes nothing at the period 2.
+@derive(Copy)
+priv struct SkipsThree {}
+
+impl calibre.Forecaster for SkipsThree {
+    fn predict(m: Self, history: [f32], mut ahead: [f32]) { if history.len() != 3 { std.slice.fill(mut ahead, 7.0) } }
+}
+
+test "a step that predict does not write has no forecast, and not that of the last origin" {
+    provide { std.tasks.PoolTasks } {
+        let p = lone([1.0, 4.0, 2.0, 8.0])?
+        let first = calibre.forecast(p, FirstStep {}, [1, 2], 2)?.points()
+        assert first[0] == 4.0 && first[1] == 2.0 && first[2].is_nan() && first[3].is_nan()
+        let skips = calibre.forecast(p, SkipsThree {}, [1, 2, 3], 1)?.points()
+        assert skips[0] == 7.0 && skips[1].is_nan() && skips[2] == 7.0
+    }
+}
+
+test "the models of the library give the forecasts of their own predict" {
+    provide { std.tasks.PoolTasks } {
+        let values: Vec<f32> = [((i * 7) % 11).to_f32() for i in 0..20u64]
+        let p = lone(values)?
+        // Consecutive origins and origins with gaps take different paths.
+        for origins in [[14u64, 15u64, 16u64], [1u64, 9u64, 19u64]] {
+            let naive = calibre.SeasonalNaive { season: 4 }
+            let average = calibre.WindowAverage { window: 5, min_samples: .Some(2) }
+            let line = calibre.Ar1 { slope_limit: 0.9 }
+            let shared = [calibre.forecast(p, naive, origins, 6)?, calibre.forecast(p, average, origins, 6)?, calibre.forecast(p, line, origins, 6)?]
+            for o in 0..3u64 {
+                let history = values.view_of()[0..origins[o] + 1]
+                let ahead = [Vec.filled<f32>(6, 0.0) for _ in 0..3u64]
+                naive.predict(history, mut ahead[0])
+                average.predict(history, mut ahead[1])
+                line.predict(history, mut ahead[2])
+                for m in 0..3u64 {
+                    for h in 0..6u64 { assert shared[m].points()[h * 3 + o].to_bits() == ahead[m][h].to_bits() }
+                }
+            }
+        }
+    }
+}
+
+test "ARIMA needs two seasons and 3 observations" {
+    provide { std.tasks.PoolTasks } {
+        let p = calibre.Panel.complete(["a"], [1.0, 2.0, 3.0, 4.0, 3.0, 4.0, 5.0, 6.0, 5.0, 6.0, 7.0])?
+        let f = calibre.forecast(p, calibre.SeasonalArima { season: 4 }, [9, 10], 2)?
+        assert f.points()[0].is_nan() && f.points()[2].is_nan()
+        assert f.points()[1] == 8.0 && f.points()[3] == 7.0
+    }
+}
+
+test "a seed gives the same bags each time, and the ensemble takes them" {
+    provide { std.tasks.PoolTasks } {
+        let p = lone([((i * 7) % 11).to_f32() for i in 0..20u64])?
+        let set = calibre.BootstrapEnsemble { learner: .Linear, lags: 2, estimators: 5, max_estimators: 40 }
+        let draws = set.draw(p, [14, 15], 3, max_history: .Some(10))?
+        // 10 observations leave 8 rows.
+        assert draws.len() == 40 * 8
+        assert draws == set.draw(p, [14, 15], 3, max_history: .Some(10))?
+        assert draws != set.draw(p, [14, 15], 4, max_history: .Some(10))?
+        let fitted = set.forecast(p, [14, 15], draws, max_history: .Some(10))?
+        assert fitted.points.points()[0].is_finite() && fitted.points.points()[1].is_finite()
+        let .Some(errors) = fitted.errors else { fail calibre.Invalid { reason: "the ensemble has no errors" } }
+        assert errors.origins() == [6, 7, 8, 9, 10, 11, 12, 13]
+        let sum: f64 = 0.0
+        for w in fitted.weights { sum += w }
+        assert std.f64.abs(sum - 1.0) < 1e-12
+        assert (try set.draw(p, [14], 3, max_history: .Some(0))).is_err()
+        assert (try calibre.BootstrapEnsemble { max_estimators: 4, ..set }.draw(p, [14], 3)).is_err()
+        // A history too short to fit draws nothing, and forecasts nothing.
+        assert set.draw(p, [2], 3)?.is_empty()
+        assert set.forecast(p, [2], [])?.points.points()[0].is_nan()
+    }
+}

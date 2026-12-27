@@ -33,33 +33,46 @@ pub struct Boosted {
     priv trees: Vec<Path>
 }
 
-/// How many of `count` a share draws, at least 1.
-priv fn share_of(count: u64, share: f64) -> u64 { std.num.clamp((count.to_f64() * share).round().to_u64(), 1, count) }
+/// The name of a loss whose scores are logarithms. It needs targets of at least 0, and one above.
+priv fn log_loss(loss: Objective) -> Option<str> {
+    match loss {
+        .Poisson => .Some("Poisson")
+        .Tweedie { .. } => .Some("Tweedie")
+        .Squared | .Quantile { .. } => .None
+    }
+}
 
-priv fn is_share(x: f64) -> bool { x > 0.0 && x <= 1.0 }
+/// Refuse a share of the rows or of the columns that draws nothing, or more than there is.
+priv fn check_drawn(name: str, share: f64) fails { Invalid } {
+    if !(share > 0.0 && share <= 1.0) { fail Invalid { reason: "$name is $share: it must be above 0 and at most 1" } }
+}
 
 priv fn Booster.check(b: Booster, rows: u64, y: [f32]) fails { Invalid } {
-    let valid = match b.loss {
-        .Squared | .Poisson => true
-        .Tweedie { power } => power > 1.0 && power < 2.0
-        .Quantile { level } => level > 0.0 && level < 1.0
+    match b.loss {
+        .Squared | .Poisson => {}
+        .Tweedie { power } => if !(power > 1.0 && power < 2.0) { fail Invalid { reason: "power is $power: it must be above 1 and below 2" } }
+        .Quantile { level } => check_share("level", level)?
     }
-    if !valid { fail Invalid { reason: "a Tweedie power lies between 1 and 2, and a quantile level between 0 and 1" } }
-    if b.trees == 0 || b.leaves == 1 || b.min_leaf == 0 { fail Invalid { reason: "a booster needs a tree, 2 leaves and a row in each leaf" } }
-    if !is_share(b.row_share) || !is_share(b.column_share) { fail Invalid { reason: "the share of the rows and of the columns must be above 0 and at most 1" } }
-    if !is_positive(b.rate) { fail Invalid { reason: "rate is ${b.rate}: it must be finite and above 0" } }
+    check_least("trees", b.trees, 1)?
+    if b.leaves == 1 { fail Invalid { reason: "leaves is 1: it must be at least 2, or 0 for no limit" } }
+    check_least("min_leaf", b.min_leaf, 1)?
+    check_drawn("row_share", b.row_share)?
+    check_drawn("column_share", b.column_share)?
+    check_positive("rate", b.rate)?
     if !(b.l2 >= 0.0) || !b.l2.is_finite() { fail Invalid { reason: "l2 is ${b.l2}: it must be finite and at least 0" } }
     if y.is_empty() || rows != y.len() { fail Invalid { reason: "a fit needs a target for each row of the table" } }
     if !all_finite(y) { fail Invalid { reason: "targets must be finite" } }
-    if !is_log(b.loss) { return }
-    if y.find_index({ v => v < 0.0 }) is .Some(row) { fail Invalid { reason: "the target of the row $row is ${y[row]}, and the ${loss_name(b.loss)} loss needs targets of at least 0" } }
-    if !y.any({ v => v > 0.0 }) { fail Invalid { reason: "every target is 0, and the ${loss_name(b.loss)} loss needs one above 0" } }
+    let .Some(name) = log_loss(b.loss) else { return }
+    if y.find_index({ v => v < 0.0 }) is .Some(row) {
+        fail Invalid { reason: "the target of the row $row is ${y[row]}, and the $name loss needs targets of at least 0" }
+    }
+    if !y.any({ v => v > 0.0 }) { fail Invalid { reason: "every target is 0, and the $name loss needs one above 0" } }
 }
 
 /// A share of the columns, in increasing order.
 priv fn draw(columns: [u64], share: f64, seed: u64) -> Vec<u64> {
     let random = std.rand.seeded(seed)
-    let wanted = if columns.is_empty() { 0 } else { share_of(columns.len(), share) }
+    let wanted = share_of(columns.len(), share)
     let drawn: Vec<u64> = []
     for i in 0..columns.len() {
         if random.below(columns.len() - i) < wanted - drawn.len() { drawn.push(columns[i]) }
@@ -67,38 +80,39 @@ priv fn draw(columns: [u64], share: f64, seed: u64) -> Vec<u64> {
     drawn
 }
 
-/// Train on a table and the target of each of its rows. It is refused when the predictions of these rows pass float32.
-pub fn Booster.fit(b: Booster, x: Table, y: [f32]) -> Boosted needs { std.tasks.Tasks } fails { Invalid } {
-    fit_trees(b, x, y)?
-}
-
-/// `Booster.fit` on columns that need not be in memory.
-priv fn fit_trees<X: Columns>(b: Booster, x: X, y: [f32]) -> Boosted needs { std.tasks.Tasks } fails { Invalid } {
+/// Train on some rows and the target of each one. It is refused when the predictions of these rows pass float32.
+pub fn Booster.fit<X: Columns>(b: Booster, x: X, y: [f32]) -> Boosted needs { std.tasks.Tasks } fails { Invalid } {
+    if x.width() == 0 { fail Invalid { reason: "a fit needs a column" } }
     b.check(x.height(), y)?
+    let log = log_loss(b.loss).is_some()
     let start = start_of(b.loss, y)
     let binned = binned_of(x, b.min_leaf, std.rand.splitmix_word(b.seed, 0))
     let shape = Shape { leaves: b.leaves, depth: b.depth, min_leaf: b.min_leaf, l2: b.l2 }
     let blocks = blocks_of(y.len(), start)
     let trees: Vec<Path> = []
     let pace: f64 = 0.0
-    let spare: Vec<TaskPart> = []
+    let room = std.sync.Mutex.new<Room>(Room {})
     for t in 0..(if binned.useful.is_empty() { 0 } else { b.trees }) {
         let seed = std.rand.splitmix_word(b.seed, t + 1)
         let drawn = drawn_of(binned, draw(binned.useful, b.column_share, std.rand.splitmix_word(seed, 0)))
         let units = begin(mut blocks, b.loss, y, b.row_share, std.rand.splitmix_word(seed, 1))
-        let tree = grow(mut blocks, binned, drawn, units, shape, pace, mut spare)
+        let tree = grow(mut blocks, Ground { x: binned, drawn: move drawn, units, shape }, pace, room)
         let leaves = leaves_of(tree)
         if leaves.len() == 1 { continue }
         // A tree that ran out of cuts kept them all, and so may the next one.
         pace = if leaves.len() == b.leaves { pace_of(tree) } else { 0.0 }
-        let values: Vec<f64> = if b.loss is .Quantile { level } { residuals(blocks, y, level, leaves) } else { [step_of(tree[leaf], units, b.l2) for leaf in leaves] }
-        for i in 0..leaves.len() { tree[leaves[i]].value = values[i] * b.rate }
-        settle_blocks(mut blocks, binned, tree, leaves)
+        let values = b.leaf_values(blocks, y, units, tree, leaves)
+        for i in 0..leaves.len() { tree[leaves[i]].value = values[i] }
+        let path = path_of(tree) { split => key_of_code(split.bin) }
+        std.tasks.par_for_chunks_mut(mut blocks, 1) { _, mut one => add_leaves(mut one[0], binned, leaves, values, path) }
         trees.push(path_of(tree) { split => key_of_value(split.edge) })
     }
-    let log = is_log(b.loss)
+    let _ = std.sync.Mutex.into_inner(move room)
     let finite = std.tasks.par_map(blocks) { part => all_predictable(part.scores, log) }
-    if !finite.all({ f => f }) { fail Invalid { reason: "the predictions grow without limit with a rate of ${b.rate}: lower rate${if b.rate > 1.0 { ", to at most 1" } else { "" }}" } }
+    if !finite.all({ f => f }) {
+        let most = if b.rate > 1.0 { ", to at most 1" } else { "" }
+        fail Invalid { reason: "the predictions grow without limit with a rate of ${b.rate}: lower rate$most" }
+    }
     Boosted { columns: x.width(), log, start, trees: move trees }
 }
 
@@ -106,21 +120,23 @@ priv fn fit_trees<X: Columns>(b: Booster, x: X, y: [f32]) -> Boosted needs { std
 @inline(always)
 priv fn prediction_of(score: f64, log: bool) -> f32 { (if log { score.exp() } else { score }).to_f32() }
 
-priv fn all_predictable(scores: [f64], log: bool) -> bool {
-    for score in scores { if !prediction_of(score, log).is_finite() { return false } }
-    true
-}
+priv fn all_predictable(scores: [f64], log: bool) -> bool { scores.all({ score => prediction_of(score, log).is_finite() }) }
 
-/// Quantile of what the scores miss on the drawn rows of each leaf. Its slopes only say on which side a row is, so they place the
-/// cuts and not the values.
-priv fn residuals(blocks: [Block], y: [f32], level: f64, leaves: [u64]) -> Vec<f64> needs { std.tasks.Tasks } {
+/// What each of the `leaves` adds to the scores.
+///
+/// The slopes of the quantile loss only say on which side a row is, so they place the cuts and not the values. Its leaves take the quantile
+/// of what the scores miss on their drawn rows.
+priv fn Booster.leaf_values(b: Booster, blocks: [Block], y: [f32], units: Units, tree: [Branch], leaves: [u64]) -> Vec<f64> needs { std.tasks.Tasks } {
+    let .Quantile(level) = b.loss else {
+        return [step_of(b.loss, slopes_in(tree[leaf].sums, units), b.l2, b.rate) for leaf in leaves]
+    }
     std.tasks.par_map_dynamic(leaves, 1) { leaf =>
-        let values: Vec<f64> = []
-        for b in blocks {
-            for r in rows_of(b, leaf) { values.push(y[b.first + r.to_u64()].to_f64() - b.scores[r.to_u64()]) }
+        let missed: Vec<f64> = []
+        for one in blocks {
+            for r in rows_of(one, leaf) { missed.push(y[one.number * BLOCK + r.to_u64()].to_f64() - one.scores[r.to_u64()]) }
         }
-        std.slice.sort_f64(mut values)
-        quantile(values, level)
+        std.slice.sort_f64(mut missed)
+        quantile(missed, level) * b.rate
     }
 }
 
@@ -128,37 +144,41 @@ priv fn residuals(blocks: [Block], y: [f32], level: f64, leaves: [u64]) -> Vec<f
 priv const PRUNED: u64 = 16
 
 /// Predictions of `out.len()` rows, at most `WALK_ROWS`, from their keys `[columns, rows]`.
-priv fn fill_trees(m: Boosted, keys: [u32], mut out: [f32]) {
+priv fn Boosted.fill(m: Boosted, keys: [u32], mut out: [f32]) {
     let rows = out.len()
     let scores: [f64; 512] = [m.start; 512]
     let ends: [u32; 512] = [0; 512]
-    let some = ValueKeys { keys, rows }
-    if rows < PRUNED {
-        for path in m.trees { add_leaves(path, some, mut ends[0..rows], mut scores[0..rows]) }
-    } else {
-        let ranges: Vec<KeyRange> = []
-        for column in 0..keys.len() / rows { push_ranges(keys[column * rows..(column + 1) * rows], mut ranges) }
-        let own = Path { steps: [], values: [] }
-        for path in m.trees {
-            prune(path, ranges, mut own)
-            add_leaves(own, some, mut ends[0..rows], mut scores[0..rows])
-        }
+    let ranges: Vec<KeyRange> = []
+    if rows >= PRUNED { for c in 0..m.columns { push_ranges(keys[c * rows..(c + 1) * rows], mut ranges) } }
+    let pruned = Path {}
+    for path in m.trees {
+        if rows >= PRUNED { prune(path, ranges, mut pruned) }
+        let own: view Path = if rows >= PRUNED { pruned } else { path }
+        walk(own, ValueKeys { keys, rows }, mut ends[0..rows])
+        for i in 0..rows { scores[i] += own.values[ends[i].to_u64()] }
     }
     for i in 0..rows { out[i] = prediction_of(scores[i], m.log) }
 }
 
 /// A prediction for each row of a table with the columns of the fit.
-pub fn Boosted.predict(m: Boosted, x: Table) -> Vec<f32> needs { std.tasks.Tasks } fails { Invalid } {
-    if x.columns != m.columns { fail Invalid { reason: "the table has ${x.columns} columns and the fit had ${m.columns}: give the columns of the fit" } }
-    let out = Vec.filled<f32>(x.rows, 0.0)
+pub fn Boosted.predict<X: Columns>(m: Boosted, x: X) -> Vec<f32> needs { std.tasks.Tasks } fails { Invalid } {
+    if x.width() != m.columns {
+        fail Invalid { reason: "the table has ${x.width()} columns and the fit had ${m.columns}: give the columns of the fit" }
+    }
+    let out = Vec.filled<f32>(x.height(), 0.0)
     std.tasks.par_for_chunks_mut(mut out, 2 * WALK_ROWS) { i, mut part =>
-        let keys = Vec.with_capacity<u32>(x.columns * WALK_ROWS)
-        let first = i * 2 * WALK_ROWS
-        for from in 0..(part.len() + WALK_ROWS - 1) / WALK_ROWS {
-            let to = std.num.min((from + 1) * WALK_ROWS, part.len())
+        let keys = Vec.with_capacity<u32>(m.columns * WALK_ROWS)
+        let from: u64 = 0
+        while from < part.len() {
+            let to = std.num.min(from + WALK_ROWS, part.len())
             keys.clear()
-            for c in 0..x.columns { for v in x.column(c)[first + from * WALK_ROWS..first + to] { keys.push(key_of_value(v)) } }
-            fill_trees(m, keys, mut part[from * WALK_ROWS..to])
+            for c in 0..m.columns {
+                // Until the trees fill them, the predictions are room for a column.
+                x.read(c, i * 2 * WALK_ROWS + from, mut part[from..to])
+                for v in part[from..to] { keys.push(key_of_value(v)) }
+            }
+            m.fill(keys, mut part[from..to])
+            from = to
         }
     }
     out

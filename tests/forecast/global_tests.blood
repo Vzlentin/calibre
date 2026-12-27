@@ -1,0 +1,275 @@
+// Global models: what a fit and a forecast read, on the trees of the library and on any other regressor.
+namespace tests
+
+/// The date feature that a regressor reads for a forecast of this day.
+priv fn date_value(f: calibre.DateFeature, day: i64) -> f32 needs { std.tasks.Tasks } fails { calibre.Invalid } {
+    let g = calibre.GlobalForecaster { calendar: calibre.Calendar.new([day - 1, day]), features: calibre.Features { dates: [f] } }
+    g.forecast_with<bool>(lone([1.0])?, [0], 1, 1, { _, _ => .Ok([true]) }, { _, x => .Ok(x.column(0).to_vec()) })?[0].points()[0]
+}
+
+test "an ISO week belongs to the year of its Thursday" {
+    provide { std.tasks.PoolTasks } {
+        // 2021-01-03 is a Sunday, 2024-12-30 a Monday, 2024-12-31 day 366.
+        assert date_value(.Week, 18630)? == 53.0
+        assert date_value(.Week, 20087)? == 1.0
+        assert date_value(.DayOfWeek, 18630)? == 6.0
+        assert date_value(.DayOfYear, 20088)? == 366.0
+        assert date_value(.Quarter, 20088)? == 4.0
+    }
+}
+
+priv fn average_of(xs: [f32]) -> f32 {
+    let sum: f32 = 0.0
+    for x in xs { sum += x }
+    sum / xs.len().to_f32()
+}
+
+/// Forecasts of lag 1 plus the mean target of the fit, for two series on 6 periods and 2 more.
+priv fn echo(data: [f32], g: calibre.GlobalForecaster, origins: [u64]) -> Vec<f32> needs { std.tasks.Tasks } fails { calibre.Invalid } {
+    let p = calibre.Panel.complete(["a", "b"], data.to_vec())?
+    let out = g.forecast_with<f32>(p, origins, 2, 1, { _, y => .Ok([average_of(y)]) }, { level, x => .Ok([v + level for v in x.column(0)]) })?
+    out[0].points().to_vec()
+}
+
+priv fn eight_days() -> calibre.Calendar { calibre.Calendar.new([d for d in 0..8i64]) }
+
+/// It learns only from the rows that have a lag.
+priv fn lag_one() -> calibre.GlobalForecaster { calibre.GlobalForecaster { calendar: eight_days(), features: calibre.Features { lags: [1] }, drop_missing: true } }
+
+test "a global forecast is a past target of the next step, and reads nothing after its origin" {
+    provide { std.tasks.PoolTasks } {
+        // At origin 2 the fit has the targets 2, 3, 20 and 30: lag 1 misses on the first row of each series.
+        let near = echo([1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 10.0, 20.0, 30.0, 40.0, 50.0, 60.0], lag_one(), [2])?
+        let far = echo([1.0, 2.0, 3.0, 9.0, 9.0, 9.0, 10.0, 20.0, 30.0, 9.0, 9.0, 9.0], lag_one(), [2])?
+        assert near == [16.75, 30.5, 43.75, 57.5]
+        assert far == near
+    }
+}
+
+test "the lag of each training row is the value before its target, also without the rows that miss a lag" {
+    provide { std.tasks.PoolTasks } {
+        // Every value is the one before plus 1, in both series.
+        let p = two([1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0])?
+        for drop_missing in [true, false] {
+            let g = calibre.GlobalForecaster { drop_missing, ..lag_one() }
+            // A model is the number of rows whose target is their lag plus 1.
+            let out = g.forecast_with<f32>(p, [5], 1, 1, { x, y =>
+                .Ok([[r for r in 0..y.len() if x.column(0)[r] + 1.0 == y[r]].len().to_f32()])
+            }, { right, x => .Ok(Vec.filled<f32>(x.rows(), right)) })?
+            assert out[0].points() == [10.0, 10.0]
+        }
+    }
+}
+
+test "each mean takes in the forecasts of the steps before, and each model has its own" {
+    provide { std.tasks.PoolTasks } {
+        let means: Vec<calibre.LagMean> = [.Rolling { lag: 1, window: 2 }, .Expanding { lag: 1 }, .Expanding { lag: 2 }]
+        let g = calibre.GlobalForecaster { calendar: calibre.Calendar.new([d for d in 0..6i64]), features: calibre.Features { means: move means } }
+        // Each model adds 3 to its own column. The history is 2, 4 and 3.
+        let out = g.forecast_with<u64>(lone([2.0, 4.0, 3.0])?, [2], 3, 3, { _, _ => .Ok([0, 1, 2]) }, { c, x => .Ok([v + 3.0 for v in x.column(c)]) })?
+        assert near(out[0].points(), [6.5, 7.75, 10.125])
+        // 3 + the means of 2 4 3, of 2 4 3 6 and of 2 4 3 6 6.75.
+        assert near(out[1].points(), [6.0, 6.75, 7.35])
+        // 3 + the means of 2 4, of 2 4 3 and of 2 4 3 6.
+        assert near(out[2].points(), [6.0, 6.0, 6.75])
+    }
+}
+
+test "each pool has its own fit, and a series in no pool has no forecast" {
+    provide { std.tasks.PoolTasks } {
+        let g = calibre.GlobalForecaster { pools: .Some([.None, .Some(7)]), ..lag_one() }
+        let points = echo([1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 10.0, 20.0, 30.0, 40.0, 50.0, 60.0], g, [2])?
+        assert points[0].is_nan() && points[1].is_nan()
+        assert points[2] == 55.0 && points[3] == 80.0
+    }
+}
+
+/// Why a Poisson model refuses the sales of 2 series on 6 periods, at the origins 2 and 4.
+priv fn poisson_refusal(data: [f32], g: calibre.GlobalForecaster) -> str needs { std.tasks.Tasks } fails { calibre.Invalid } {
+    let p = calibre.Panel.complete(["a", "b"], [x for x in data])?
+    match try g.forecast(p, calibre.Booster { loss: .Poisson, trees: 1 }, [2, 4], 1) {
+        .Ok(_) => ""
+        .Err(e) => e.reason
+    }
+}
+
+test "sales that the Poisson loss cannot take are refused with the series and the period to correct" {
+    provide { std.tasks.PoolTasks } {
+        let g = lag_one()
+        assert poisson_refusal([1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0], g)? == ""
+        // The series "b" has -3 at the period 1, and a second pool counts from its own series.
+        let negative: [f32; 12] = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 1.0, -3.0, 3.0, 4.0, 5.0, 6.0]
+        let pools = calibre.GlobalForecaster { pools: .Some([.Some(7), .Some(8)]), ..lag_one() }
+        assert poisson_refusal(negative, g)?.starts_with("the value of series b at the period 1 is -3")
+        assert poisson_refusal(negative, pools)?.starts_with("the value of series b at the period 1 is -3")
+        // The only sales of the pool 8 come before its first training row.
+        let early = poisson_refusal([1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 9.0, 0.0, 0.0, 0.0, 0.0, 0.0], pools)?
+        assert early.starts_with("the pool 8 only has zeros in the training rows up to the origin 2")
+        assert early.contains("drop_missing")
+    }
+}
+
+/// Sales of 1100 series that start at different periods, so the first rows of each one miss their lags. A fit has more rows than a
+/// block of the trees.
+priv fn late_starts() -> calibre.Panel fails { calibre.Invalid } {
+    let random = std.rand.seeded(3)
+    let data: Vec<f32> = []
+    let starts: Vec<u64> = []
+    let indptr: Vec<u64> = [0]
+    for s in 0..1100u64 {
+        starts.push(s % 7)
+        for t in s % 7..40 { data.push((random.below(4 + s % 5) * (if t % 7 == 0 { 3 } else { 1 })).to_f32()) }
+        indptr.push(data.len())
+    }
+    calibre.Panel.new(["s$s" for s in 0..1100u64], 40, move data, move indptr, move starts)?
+}
+
+test "forecast and forecast_with give the same bits for a booster" {
+    provide { std.tasks.PoolTasks } {
+        let p = late_starts()?
+        let origins: Vec<u64> = [5, 24, 26, 28, 30, 33]
+        let price = [(i % 40 / 9 + i / 40 % 6).to_f32() for i in 0..1100 * 40u64]
+        let plain = calibre.GlobalForecaster {
+            calendar: calibre.Calendar.new([d for d in 0..40i64]).with_covariates([.PerNodeAndPeriod { name: "price", values: move price }])
+            features: calibre.Features { lags: [1, 7], means: [.Rolling { lag: 1, window: 4 }, .Rolling { lag: 2, window: 7 }, .Expanding { lag: 1 }], dates: [.DayOfWeek] }
+            refit_every: 2
+        }
+        // The pool 1 has neighbours and one series far from them, the pool 2 has every other series of the rest, and the others have none.
+        let pools: Vec<Option<u32>> = [if s < 700 || s == 1099 { .Some(1) } else if s % 2 == 0 { .Some(2) } else { .None } for s in 0..1100u64]
+        let booster = calibre.Booster { trees: 6, leaves: 12, min_leaf: 5, row_share: 0.7, column_share: 0.8, seed: 4 }
+        let cases: [(calibre.GlobalForecaster, calibre.Booster); 4] = [
+            (plain.clone(), calibre.Booster { loss: .Tweedie { power: 1.3 }, ..booster }),
+            (calibre.GlobalForecaster { pools: .Some(move pools), counts: true, lookback: .Some(20), ..plain.clone() }, calibre.Booster { loss: .Poisson, ..booster }),
+            (calibre.GlobalForecaster { drop_missing: true, fit_periods: .Some(15), ..plain.clone() }, calibre.Booster { loss: .Quantile { level: 0.7 }, ..booster }),
+            (calibre.GlobalForecaster { features: calibre.Features { scaled: true, ..plain.features.clone() }, ..plain.clone() }, calibre.Booster { leaves: 0, depth: 3, ..booster }),
+        ]
+        for i in 0..cases.len() {
+            let (g, b) = cases[i]
+            let one = g.forecast(p, b, origins, 6)?
+            let other = g.forecast_with<calibre.Boosted>(p, origins, 6, 1, { x, y => try { [b.fit(x, y)?] } }, { trees, x => try trees.predict(x) })?
+            assert one.points().any({ v => !v.is_nan() })
+            for k in 0..one.points().len() {
+                if one.points()[k].to_bits() != other[0].points()[k].to_bits() { std.test.fail_msg("the case $i differs at $k: ${one.points()[k]} and ${other[0].points()[k]}") }
+            }
+        }
+    }
+}
+
+/// The bits of the forecasts of a booster on `late_starts` with these covariates: those of `forecast`, of `forecast_with`, and of
+/// a fit that is kept.
+priv fn bits_with(move covariates: Vec<calibre.Covariate>, scaled: bool) -> Vec<u32> needs { std.tasks.Tasks } fails { calibre.Invalid } {
+    let p = late_starts()?
+    let g = calibre.GlobalForecaster { calendar: calibre.Calendar.new([d for d in 0..40i64]).with_covariates(move covariates), features: calibre.Features { lags: [1, 7], scaled }, refit_every: 2 }
+    let b = calibre.Booster { trees: 6, leaves: 12, min_leaf: 5, row_share: 0.7, column_share: 0.8, seed: 4 }
+    let origins: Vec<u64> = [5, 24, 28, 33]
+    let bits = [v.to_bits() for v in g.forecast(p, b, origins, 6)?.points()]
+    for f in g.forecast_with<calibre.Boosted>(p, origins, 6, 1, { x, y => try { [b.fit(x, y)?] } }, { trees, x => try trees.predict(x) })? { for v in f.points() { bits.push(v.to_bits()) } }
+    let kept = g.fit_with<calibre.Boosted>(p, 24, 1, { x, y => try { [b.fit(x, y)?] } })?
+    for f in g.predict_with(kept, p, [24, 30], 6, { trees, x => try trees.predict(x) })? { for v in f.points() { bits.push(v.to_bits()) } }
+    bits
+}
+
+test "a covariate with one value per node or per period gives the bits of its full table" {
+    provide { std.tasks.PoolTasks } {
+        let size = [(s * 7 % 5).to_f32() for s in 0..1100u64]
+        let holiday = [(t * 3 % 4).to_f32() for t in 0..40u64]
+        let price = [(i % 40 / 9 + i / 40 % 6).to_f32() for i in 0..1100 * 40u64]
+        for scaled in [false, true] {
+            let short = bits_with([.PerNode { name: "size", values: size.clone() }, .PerNodeAndPeriod { name: "price", values: price.clone() }, .PerPeriod { name: "holiday", values: holiday.clone() }], scaled)?
+            let full = bits_with([
+                .PerNodeAndPeriod { name: "size", values: [size[i / 40] for i in 0..1100 * 40u64] }
+                .PerNodeAndPeriod { name: "price", values: price.clone() }
+                .PerNodeAndPeriod { name: "holiday", values: [holiday[i % 40] for i in 0..1100 * 40u64] }
+            ], scaled)?
+            assert short == full
+            // The trees read both.
+            assert short != bits_with([.PerNode { name: "size", values: Vec.filled<f32>(1100, 0.0) }, .PerNodeAndPeriod { name: "price", values: price.clone() }, .PerPeriod { name: "holiday", values: holiday.clone() }], scaled)?
+            assert short != bits_with([.PerNode { name: "size", values: size.clone() }, .PerNodeAndPeriod { name: "price", values: price.clone() }, .PerPeriod { name: "holiday", values: Vec.filled<f32>(40, 0.0) }], scaled)?
+        }
+    }
+}
+
+test "a second call of with_covariates keeps the covariates of the first one" {
+    provide { std.tasks.PoolTasks } {
+        let calendar = eight_days().with_covariates([.PerNode { name: "size", values: [10.0, 20.0] }]).with_covariates([.PerPeriod { name: "holiday", values: [t.to_f32() for t in 0..8u64] }])
+        let g = calibre.GlobalForecaster { calendar: move calendar, features: calibre.Features {} }
+        let p = calibre.Panel.complete(["a", "b"], Vec.filled<f32>(12, 1.0))?
+        // The forecast is the sum of the columns, for the periods 6 and 7.
+        let out = g.forecast_with<f32>(p, [5], 2, 1, { _, _ => .Ok([0.0]) }, { _, x =>
+            let sums = Vec.filled<f32>(x.rows(), 0.0)
+            for c in 0..x.columns() {
+                let column = x.column(c)
+                for i in 0..sums.len() { sums[i] += column[i] }
+            }
+            .Ok(move sums)
+        })?
+        assert out[0].points() == [16.0, 17.0, 26.0, 27.0]
+    }
+}
+
+test "a group has the attribute that its series share, and -1 when they differ" {
+    let shop = calibre.Attribute { name: "shop", values: ["x", "x", "y"] }
+    let kind = calibre.Attribute { name: "kind", values: ["tea", "milk", "milk"] }
+    let tree = calibre.Hierarchy.from_attributes(["a", "b", "c"], [shop.clone(), kind.clone()])?
+    assert tree.nodes().to_vec() == ["a", "b", "c", "shop=x", "kind=milk", "total"]
+    let found: Vec<(str, Vec<f32>)> = []
+    for one in tree.covariates([move shop, move kind])? { if one is .PerNode { name, values } { found.push((name.clone(), values.clone())) } }
+    assert found.len() == 2
+    assert found[0].0 == "shop" && found[0].1 == [0.0, 0.0, 1.0, 0.0, -1.0, -1.0]
+    assert found[1].0 == "kind" && found[1].1 == [1.0, 0.0, 0.0, -1.0, 0.0, -1.0]
+    match try tree.covariates([calibre.Attribute { name: "size", values: ["1", "2"] }]) {
+        .Ok(_) => std.test.fail_msg("an attribute without a value for each series is taken")
+        .Err(e) => std.test.assert_eq("reason", e.reason, "the attribute size has 2 values and the hierarchy has 3 series: give one per series")
+    }
+}
+
+test "a forecast of a booster above float32 is refused with its series, origin and step" {
+    provide { std.tasks.PoolTasks } {
+        // The rate goes past the target, and only the scale of the series b makes that too large.
+        let data = [(if t % 2 == 0 { 0.0 } else { 1.0 }) * (if t < 12 { 1.0 } else { 3.0e38f32 }) for t in 0..24u64]
+        let p = calibre.Panel.complete(["a", "b"], move data)?
+        let g = calibre.GlobalForecaster { calendar: calibre.Calendar.new([d for d in 0..14i64]), features: calibre.Features { lags: [2], scaled: true } }
+        let booster = calibre.Booster { trees: 1, rate: 1.9, min_leaf: 1 }
+        let reasons: Vec<str> = []
+        let one = try g.forecast(p, booster, [9, 10], 2)
+        if one is .Err(e) { reasons.push(e.reason) }
+        let other = try g.forecast_with<calibre.Boosted>(p, [9, 10], 2, 1, { x, y => try { [booster.fit(x, y)?] } }, { trees, x => try trees.predict(x) })
+        if other is .Err(e) { reasons.push(e.reason) }
+        assert reasons.len() == 2 && reasons[0] == reasons[1]
+        assert reasons[0].starts_with("the forecast of series b at the origin 9 and the step 2 is too large")
+    }
+}
+
+test "a Poisson model forecasts a series that sells hundreds of times the mean of all of them" {
+    provide { std.tasks.PoolTasks } {
+        // The last of 800 series sells 10000 in each period, and the others sell 1 in every tenth one.
+        let data: Vec<f32> = [if i / 40 == 799 { 10000.0 } else if (i / 40 + i % 40) % 10 == 0 { 1.0 } else { 0.0 } for i in 0..800 * 40u64]
+        let p = calibre.Panel.complete(["s$s" for s in 0..800u64], move data)?
+        let g = calibre.GlobalForecaster { calendar: calibre.Calendar.new([d for d in 0..43i64]), features: calibre.Features { lags: [1] } }
+        let points = g.forecast(p, calibre.Booster { loss: .Poisson }, [39], 3)?.points().to_vec()
+        for i in 0..points.len() { assert if i / 3 == 799 { std.f32.abs(points[i] - 10000.0) < 500.0 } else { points[i] < 2.0 } }
+    }
+}
+
+test "bad settings and calendars of a global model are refused at the door" {
+    provide { std.tasks.PoolTasks } {
+        let data: [f32; 12] = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 10.0, 20.0, 30.0, 40.0, 50.0, 60.0]
+        assert (try echo(data, lag_one(), [2])).is_ok()
+        let covered = calibre.GlobalForecaster { calendar: eight_days().with_covariates([.PerNodeAndPeriod { name: "price", values: Vec.filled<f32>(16, 1.0) }]), ..lag_one() }
+        assert (try echo(data, covered, [2])).is_ok()
+        let refused: Vec<calibre.GlobalForecaster> = [
+            calibre.GlobalForecaster { features: calibre.Features { lags: [0] }, ..lag_one() },
+            calibre.GlobalForecaster { features: calibre.Features { lags: [2, 2] }, ..lag_one() },
+            calibre.GlobalForecaster { features: calibre.Features {}, ..lag_one() },
+            calibre.GlobalForecaster { refit_every: 0, ..lag_one() },
+            calibre.GlobalForecaster { lookback: .Some(0), ..lag_one() },
+            calibre.GlobalForecaster { pools: .Some([.None, .None]), ..lag_one() },
+            calibre.GlobalForecaster { calendar: calibre.Calendar.new([0, 1, 2, 3, 3, 4, 5, 6]), ..lag_one() },
+            calibre.GlobalForecaster { calendar: eight_days().with_covariates([.PerNodeAndPeriod { name: "price", values: [1.0] }]), ..lag_one() },
+        ]
+        for i in 0..refused.len() {
+            if (try echo(data, refused[i], [2])).is_ok() { std.test.fail_msg("the bad settings $i are accepted") }
+        }
+    }
+    assert (try calibre.Table.from_rows([1.0, 2.0, 3.0], 2)).is_err()
+}

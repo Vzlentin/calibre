@@ -14,7 +14,7 @@ priv struct BadTable { line: u64 }
 
 /// End of the field that starts at `at`: the next comma or line end.
 @inline
-priv fn field_end(text: [u8], at: u64) -> u64 {
+pub fn field_end(text: [u8], at: u64) -> u64 {
     let i = at
     while i < text.len() && text[i] != ',' && text[i] != '\n' && text[i] != '\r' { i += 1 }
     i

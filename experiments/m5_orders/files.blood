@@ -81,13 +81,6 @@ priv fn read_calendar(folder: str, count: u64) -> Calendar needs { std.sys.Fs } 
     out
 }
 
-/// End of the cell that starts at `at`: the next comma or line end.
-priv fn cell_end(text: [u8], at: u64) -> u64 {
-    let i = at
-    while i < text.len() && text[i] != ',' && text[i] != '\n' && text[i] != '\r' { i += 1 }
-    i
-}
-
 /// Start of the line after the one that ends at `at`.
 priv fn next_line(text: [u8], at: u64) -> u64 {
     let i = at
@@ -122,7 +115,7 @@ priv fn read_sales(folder: str) -> Sales needs { std.sys.Fs } fails { std.sys.Io
     while at < text.len() {
         line += 1
         for c in 0..columns.len() {
-            let end = cell_end(text, at)
+            let end = m5.field_end(text, at)
             // A comma follows every cell but the last one.
             if (end < text.len() && text[end] == ',') != (c + 1 < columns.len()) { fail BadFile { path: move path, reason: "line $line does not have ${columns.len()} cells" } }
             if c < ATTRIBUTES.len() {
@@ -156,10 +149,10 @@ priv fn read_prices(folder: str, series: [str], weeks: Map<str, u64>) -> Vec<f32
     if unquoted(cell_text(text[0..at])) != PRICE_COLUMNS { fail BadFile { path: move path, reason: "the columns must be ${PRICE_COLUMNS}" } }
     at += 1
     while at < text.len() {
-        let store = cell_end(text, at)
-        let item = cell_end(text, store + 1)
-        let week = cell_end(text, item + 1)
-        let end = cell_end(text, week + 1)
+        let store = m5.field_end(text, at)
+        let item = m5.field_end(text, store + 1)
+        let week = m5.field_end(text, item + 1)
+        let end = m5.field_end(text, week + 1)
         if end > text.len() || week >= text.len() || (end < text.len() && text[end] == ',') { fail BadFile { path: move path, reason: "a row needs a store, an item, a week and a price" } }
         if !text[at..item].eq(last) {
             last = text[at..item].to_vec()

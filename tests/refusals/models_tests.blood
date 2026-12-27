@@ -55,14 +55,24 @@ test "a count that no sum can hold is refused" {
     }
 }
 
+/// No forecast for the first step, and minus infinity for the others.
+@derive(Copy)
+priv struct LateInfinity {}
+
+impl calibre.Forecaster for LateInfinity {
+    fn predict(m: Self, history: [f32], mut ahead: [f32]) { for h in 1..ahead.len() { ahead[h] = -INF } }
+}
+
 test "a forecast above float32 names its series, its origin and its step" {
     provide { std.tasks.PoolTasks } {
         let p = calibre.Panel.complete(["a", "b"], [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 0.6e38, 1.2e38, 1.8e38, 2.4e38, 3.0e38, 3.3e38])?
         let want = "the forecast of series b at the origin 4 and the step 1 is too large for float32: give the values in a larger unit"
         refused(try calibre.forecast(p, calibre.SeasonalArima { season: 1 }, [4, 5], 2), want)
         refused(try calibre.forecast(p, calibre.Ar1 { slope_limit: 0.99 }, [4, 5], 2), want)
-        // An infinite forecast of a user's model stays.
-        assert calibre.forecast(climbing(2)?, Level { value: INF }, [1], 1)?.points() == [INF]
+        // The same for a user's model. NaN is no forecast, and does not hide the infinite one after it.
+        refused(try calibre.forecast(climbing(2)?, Level { value: INF }, [1], 1), "the forecast of series a at the origin 1 and the step 1 is too large for float32: give the values in a larger unit")
+        refused(try calibre.forecast(climbing(2)?, LateInfinity {}, [0, 1], 3), "the forecast of series a at the origin 0 and the step 2 is too large for float32: give the values in a larger unit")
+        assert calibre.forecast(climbing(2)?, Level { value: NAN }, [1], 1)?.points()[0].is_nan()
     }
 }
 
@@ -311,6 +321,10 @@ test "an infinite prediction of a user's regressor is refused, and NaN is no for
         for value in [INF, -INF] {
             refused(try reading([1]).forecast_with<f32>(sales, [5], 1, 1, { _, _ => .Ok([1.0]) }, { _, x => .Ok(Vec.filled<f32>(x.rows(), value)) }), "the forecast of series a at the origin 5 and the step 1 is too large for float32: give the values in a larger unit")
         }
+        // The regressor never gets the infinite one as a lag.
+        refused(try reading([1]).forecast_with<f32>(sales, [5], 2, 1, { _, _ => .Ok([1.0]) }, { _, x =>
+            if x.column(0)[0].is_infinite() { .Err(calibre.Invalid { reason: "an infinite lag" }) } else { .Ok([INF]) }
+        }), "the forecast of series a at the origin 5 and the step 1 is too large for float32: give the values in a larger unit")
         assert reading([1]).forecast_with<f32>(sales, [5], 1, 1, { _, _ => .Ok([1.0]) }, { _, x => .Ok(Vec.filled<f32>(x.rows(), NAN)) })?[0].points()[0].is_nan()
     }
 }
@@ -355,9 +369,13 @@ test "the trees refuse a rate that diverges, and a table with other columns" {
         let b = calibre.Booster { trees: 200, rate: 5.0, leaves: 2, min_leaf: 1 }
         refused(try boosted(b, one), "the predictions grow without limit with a rate of 5.0: lower rate, to at most 1")
         for x in boosted(calibre.Booster { rate: 1.0, ..b }, one)? { assert x.is_finite() }
-        // The start of Poisson is far below the last target, and one step of the logarithm goes past float32.
-        let steep = calibre.Booster { loss: .Poisson, trees: 1, rate: 1.0, leaves: 2, min_leaf: 1 }
-        refused(try steep.fit(calibre.Table.from_rows([t.to_f32() for t in 0..1000u64], 1)?, [if t == 999 { 1e9 } else { 0.0 } for t in 0..1000u64]), "the predictions grow without limit with a rate of 1.0: lower rate")
+        // The start is far below the last target. With a power next to 1, one step of the logarithm goes past float32. The Poisson loss stops
+        // at the mean of the leaf, which has the 3 rows of the last bin.
+        let steep = calibre.Booster { loss: .Tweedie { power: 1.001 }, trees: 1, rate: 1.0, leaves: 2, min_leaf: 1 }
+        let far = calibre.Table.from_rows([t.to_f32() for t in 0..1000u64], 1)?
+        let last: Vec<f32> = [if t == 999 { 1e9 } else { 0.0 } for t in 0..1000u64]
+        refused(try steep.fit(far, last), "the predictions grow without limit with a rate of 1.0: lower rate")
+        assert std.f32.abs(calibre.Booster { loss: .Poisson, ..steep }.fit(far, last)?.predict(far)?[999] / 1e9 * 3.0 - 1.0) < 0.001
         refused(try boosted(calibre.Booster { rate: 1.0, ..b }, calibre.Table.from_rows([1.0, 2.0, 3.0, 4.0], 2)?), "the table has 2 columns and the fit had 1: give the columns of the fit")
         refused(try boosted(calibre.Booster { rate: std.f64.INFINITY, ..b }, one), "rate is inf: it must be finite and above 0")
         refused(try boosted(calibre.Booster { rate: 1.0, l2: -1.0, ..b }, one), "l2 is -1.0: it must be finite and at least 0")

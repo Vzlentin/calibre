@@ -1,0 +1,188 @@
+// The rows of a table in blocks, and in the order of the nodes of the tree that grows.
+namespace calibre
+
+/// Rows whose slopes one call computes. An array of that length says 512, because Blood wants a literal there.
+priv const SLOPES: u64 = 512
+
+/// Consecutive rows of the table, with what a fit knows of them.
+priv struct Block {
+    number: u64
+    /// Scores of the rows.
+    scores: Vec<f64>
+    slopes: Vec<Slope>
+    /// Offsets of the rows: those of each node together, then those that the tree does not draw.
+    rows: Vec<u32>
+    /// Where the rows of each node start and end in `rows`. The first node is the root, with every row that the tree draws.
+    marks: Vec<(u64, u64)>
+    /// Largest magnitude of each part of the drawn slopes.
+    largest: Slope
+}
+
+priv const FLAT: Slope = Slope { pull: 0.0, curve: 0.0 }
+
+/// The blocks of `rows` rows that all start with `score`.
+priv fn blocks_of(rows: u64, score: f64) -> Vec<Block> needs { std.tasks.Tasks } {
+    std.tasks.par_map_dynamic(blocks_in(rows), 1) { number =>
+        let size = std.num.min(BLOCK, rows - number * BLOCK)
+        Block {
+            number, marks: [], largest: FLAT
+            scores: Vec.filled<f64>(size, score), slopes: Vec.filled<Slope>(size, FLAT), rows: Vec.filled<u32>(size, 0)
+        }
+    }
+}
+
+/// Offsets of the drawn rows of a node.
+priv fn rows_of(b: Block, node: u64) -> [u32] { b.rows.view_of()[b.marks[node].0..b.marks[node].1] }
+
+/// How many of `count` a share draws, at least 1.
+priv fn share_of(count: u64, share: f64) -> u64 { std.num.clamp((count.to_f64() * share).round().to_u64(), 1, count) }
+
+/// The larger magnitude of each part, for a `most` without NaN.
+@inline(always)
+priv fn larger(most: Slope, s: Slope) -> Slope {
+    let pull = std.f32.abs(s.pull)
+    Slope { pull: if pull > most.pull { pull } else { most.pull }, curve: if s.curve > most.curve { s.curve } else { most.curve } }
+}
+
+/// Put a share of the rows before the others.
+@overflow(wrap)
+priv fn Block.draw(mut b: Block, share: f64, seed: u64) {
+    let n = b.rows.len()
+    let wanted = share_of(n, share)
+    b.marks.clear()
+    b.marks.push((0, wanted))
+    if wanted == n {
+        for r in 0..n { b.rows[r] = r.to_u32() }
+        return
+    }
+    let random = std.rand.seeded(seed)
+    // Rows left to draw. The drawn ones go first, and the others after `wanted`.
+    let left = wanted
+    for r in 0..n {
+        let taken = (random.unit() * (n - r).to_f64()).to_u64() < left
+        b.rows[if taken { wanted - left } else { left + r }] = r.to_u32()
+        left -= if taken { 1 } else { 0 }
+    }
+}
+
+/// Take the slopes of the drawn rows.
+@overflow(wrap)
+priv fn Block.take_slopes(mut b: Block, loss: Objective, y: [f32]) {
+    let first = b.number * BLOCK
+    let largest = FLAT
+    let targets: [f32; 512] = [0.0; 512]
+    let scores: [f64; 512] = [0.0; 512]
+    let slopes: [Slope; 512] = [FLAT; 512]
+    let to = b.marks[0].1
+    let from: u64 = 0
+    while from < to {
+        let rows = b.rows.view_of()[from..std.num.min(from + SLOPES, to)]
+        let n = rows.len()
+        for i in 0..n {
+            targets[i] = y[first + rows[i].to_u64()]
+            scores[i] = b.scores[rows[i].to_u64()]
+        }
+        slopes_of(loss, targets[0..n], mut scores[0..n], mut slopes[0..n])
+        for i in 0..n {
+            b.slopes[rows[i].to_u64()] = slopes[i]
+            largest = larger(largest, slopes[i])
+        }
+        from += SLOPES
+    }
+    b.largest = largest
+}
+
+/// Start a tree: each block draws its share of the rows. The slopes are whole numbers of the units.
+priv fn begin(mut blocks: Vec<Block>, loss: Objective, y: [f32], share: f64, seed: u64) -> Units needs { std.tasks.Tasks } {
+    std.tasks.par_for_chunks_mut(mut blocks, 1) { i, mut one =>
+        one[0].draw(share, std.rand.splitmix_word(seed, i))
+        one[0].take_slopes(loss, y)
+    }
+    let largest = FLAT
+    for b in blocks { largest = larger(largest, b.largest) }
+    Units { pull: unit_count(largest.pull, y.len()), curve: unit_count(largest.curve, y.len()) }
+}
+
+/// Fewest rows of a node in a zone, on average, for a look at the ranges of the zone.
+priv const DENSE: u64 = 16
+
+/// Put the rows of `node` that go left before the others, for two new nodes.
+@overflow(wrap)
+priv fn divide(mut b: Block, x: Binned, split: BinSplit, node: u64, mut spare: Vec<u32>) {
+    let (from, to) = b.marks[node]
+    let own = x.parts[b.number]
+    let middle = if side_of(own.ranges, split) is .Some(left) { if left { to } else { from } } else {
+        let codes = codes_of(x, b.number)
+        let dense = (to - from) * ZONE >= b.rows.len() * DENSE
+        let rows = b.rows.slice_mut(from, to)
+        if spare.len() < rows.len() { spare = Vec.filled<u32>(BLOCK, 0) }
+        let left: u64 = 0
+        let at: u64 = 0
+        while at < rows.len() {
+            // The rows of a node are in increasing order.
+            let zone = rows[at].to_u64() / ZONE
+            let end = if dense { at + rows_below(rows[at..std.num.min(at + ZONE, rows.len())], (zone + 1) * ZONE) } else { rows.len() }
+            let side: Option<bool> = if dense { side_of(zone_of(own, zone), split) } else { .None }
+            match side {
+                .Some(true) => {
+                    if left < at { std.slice.copy_within(mut rows, left, at, end - at) }
+                    left += end - at
+                }
+                .Some(false) => { let _ = std.slice.copy_from(mut spare[at - left..end - left], rows[at..end]) }
+                .None => left = divide_rows(mut rows, mut spare, at, end, left, codes, x.columns, split)
+            }
+            at = end
+        }
+        let _ = std.slice.copy_from(mut rows[left..], spare[0..to - from - left])
+        from + left
+    }
+    b.marks.push((from, middle))
+    b.marks.push((middle, to))
+}
+
+/// How many of the sorted `rows` are below `limit`.
+@overflow(wrap)
+priv fn rows_below(rows: [u32], limit: u64) -> u64 {
+    // Mostly every row of the zone, or the rest of the rows.
+    if rows[rows.len() - 1].to_u64() < limit { return rows.len() }
+    std.slice.partition_point(rows, { r => r.to_u64() < limit })
+}
+
+/// Divide `rows[from..to]`: those that go left follow the `left` first rows, and the others go to `spare`. Returns how many rows
+/// are now on the left.
+@overflow(wrap)
+priv fn divide_rows(mut rows: [u32], mut spare: [u32], from: u64, to: u64, left: u64, codes: [u8], width: u64, split: BinSplit) -> u64 {
+    let (column, shift) = (split.column.to_u64(), shift_of(split))
+    let last = split.bin + shift
+    let end = left
+    for i in from..to {
+        let r = rows[i]
+        rows[end] = r
+        spare[i - end] = r
+        end += if codes[r.to_u64() * width + column] + shift <= last { 1 } else { 0 }
+    }
+    end
+}
+
+/// End a tree: add to the score of each row the value of its leaf. The rows that the tree did not draw walk down its `path`, which
+/// splits codes, to theirs.
+priv fn add_leaves(mut b: Block, x: Binned, leaves: [u64], values: [f64], path: Path) {
+    for k in 0..leaves.len() {
+        let (from, to) = b.marks[leaves[k]]
+        for i in from..to { b.scores[b.rows[i].to_u64()] += values[k] }
+    }
+    let codes = codes_of(x, b.number)
+    let own = Path {}
+    let rows = b.rows.view_of()[b.marks[0].1..]
+    let ends: [u32; 512] = [0; 512]
+    let at: u64 = 0
+    while at < rows.len() {
+        let zone = rows[at].to_u64() / ZONE
+        let some = rows[at..std.num.min(at + WALK_ROWS, rows.len())]
+        some = some[0..rows_below(some, (zone + 1) * ZONE)]
+        prune(path, zone_of(x.parts[b.number], zone), mut own)
+        walk(own, CodeKeys { codes, rows: some, columns: x.columns }, mut ends[0..some.len()])
+        for i in 0..some.len() { b.scores[some[i].to_u64()] += own.values[ends[i].to_u64()] }
+        at += some.len()
+    }
+}

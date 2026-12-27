@@ -15,10 +15,10 @@ priv fn fit(folder: str) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.I
     let study = read_study(folder)?
     let average = calibre.forecast(study.series, calibre.WindowAverage { window: WINDOW, min_samples: .Some(1) }, study.origins, HORIZON)?
     let trees = forecast_trees(study.series, study.days, study.origins)?
-    write_floats(folder, "average", calibre.reconcile(average, calibre.BottomUp {}, study.tree)?.points())?
-    write_floats(folder, "trees", calibre.reconcile(trees, calibre.BottomUp {}, study.tree)?.points())?
-    write_floats(folder, "truth", study.truth.values(0..study.truth.periods())?)?
-    write_floats(folder, "level", [level.to_f32() for level in study.tree.level()])?
+    cases.write_reals(std.path.join(folder, "average"), calibre.reconcile(average, calibre.BottomUp {}, study.tree)?.points())?
+    cases.write_reals(std.path.join(folder, "trees"), calibre.reconcile(trees, calibre.BottomUp {}, study.tree)?.points())?
+    cases.write_reals(std.path.join(folder, "truth"), study.truth.values(0..study.truth.periods())?)?
+    cases.write_reals(std.path.join(folder, "level"), [level.to_f32() for level in study.tree.level()])?
 }
 
 /// The trees of `vn2/pipeline.blood`: a Tweedie loss, and the same features.

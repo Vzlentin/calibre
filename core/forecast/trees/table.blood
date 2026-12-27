@@ -19,13 +19,16 @@ pub fn Table.from_rows(values: [f32], columns: u64) -> Table fails { Invalid } {
     Table { values: move turned, rows, columns }
 }
 
-/// Where a fit reads the columns of its rows.
-priv trait Columns {
+/// Where a `Booster` reads its rows, a column at a time: a `Table`, or your own columns, which then need no copy in memory. Several
+/// threads read it at once.
+pub trait Columns {
+    /// Number of columns.
     fn width(x: Self) -> u64
 
+    /// Number of rows.
     fn height(x: Self) -> u64
 
-    /// Write the values of the column `c` from the row `first` on.
+    /// Write the values of the column `c` from the row `first` on, NaN for a missing one.
     fn read(x: Self, c: u64, first: u64, mut out: [f32]) -> ()
 }
 

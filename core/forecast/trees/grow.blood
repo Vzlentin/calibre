@@ -1,0 +1,278 @@
+// How a tree grows: leaf by leaf, the best cut first, in passes over the blocks that divide several nodes at once.
+namespace calibre
+
+/// Fewest rows that are worth a task.
+priv const SHARE: u64 = 16384
+
+/// A node of a tree that grows.
+priv struct Branch {
+    depth: u64
+    rows: u64
+    sums: Sums
+    /// Empty in a node that cannot split.
+    histograms: Vec<Histogram>
+    /// The cut that lowers the loss most.
+    best: Option<Cut> = .None
+    /// The left child, and the right one follows it. 0 while the rows are not divided.
+    left: u64 = 0
+    /// The tree keeps the cut. Without it, the node is a leaf.
+    kept: bool = false
+    /// What a leaf adds to the scores.
+    value: f64 = 0.0
+}
+
+/// What a task of a pass writes.
+priv struct TaskPart {
+    /// The last pass that counted in the histograms.
+    pass: u64 = 0
+    histograms: Vec<Histogram> = []
+    /// Room for the rows of a block.
+    rows: Vec<u32> = []
+}
+
+/// The parts of the tasks. The passes of a fit share the memory, and those that the last pass has used are at the end.
+priv struct Room { pass: u64 = 0, parts: Vec<TaskPart> = [] }
+
+/// What a pass does with each block: divide the rows of a node, then count those of a new one, or of the root.
+@derive(Copy)
+priv struct Job { divided: Option<(u64, BinSplit)>, counted: Option<u64> }
+
+/// Take a part for a task, with at least `size` histograms. They are empty when the `pass` has not used the part yet.
+priv fn take_part(room: std.sync.Mutex<Room>, pass: u64, size: u64) -> TaskPart {
+    let part = room.with { mut all => all.parts.try_pop() ?? TaskPart {} }
+    if part.histograms.len() < size { part.histograms = Vec.filled<Histogram>(size, EMPTY.clone()) } else if part.pass != pass {
+        std.slice.fill(mut part.histograms[0..size], EMPTY)
+    }
+    part.pass = pass
+    part
+}
+
+priv fn keep_parts(room: std.sync.Mutex<Room>, move parts: Vec<TaskPart>) { room.with { mut all => all.parts.append_move(move parts) } }
+
+/// Do the `jobs` on every block, for nodes with `rows` rows. The parts that it returns have the histograms `[jobs, columns]` to add up.
+priv fn run_pass(mut blocks: Vec<Block>, g: Ground, jobs: [Job], rows: u64, room: std.sync.Mutex<Room>) -> Vec<TaskPart> needs { std.tasks.Tasks } {
+    let size = g.drawn.columns.len()
+    let pass = room.with { mut all =>
+        all.pass += 1
+        all.pass
+    }
+    // Blocks that hold together enough rows for a task.
+    let together = std.num.clamp(blocks.len() * SHARE / std.num.max(rows, 1), 1, blocks.len())
+    std.tasks.par_for_chunks_mut(mut blocks, together) { _, mut group =>
+        let part = take_part(room, pass, jobs.len() * size)
+        for b in mut group {
+            for j in 0..jobs.len() {
+                if jobs[j].divided is .Some((node, split)) { divide(mut b, g.x, split, node, mut part.rows) }
+                if jobs[j].counted is .Some(node) {
+                    tally(g, b.number, rows_of(b, node), b.slopes, mut part.histograms[j * size..(j + 1) * size])
+                }
+            }
+        }
+        keep_parts(room, [move part])
+    }
+    room.with { mut all =>
+        let used: Vec<TaskPart> = []
+        while !all.parts.is_empty() && all.parts[all.parts.len() - 1].pass == pass { if all.parts.try_pop() is .Some(part) { used.push(move part) } }
+        used
+    }
+}
+
+/// The sum of the parts, `size` histograms from number `from` on.
+priv fn sum_parts(parts: [TaskPart], from: u64, size: u64) -> Vec<Histogram> {
+    let total = parts[0].histograms.view_of()[from..from + size].to_vec()
+    for p in 1..parts.len() {
+        let part = parts[p].histograms.view_of()[from..from + size]
+        for k in 0..size { merge_sums(mut total[k], part[k], 1) }
+    }
+    total
+}
+
+/// The sum of the parts of a pass with one job. A part that is alone gives its histograms.
+priv fn take_sum(mut parts: Vec<TaskPart>, size: u64) -> Vec<Histogram> {
+    if parts.len() == 1 && parts[0].histograms.len() == size { std.mem.take(mut parts[0].histograms) } else { sum_parts(parts, 0, size) }
+}
+
+/// A node to divide, and what its two sides become.
+priv struct Division {
+    node: u64
+    cut: Cut
+    /// Depth of the new nodes, and the rows and the sums of the parent.
+    depth: u64
+    rows: u64
+    sums: Sums
+    /// The new nodes can split. The histograms of the smaller one are then counted, and those of the other one are the rest.
+    splits: bool
+    small_left: bool
+    /// Histograms of the parent.
+    whole: Vec<Histogram>
+    sides: Vec<Branch> = []
+}
+
+/// Divide nodes that share no row, and look for the best cuts of the new ones. The first of these is number `new`.
+priv fn divide_nodes(mut blocks: Vec<Block>, g: Ground, new: u64, mut work: Vec<Division>, room: std.sync.Mutex<Room>) needs { std.tasks.Tasks } {
+    let size = g.drawn.columns.len()
+    let rows: u64 = 0
+    let jobs: Vec<Job> = []
+    for w in work {
+        let smaller = new + 2 * jobs.len() + (if w.small_left { 0 } else { 1 })
+        jobs.push(Job { divided: .Some((w.node, w.cut.split)), counted: if w.splits { .Some(smaller) } else { .None } })
+        rows += w.rows
+    }
+    let parts = run_pass(mut blocks, g, jobs, rows, room)
+    if work.len() == 1 {
+        let less = if work[0].splits { take_sum(mut parts, size) } else { [] }
+        work[0].finish(g, blocks, new + 1, move less)
+    } else {
+        std.tasks.par_for_chunks_mut(mut work, 1) { j, mut one =>
+            let less = if one[0].splits { sum_parts(parts, j * size, size) } else { [] }
+            one[0].finish(g, blocks, new + 2 * j + 1, move less)
+        }
+    }
+    keep_parts(room, move parts)
+}
+
+/// Make the two sides of a division. The right one is the node number `right`, and `less` has the histograms of the smaller one.
+priv fn Division.finish(mut d: Division, g: Ground, blocks: [Block], right: u64, move less: Vec<Histogram>) {
+    let moved: u64 = 0
+    for b in blocks { moved += rows_of(b, right).len() }
+    let more = std.mem.take(mut d.whole)
+    if d.splits { for k in 0..more.len() { merge_sums(mut more[k], less[k], -1) } } else { more = [] }
+    if !d.small_left { std.mem.swap(mut less, mut more) }
+    d.sides = [
+        Branch { depth: d.depth, rows: d.rows - moved, sums: d.cut.left, histograms: move less },
+        Branch { depth: d.depth, rows: moved, sums: minus(d.sums, d.cut.left), histograms: move more },
+    ]
+    if !d.splits { return }
+    for one in mut d.sides {
+        one.best = best_cut(g, one.histograms, one.sums, one.rows)
+        if one.best.is_none() { one.histograms = [] }
+    }
+}
+
+/// The place in `open` of the next node to split.
+priv fn next_split(tree: [Branch], open: [u64], shape: Shape) -> Option<u64> {
+    if open.is_empty() { return .None }
+    // Without a limit every cut is made, and the last one first keeps the fewest histograms.
+    if shape.leaves == 0 { return .Some(open.len() - 1) }
+    let best: u64 = 0
+    for i in 0..open.len() { if gain_of(tree[open[i]]) > gain_of(tree[open[best]]) { best = i } }
+    .Some(best)
+}
+
+priv fn gain_of(b: Branch) -> f64 { if b.best is .Some(cut) { cut.gain } else { 0.0 } }
+
+/// Take the node at `place` out of `open`, and add its children that can split.
+priv fn open_children(tree: [Branch], place: u64, mut open: Vec<u64>) {
+    let node = open.swap_remove(place) catch { NotFound { .. } => return }
+    if tree[node].left == 0 { return }
+    for child in [tree[node].left, tree[node].left + 1] { if tree[child].best.is_some() { open.push(child) } }
+}
+
+/// Most nodes that one pass divides. The rows of one block are in the cache for the next pass, so it divides them one by one.
+priv const TOGETHER: u64 = 32
+
+/// Share of the least gain that the last tree kept, for a cut to be worth making ahead. A larger one makes more passes over the
+/// rows, and a smaller one makes more cuts in vain.
+priv const PACE: f64 = 0.7
+
+/// The nodes to divide in the next pass: the next one that the tree needs, and those that it will probably need. `pace` is the
+/// least gain that the last tree kept. `leaves` is how many leaves the tree has.
+priv fn nodes_ahead(tree: [Branch], open: Vec<u64>, leaves: u64, shape: Shape, most: u64, pace: f64) -> Vec<u64> {
+    let ahead: Vec<u64> = []
+    let rest = open.clone()
+    let left = if shape.leaves == 0 { std.u64.MAX } else { shape.leaves - leaves }
+    while left > 0 && ahead.len() < most && next_split(tree, rest, shape) is .Some(place) {
+        let node = rest[place]
+        if !ahead.is_empty() && gain_of(tree[node]) < pace * PACE { break }
+        if tree[node].left == 0 { ahead.push(node) }
+        open_children(tree, place, mut rest)
+        left -= 1
+    }
+    ahead
+}
+
+/// Grow a tree on the drawn rows of `blocks`, the best cut first. The leaves have no value yet.
+///
+/// A pass over the rows divides several nodes, and the tree then keeps the cuts that it would make one by one. So `pace`, the gain
+/// that a cut probably needs, changes the time and not the tree.
+priv fn grow(mut blocks: Vec<Block>, g: Ground, pace: f64, room: std.sync.Mutex<Room>) -> Vec<Branch> needs { std.tasks.Tasks } {
+    let shape = g.shape
+    let rows: u64 = 0
+    for b in blocks { rows += rows_of(b, 0).len() }
+    let parts = run_pass(mut blocks, g, [Job { divided: .None, counted: .Some(0) }], rows, room)
+    let histograms = take_sum(mut parts, g.drawn.columns.len())
+    keep_parts(room, move parts)
+    let sums = NOTHING
+    for cell in histograms[0].cells { sums = plus(sums, cell) }
+    let tree: Vec<Branch> = [Branch { depth: 0, rows, sums, best: best_cut(g, histograms, sums, rows), histograms: move histograms }]
+    let open: Vec<u64> = if tree[0].best.is_some() { [0] } else { [] }
+    let leaves: u64 = 1
+    while leaves != shape.leaves && !open.is_empty() {
+        let work: Vec<Division> = []
+        for node in nodes_ahead(tree, open, leaves, shape, if blocks.len() == 1 { 1 } else { TOGETHER }, pace) {
+            let .Some(cut) = tree[node].best else { continue }
+            let (depth, rows, sums) = (tree[node].depth + 1, tree[node].rows, tree[node].sums)
+            tree[node].left = tree.len() + 2 * work.len()
+            work.push(Division {
+                node, cut, depth, rows, sums, whole: std.mem.take(mut tree[node].histograms)
+                // The last cut of a tree needs no histogram.
+                splits: leaves + 1 != shape.leaves && depth != shape.depth && rows >= 2 * shape.min_leaf
+                small_left: cut.left.curve <= minus(sums, cut.left).curve
+            })
+        }
+        if !work.is_empty() { divide_nodes(mut blocks, g, tree.len(), mut work, room) }
+        for one in move work { tree.append_move(move one.sides) }
+        while leaves != shape.leaves && next_split(tree, open, shape) is .Some(place) {
+            let node = open[place]
+            if tree[node].left == 0 { break }
+            tree[node].kept = true
+            leaves += 1
+            open_children(tree, place, mut open)
+        }
+    }
+    tree
+}
+
+/// The least gain of a cut that the tree made.
+priv fn pace_of(tree: [Branch]) -> f64 {
+    let least: f64 = std.f64.INFINITY
+    for b in tree { if b.kept { least = std.f64.min(least, gain_of(b)) } }
+    least
+}
+
+/// The leaves of a tree.
+priv fn leaves_of(tree: [Branch]) -> Vec<u64> {
+    let leaves: Vec<u64> = []
+    let open: Vec<u64> = [0]
+    while open.try_pop() is .Some(node) {
+        if tree[node].kept {
+            open.push(tree[node].left)
+            open.push(tree[node].left + 1)
+        } else {
+            leaves.push(node)
+        }
+    }
+    leaves
+}
+
+/// The path of a grown tree. `key` gives the largest key that a split sends left.
+priv fn path_of(tree: [Branch], key: BinSplit -> u32) -> Path {
+    let path = Path {}
+    let nodes: Vec<u64> = [0]
+    let i: u64 = 0
+    while i < nodes.len() {
+        let node = tree[nodes[i]]
+        if node.kept && node.best is .Some(cut) {
+            let shift = shift_of(cut.split).to_u32()
+            path.steps.push(Step { last: key(cut.split) + shift, shift, column: cut.split.column, left: nodes.len().to_u32() })
+            path.values.push(0.0)
+            nodes.push(node.left)
+            nodes.push(node.left + 1)
+        } else {
+            path.steps.push(leaf_step(i.to_u32()))
+            path.values.push(node.value)
+        }
+        i += 1
+    }
+    path
+}

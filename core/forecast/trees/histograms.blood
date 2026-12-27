@@ -1,0 +1,186 @@
+// What a node knows of its rows: the sums of their slopes for each code of each column, and the best cut that these sums give.
+namespace calibre
+
+/// Least curvature of a leaf.
+priv const LEAST_CURVE: f64 = 0.001
+
+/// Sums of slopes, as whole numbers of a small unit. So no order of the rows changes a sum.
+@derive(Copy)
+priv struct Sums { pull: i64, curve: i64 }
+
+priv const NOTHING: Sums = Sums { pull: 0, curve: 0 }
+
+@inline(always)
+@overflow(wrap)
+priv fn plus(a: Sums, b: Sums) -> Sums { Sums { pull: a.pull + b.pull, curve: a.curve + b.curve } }
+
+@inline(always)
+@overflow(wrap)
+priv fn minus(a: Sums, b: Sums) -> Sums { Sums { pull: a.pull - b.pull, curve: a.curve - b.curve } }
+
+/// How many units make 1, for each part of `Sums`.
+@derive(Copy)
+priv struct Units { pull: f64, curve: f64 }
+
+/// The sums of the slopes themselves.
+@inline(always)
+priv fn slopes_in(s: Sums, units: Units) -> (f64, f64) { (s.pull.to_f64() / units.pull, s.curve.to_f64() / units.curve) }
+
+/// The largest power of two that keeps a sum of `rows` values up to `largest` under `2^62`.
+priv fn unit_count(largest: f32, rows: u64) -> f64 {
+    let sum = largest.to_f64() * rows.to_f64()
+    if !(sum > 0.0) || !sum.is_finite() { return 1.0 }
+    let power = std.f64.from_bits(((sum.to_bits() >> 52) + 1) << 52)
+    4611686018427387904.0 / power
+}
+
+/// Sums of the slopes for each of the `CODES` codes of a column.
+priv struct Histogram { cells: [Sums; 256] }
+
+priv const EMPTY: Histogram = Histogram { cells: [NOTHING; 256] }
+
+/// Add the rows of another histogram, or take them out with a `sign` of -1.
+@inline(always)
+@overflow(wrap)
+priv fn merge_sums(mut h: Histogram, other: Histogram, sign: i64) {
+    for i in 0..CODES { h.cells[i] = Sums { pull: h.cells[i].pull + sign * other.cells[i].pull, curve: h.cells[i].curve + sign * other.cells[i].curve } }
+}
+
+/// The columns that a tree draws.
+priv struct Drawn {
+    /// Column of each histogram: those that change from row to row, then the steady ones.
+    columns: Vec<u64>
+    /// Number of columns that are not steady.
+    moving: u64
+    /// Number of the histogram of each column, in the order of the columns.
+    order: Vec<u64>
+}
+
+priv fn drawn_of(x: Binned, drawn: [u64]) -> Drawn {
+    let columns = [c for c in drawn if !x.steady[c]]
+    let moving = columns.len()
+    for c in drawn { if x.steady[c] { columns.push(c) } }
+    let order = [k for k in 0..columns.len()]
+    order.sort_by { a, b => columns[a].cmp(columns[b]) }
+    Drawn { columns: move columns, moving, order: move order }
+}
+
+/// How the trees of a booster grow.
+@derive(Copy)
+priv struct Shape { leaves: u64, depth: u64, min_leaf: u64, l2: f64 }
+
+/// What a tree grows on.
+priv struct Ground { x: view Binned, drawn: Drawn, units: Units, shape: Shape }
+
+/// Add the `slopes` of some `rows` of a block to the histograms of the drawn columns.
+@overflow(wrap)
+priv fn tally(g: Ground, block: u64, rows: [u32], slopes: [Slope], mut histograms: [Histogram]) {
+    let codes = codes_of(g.x, block)
+    let same_until = g.x.parts[block].same_until.view_of()
+    let (width, units, split) = (g.x.columns, g.units, g.drawn.moving)
+    let (moving, steady) = (g.drawn.columns.view_of()[0..split], g.drawn.columns.view_of()[split..])
+    // The rows with the same steady codes add up first, and count once in the steady columns.
+    let run = NOTHING
+    let last: u64 = 0
+    let end: u64 = if steady.is_empty() { std.u64.MAX } else { 0 }
+    let some: [Sums; 4] = [NOTHING; 4]
+    for i in 0..rows.len() {
+        let at = rows[i].to_u64()
+        if at >= end {
+            add_row(steady, codes[last * width..(last + 1) * width], run, mut histograms[split..])
+            run = NOTHING
+            end = same_until[at].to_u64() + 1
+        }
+        last = at
+        let slope = slopes[at]
+        let sums = Sums { pull: (slope.pull.to_f64() * units.pull).to_i64(), curve: (slope.curve.to_f64() * units.curve).to_i64() }
+        run = plus(run, sums)
+        some[i & 3] = sums
+        if i & 3 == 3 { add_rows(moving, codes, width, rows[i - 3..i + 1], some, mut histograms[0..split]) }
+    }
+    for i in rows.len() - rows.len() % 4..rows.len() {
+        let at = rows[i].to_u64()
+        add_row(moving, codes[at * width..(at + 1) * width], some[i & 3], mut histograms[0..split])
+    }
+    add_row(steady, codes[last * width..(last + 1) * width], run, mut histograms[split..])
+}
+
+/// Add `sums` to the histogram of each column, at the codes of a row.
+@inline(always)
+@overflow(wrap)
+priv fn add_row(columns: [u64], codes: [u8], sums: Sums, mut histograms: [Histogram]) {
+    for k in 0..histograms.len() {
+        let code = codes[columns[k]].to_u64()
+        histograms[k].cells[code] = plus(histograms[k].cells[code], sums)
+    }
+}
+
+/// `add_row` for 4 rows, which shares the work on the columns.
+@inline(always)
+@overflow(wrap)
+priv fn add_rows(columns: [u64], codes: [u8], width: u64, rows: [u32], sums: [Sums; 4], mut histograms: [Histogram]) {
+    let (r0, r1, r2, r3) = (rows[0].to_u64() * width, rows[1].to_u64() * width, rows[2].to_u64() * width, rows[3].to_u64() * width)
+    let (c0, c1, c2, c3) = (codes[r0..r0 + width], codes[r1..r1 + width], codes[r2..r2 + width], codes[r3..r3 + width])
+    for k in 0..histograms.len() {
+        let c = columns[k]
+        let (a0, a1, a2, a3) = (c0[c].to_u64(), c1[c].to_u64(), c2[c].to_u64(), c3[c].to_u64())
+        histograms[k].cells[a0] = plus(histograms[k].cells[a0], sums[0])
+        histograms[k].cells[a1] = plus(histograms[k].cells[a1], sums[1])
+        histograms[k].cells[a2] = plus(histograms[k].cells[a2], sums[2])
+        histograms[k].cells[a3] = plus(histograms[k].cells[a3], sums[3])
+    }
+}
+
+/// A split of a node, with what it brings.
+@derive(Copy)
+priv struct Cut { split: BinSplit, gain: f64, left: Sums }
+
+/// How much a leaf with these sums lowers the loss.
+@inline
+priv fn worth(pull: f64, curve: f64, l2: f64) -> f64 { pull * pull / (curve + l2) }
+
+/// The best cut of a node with these `histograms`, whose `count` rows add up to `sums`.
+///
+/// As in LightGBM, the rows of a bin come from its share of the curvature: a count would need a third sum.
+/// They are exact for the squared and the quantile loss.
+priv fn best_cut(g: Ground, histograms: [Histogram], sums: Sums, count: u64) -> Option<Cut> {
+    let best: Option<Cut> = .None
+    let l2 = g.shape.l2
+    let (pulls, curves) = slopes_in(sums, g.units)
+    let whole = worth(pulls, curves, l2)
+    // Rounding alone is no gain.
+    let most = whole * 1e-10
+    let density = count.to_f64() / sums.curve.to_f64()
+    let least = g.shape.min_leaf.to_f64()
+    for k in g.drawn.order {
+        let column = g.drawn.columns[k]
+        let cells = histograms[k].cells[0..CODES]
+        let bins = g.x.bins[column]
+        // One side grows bin by bin, and the missing values are on the other one.
+        let missing = cells[MISSING.to_u64()]
+        for rising in [false, true] {
+            if rising && missing.curve == 0 && missing.pull == 0 { continue }
+            let side = NOTHING
+            let rows: f64 = 0.0
+            // The falling side leaves the lowest bin: the rising one covers a cut that only sets the missing values apart.
+            for i in 0..(if rising { bins } else { bins - 1 }) {
+                let b = if rising { i } else { bins - 1 - i }
+                let cell = cells[b]
+                if cell.curve == 0 && cell.pull == 0 { continue }
+                side = plus(side, cell)
+                rows += (cell.curve.to_f64() * density).round()
+                let (pull, curve) = slopes_in(side, g.units)
+                if rows < least || curve < LEAST_CURVE { continue }
+                if count.to_f64() - rows < least || curves - curve < LEAST_CURVE { break }
+                let gain = worth(pull, curve, l2) + worth(pulls - pull, curves - curve, l2) - whole
+                if gain > most {
+                    most = gain
+                    let bin = if rising { b } else { b - 1 }
+                    let split = BinSplit { column: column.to_u32(), missing_left: !rising, bin: bin.to_u8(), edge: g.x.edges[column * CODES + bin] }
+                    best = .Some(Cut { split, gain, left: if rising { side } else { minus(sums, side) } })
+                }
+            }
+        }
+    }
+    best
+}

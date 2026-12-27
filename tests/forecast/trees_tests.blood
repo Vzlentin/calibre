@@ -1,17 +1,18 @@
-namespace calibre
+// What the trees learn: the values of their leaves, what limits them, and the targets that they refuse.
+namespace tests
 
 /// One tree on squared loss, with every limit open.
-priv fn stump() -> Booster { Booster { trees: 1, rate: 1.0, leaves: 0, min_leaf: 1 } }
+priv fn stump() -> calibre.Booster { calibre.Booster { trees: 1, rate: 1.0, leaves: 0, min_leaf: 1 } }
 
 /// Predictions for `new` after a fit on one column.
-priv fn learned(b: Booster, x: [f32], y: [f32], new: [f32]) -> Vec<f32> needs { std.tasks.Tasks } fails { Invalid } {
-    b.fit(Table.from_rows(x, 1)?, y)?.predict(Table.from_rows(new, 1)?)?
+priv fn learned(b: calibre.Booster, x: [f32], y: [f32], new: [f32]) -> Vec<f32> needs { std.tasks.Tasks } fails { calibre.Invalid } {
+    b.fit(calibre.Table.from_rows(x, 1)?, y)?.predict(calibre.Table.from_rows(new, 1)?)?
 }
 
 test "a missing value goes to the side that lowers the loss" {
     provide { std.tasks.PoolTasks } {
         let gap = std.f32.NAN
-        let one = Booster { leaves: 2, ..stump() }
+        let one = calibre.Booster { leaves: 2, ..stump() }
         assert learned(one, [1.0, 2.0, 3.0, 4.0, gap, gap], [0.0, 0.0, 6.0, 6.0, 6.0, 6.0], [1.0, 2.4, 2.6, gap])? == [0.0, 0.0, 6.0, 6.0]
         assert learned(one, [1.0, 2.0, 3.0, 4.0, gap, gap], [0.0, 0.0, 6.0, 6.0, 0.0, 0.0], [1.0, 2.4, 2.6, gap])? == [0.0, 0.0, 6.0, 0.0]
         // Only the missing rows differ, so they are a side of their own.
@@ -25,12 +26,12 @@ test "leaves, depth, min_leaf and l2 limit a tree" {
         let y: [f32; 4] = [0.0, 4.0, 10.0, 26.0]
         assert learned(stump(), x, y, x)? == [0.0, 4.0, 10.0, 26.0]
         // The best cut sets 26 apart, the next one is between 4 and 10.
-        assert learned(Booster { leaves: 2, ..stump() }, x, y, x)? == [4.6666665, 4.6666665, 4.6666665, 26.0]
-        assert learned(Booster { leaves: 3, ..stump() }, x, y, x)? == [2.0, 2.0, 10.0, 26.0]
-        assert learned(Booster { depth: 1, ..stump() }, x, y, x)? == [4.6666665, 4.6666665, 4.6666665, 26.0]
-        assert learned(Booster { min_leaf: 2, ..stump() }, x, y, x)? == [2.0, 2.0, 18.0, 18.0]
+        assert learned(calibre.Booster { leaves: 2, ..stump() }, x, y, x)? == [4.6666665, 4.6666665, 4.6666665, 26.0]
+        assert learned(calibre.Booster { leaves: 3, ..stump() }, x, y, x)? == [2.0, 2.0, 10.0, 26.0]
+        assert learned(calibre.Booster { depth: 1, ..stump() }, x, y, x)? == [4.6666665, 4.6666665, 4.6666665, 26.0]
+        assert learned(calibre.Booster { min_leaf: 2, ..stump() }, x, y, x)? == [2.0, 2.0, 18.0, 18.0]
         // The mean is 10, and a penalty of 2 on 2 rows halves the step of 8.
-        assert learned(Booster { min_leaf: 2, l2: 2.0, ..stump() }, x, y, x)? == [6.0, 6.0, 14.0, 14.0]
+        assert learned(calibre.Booster { min_leaf: 2, l2: 2.0, ..stump() }, x, y, x)? == [6.0, 6.0, 14.0, 14.0]
     }
 }
 
@@ -45,8 +46,8 @@ test "a leaf holds the mean of its rows, also with more rows than a block" {
             x.append_move([group.to_f32(), if v < 5 { std.f32.NAN } else { v.to_f32() }, random.unit_f32()])
             y.push((3 * group + (if v > 20 { 10 } else { v }) + random.below(3)).to_f32())
         }
-        let table = Table.from_rows(x, 3)?
-        let p = Booster { trees: 1, rate: 1.0, leaves: 40, min_leaf: 50 }.fit(table, y)?.predict(table)?
+        let table = calibre.Table.from_rows(x, 3)?
+        let p = calibre.Booster { trees: 1, rate: 1.0, leaves: 40, min_leaf: 50 }.fit(table, y)?.predict(table)?
         let leaves: Map<u32, (f64, f64)> = Map.new()
         for r in 0..y.len() {
             let (sum, count) = leaves.lookup(p[r].to_bits()) ?? (0.0, 0.0)
@@ -66,7 +67,7 @@ test "a leaf holds the mean of its rows, also with more rows than a block" {
 
 test "a leaf of the quantile loss holds the quantile of its rows" {
     provide { std.tasks.PoolTasks } {
-        let b = Booster { loss: .Quantile { level: 0.75 }, leaves: 2, min_leaf: 5, ..stump() }
+        let b = calibre.Booster { loss: .Quantile { level: 0.75 }, leaves: 2, min_leaf: 5, ..stump() }
         let x: [f32; 10] = [0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0]
         assert learned(b, x, [1.0, 2.0, 3.0, 4.0, 5.0, 50.0, 10.0, 40.0, 20.0, 30.0], [0.0, 1.0])? == [4.0, 40.0]
     }
@@ -74,40 +75,41 @@ test "a leaf of the quantile loss holds the quantile of its rows" {
 
 test "the Poisson and the Tweedie loss predict the mean of a constant target" {
     provide { std.tasks.PoolTasks } {
-        for loss in [Objective.Poisson, Objective.Tweedie { power: 1.5 }] {
-            let got = learned(Booster { loss, trees: 5, ..stump() }, [1.0, 2.0, 3.0], [4.0, 4.0, 4.0], [1.0, 7.0])?
+        for loss in [calibre.Objective.Poisson, calibre.Objective.Tweedie { power: 1.5 }] {
+            let got = learned(calibre.Booster { loss, trees: 5, ..stump() }, [1.0, 2.0, 3.0], [4.0, 4.0, 4.0], [1.0, 7.0])?
             for v in got { assert std.f32.abs(v - 4.0) < 0.00001 }
         }
-    }
-}
-
-test "exp_each gives the bits of std.f64.exp" {
-    let random = std.rand.seeded(7)
-    for reach in [1.0f64, 40.0, 699.0, 800.0] {
-        let xs = [(random.unit() * 2.0 - 1.0) * reach for _ in 0..1000u64]
-        xs.append_move([0.0f64, -0.0, reach, -reach])
-        let ys = xs.clone()
-        exp_each(mut ys)
-        for i in 0..xs.len() { assert ys[i].to_bits() == xs[i].exp().to_bits() }
     }
 }
 
 test "bad settings and targets of a booster are refused" {
     provide { std.tasks.PoolTasks } {
         let x: [f32; 2] = [1.0, 2.0]
-        let refused: [Booster; 7] = [
-            Booster { trees: 0, ..stump() },
-            Booster { leaves: 1, ..stump() },
-            Booster { row_share: 0.0, ..stump() },
-            Booster { column_share: 1.5, ..stump() },
-            Booster { rate: std.f64.NAN, ..stump() },
-            Booster { loss: .Tweedie { power: 2.0 }, ..stump() },
-            Booster { loss: .Quantile { level: 0.0 }, ..stump() },
+        let refused: [calibre.Booster; 7] = [
+            calibre.Booster { trees: 0, ..stump() },
+            calibre.Booster { leaves: 1, ..stump() },
+            calibre.Booster { row_share: 0.0, ..stump() },
+            calibre.Booster { column_share: 1.5, ..stump() },
+            calibre.Booster { rate: std.f64.NAN, ..stump() },
+            calibre.Booster { loss: .Tweedie { power: 2.0 }, ..stump() },
+            calibre.Booster { loss: .Quantile { level: 0.0 }, ..stump() },
         ]
         for b in refused { assert (try learned(b, x, [1.0, 2.0], x)).is_err() }
         assert (try learned(stump(), x, [1.0], x)).is_err()
         assert (try learned(stump(), x, [1.0, std.f32.NAN], x)).is_err()
-        assert (try learned(Booster { loss: .Poisson, ..stump() }, x, [1.0, -1.0], x)).is_err()
-        assert (try learned(Booster { loss: .Poisson, ..stump() }, x, [0.0, 0.0], x)).is_err()
+        assert (try learned(calibre.Booster { loss: .Poisson, ..stump() }, x, [1.0, -1.0], x)).is_err()
+        assert (try learned(calibre.Booster { loss: .Poisson, ..stump() }, x, [0.0, 0.0], x)).is_err()
+    }
+}
+
+test "Poisson trees reach a group that is thousands of times above the start, and do not pass it" {
+    provide { std.tasks.PoolTasks } {
+        // 70000 rows with a mean of 0.1, 30000 rows that are all 0, and 25 rows with a mean of 10000. The trees start from a mean of 2.6.
+        let x: Vec<f32> = [if r < 70000 { 0.0 } else if r < 100000 { 1.0 } else { 2.0 } for r in 0..100025u64]
+        let y: Vec<f32> = [if r >= 100000 { 10000.0 } else if r < 70000 && r % 10 == 0 { 1.0 } else { 0.0 } for r in 0..100025u64]
+        for rate in [0.1f64, 1.0] {
+            let got = learned(calibre.Booster { loss: .Poisson, rate }, x, y, [0.0, 1.0, 2.0])?
+            assert std.f32.abs(got[0] - 0.1) < 0.02 && got[1] < 0.03 && std.f32.abs(got[2] - 10000.0) < 100.0
+        }
     }
 }

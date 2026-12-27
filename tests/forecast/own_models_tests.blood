@@ -1,0 +1,158 @@
+// Models and columns from outside of the library: what they can ask of a `History` and of a `Booster`, and that the models of the library
+// have nothing more.
+namespace tests
+
+/// The mean of all the values before the origin. Each origin adds the new ones to the sum of the last origin.
+@derive(Copy)
+priv struct RunningMean {}
+
+impl calibre.Forecaster for RunningMean {
+    fn predict(m: Self, history: [f32], mut ahead: [f32]) {
+        let sum: f64 = 0.0
+        for x in history { sum += x.to_f64() }
+        std.slice.fill(mut ahead, if history.is_empty() { NAN } else { (sum / history.len().to_f64()).to_f32() })
+    }
+
+    fn predict_origins(m: Self, history: calibre.History, mut block: [f32]) -> () {
+        let n = history.count()
+        let sum: f64 = 0.0
+        let read: u64 = 0
+        for o in 0..n {
+            let all = history.all(o)
+            for x in all[read..] { sum += x.to_f64() }
+            read = all.len()
+            block[o] = if read == 0 { NAN } else { (sum / read.to_f64()).to_f32() }
+        }
+        for i in n..block.len() { block[i] = block[i - n] }
+    }
+}
+
+/// Another model without its `predict_origins`.
+@derive(Copy)
+priv struct PredictOnly<M> { model: M }
+
+impl<M: calibre.Forecaster> calibre.Forecaster for PredictOnly<M> {
+    fn predict(m: Self, history: [f32], mut ahead: [f32]) { m.model.predict(history, mut ahead) }
+}
+
+/// Check that a model gives the forecasts of its `predict`, also when its origins share work.
+priv fn shares_only_work<M: calibre.Forecaster + std.Copy>(model: M, limits: [Option<u64>]) needs { std.tasks.Tasks, std.test.Asserts } fails { calibre.Invalid } {
+    // A series on the whole calendar, one that starts late and one that ends early.
+    let data: Vec<f32> = [((i * 7) % 11).to_f32() for i in 0..20 + 12 + 14u64]
+    let p = calibre.Panel.new(["whole", "late", "ended"], 20, move data, [0, 20, 32, 46], [0, 8, 0])?
+    let runs: Vec<Vec<u64>> = [[14, 15, 16], [0, 1, 2, 3, 4, 5], [6, 7, 8, 9, 10, 11, 12, 13], [1, 9, 19], [12, 13, 15], [12, 14, 15], [19]]
+    for limit in limits {
+        for origins in runs {
+            let one = calibre.forecast(p, model, origins, 6, max_history: limit)?.points().to_vec()
+            let other = calibre.forecast(p, PredictOnly { model }, origins, 6, max_history: limit)?.points().to_vec()
+            assert one.len() == other.len()
+            for i in 0..one.len() { assert one[i].to_bits() == other[i].to_bits() }
+        }
+    }
+}
+
+test "a model whose origins share work gives the forecasts of its predict" {
+    provide { std.tasks.PoolTasks } {
+        shares_only_work(RunningMean {}, [.None])?
+        // A run of 3 origins takes 6 values for a season of 4, so the limits go below it and past it.
+        shares_only_work(calibre.SeasonalNaive { season: 4 }, [.None, .Some(4), .Some(5), .Some(6), .Some(7), .Some(12)])?
+        shares_only_work(calibre.SeasonalNaive { season: 1 }, [.None, .Some(1), .Some(3)])?
+        shares_only_work(calibre.WindowAverage { window: 5, min_samples: .Some(2) }, [.None, .Some(5)])?
+        shares_only_work(calibre.WindowAverage { window: 5, min_samples: .Some(0) }, [.None])?
+    }
+}
+
+/// How many values each origin sees at the first step, how many it has at the second one, and the last value that it sees at the third one.
+@derive(Copy)
+priv struct Counting {}
+
+impl calibre.Forecaster for Counting {
+    fn predict(m: Self, history: [f32], mut ahead: [f32]) {}
+
+    fn predict_origins(m: Self, history: calibre.History, mut block: [f32]) -> () {
+        let n = history.count()
+        for o in 0..n {
+            let seen = history.seen(o)
+            block[o] = seen.len().to_f32()
+            block[n + o] = history.all(o).len().to_f32()
+            block[2 * n + o] = if seen.is_empty() { NAN } else { seen[seen.len() - 1] }
+        }
+    }
+}
+
+test "the history of an origin ends there, and max_history hides the oldest values" {
+    provide { std.tasks.PoolTasks } {
+        // The series has the periods 2 to 6.
+        let p = calibre.Panel.new(["a"], 9, [5.0, 6.0, 7.0, 8.0, 9.0], [0, 5], [2])?
+        let found = calibre.forecast(p, Counting {}, [1, 2, 5, 8], 3, max_history: .Some(3))?.points().to_vec()
+        assert same(found, [0.0, 1.0, 3.0, 3.0, 0.0, 1.0, 4.0, 5.0, NAN, 5.0, 8.0, 9.0])
+    }
+}
+
+/// A model that needs some values, and says so.
+@derive(Copy)
+priv struct Patient { least: u64 }
+
+impl calibre.Forecaster for Patient {
+    fn predict(m: Self, history: [f32], mut ahead: [f32]) { std.slice.fill(mut ahead, 1.0) }
+
+    fn check(m: Self, most: u64) -> () fails { calibre.Invalid } {
+        if most < m.least { fail calibre.Invalid { reason: "$most values are too few for ${m.least}" } }
+    }
+}
+
+test "a user's model can refuse a max_history below what it needs" {
+    provide { std.tasks.PoolTasks } {
+        let p = climbing(6)?
+        refused(try calibre.forecast(p, Patient { least: 4 }, [5], 1, max_history: .Some(3)), "3 values are too few for 4")
+        assert calibre.forecast(p, Patient { least: 4 }, [5], 1, max_history: .Some(4))?.points() == [1.0]
+        assert calibre.forecast(p, Patient { least: 4 }, [5], 1)?.points() == [1.0]
+    }
+}
+
+/// The digits of the row number, computed when a booster asks for them. The last column misses in every seventh row.
+@derive(Copy)
+priv struct Digits { rows: u64 }
+
+impl calibre.Columns for Digits {
+    fn width(x: Self) -> u64 { 3 }
+
+    fn height(x: Self) -> u64 { x.rows }
+
+    fn read(x: Self, c: u64, first: u64, mut out: [f32]) -> () {
+        let unit: u64 = if c == 0 { 1 } else if c == 1 { 10 } else { 100 }
+        for i in 0..out.len() { out[i] = if c == 2 && (first + i) % 7 == 0 { NAN } else { ((first + i) / unit % 10).to_f32() } }
+    }
+}
+
+/// Rows without a column.
+@derive(Copy)
+priv struct Nothing {}
+
+impl calibre.Columns for Nothing {
+    fn width(x: Self) -> u64 { 0 }
+    fn height(x: Self) -> u64 { 2 }
+    fn read(x: Self, c: u64, first: u64, mut out: [f32]) -> () {}
+}
+
+test "a booster learns from columns that are not in memory as from their table" {
+    provide { std.tasks.PoolTasks } {
+        // More rows than a block, so each column comes in parts.
+        let digits = Digits { rows: 40000 }
+        let cells: Vec<f32> = []
+        for r in 0..digits.rows { for c in 0..3u64 {
+            let cell: [f32; 1] = [0.0]
+            digits.read(c, r, mut cell[0..1])
+            cells.push(cell[0])
+        } }
+        let table = calibre.Table.from_rows(cells, 3)?
+        let y = [((r * r) % 13 + r % 10 + r / 100 % 10).to_f32() for r in 0..digits.rows]
+        let b = calibre.Booster { trees: 4, leaves: 12, row_share: 0.6 }
+        let want = b.fit(table, y)?.predict(table)?
+        let trees = b.fit(digits, y)?
+        assert trees.predict(digits)? == want && trees.predict(table)? == want
+        assert want.any({ v => v != want[0] })
+        refused(try b.fit(Digits { rows: 5 }, y), "a fit needs a target for each row of the table")
+        refused(try b.fit(Nothing {}, [1.0, 2.0]), "a fit needs a column")
+    }
+}

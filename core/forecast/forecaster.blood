@@ -2,30 +2,25 @@ namespace calibre
 
 /// A model that forecasts each series alone.
 ///
-/// To add one, write `predict`. `forecast` then runs it on every series and origin, in parallel. A
-/// model never sees a value after its origin.
+/// To add one, write `predict`. `forecast` then runs it on every series and origin, in parallel. The models of the library ask for nothing
+/// that yours cannot.
 pub trait Forecaster {
-    /// Write the forecast of each step after `history` into `ahead`, NaN for no forecast.
+    /// Write the forecast of each step after `history` into `ahead`, NaN for no forecast. The history ends at the origin.
     fn predict(m: Self, history: [f32], mut ahead: [f32]) -> ()
 
-    /// Refuse settings that make no sense.
-    fn check(m: Self) -> () fails { Invalid } {}
+    /// Refuse settings that make no sense, or an origin that sees too few values for a forecast. `most` is the most values that it sees:
+    /// `max_history`, or the largest number without one.
+    fn check(m: Self, most: u64) -> () fails { Invalid } {}
 
-    /// Refuse a `max_history` below what the model needs, for the models of the library.
-    priv fn check_history(m: Self, most: u64) -> () fails { Invalid } {}
-
-    /// True for a model of the library whose forecasts can pass float32 when the history does not. They are then refused.
-    priv fn can_overflow(m: Self) -> bool { false }
-
-    /// Forecasts `[H, O]` of one series at every origin, for the models of the library whose origins share
-    /// work.
-    priv fn predict_origins(m: Self, history: History, mut block: [f32]) -> () {
-        let n = history.origins.len()
+    /// Write the forecasts `[H, O]` of one series at every origin, for a model whose origins share work, such as a running mean. The
+    /// forecast of an origin must read nothing that `history` only gives for a later one. The others need `predict` alone.
+    fn predict_origins(m: Self, history: History, mut block: [f32]) -> () {
+        let n = history.count()
         let ahead = Vec.filled<f32>(block.len() / n, std.f32.NAN)
         for o in 0..n {
             // A step that `predict` leaves out must not keep the forecast of the last origin.
             std.slice.fill(mut ahead, std.f32.NAN)
-            m.predict(seen_at(history, o), mut ahead)
+            m.predict(history.seen(o), mut ahead)
             let at = o
             for x in ahead {
                 block[at] = x
@@ -37,24 +32,28 @@ pub trait Forecaster {
 
 /// What the origins see of one series.
 @derive(Copy)
-priv struct History {
+pub struct History {
     /// Every value of the series, also those after the origins.
-    row: [f32]
+    priv row: [f32]
     /// Period of the first value.
-    start: u64
-    origins: [u64]
+    priv start: u64
+    priv origins: [u64]
     /// Most values that an origin sees.
-    most: u64
+    priv most: u64
 }
 
-/// Number of values up to origin number `o`, also those that are too old to be seen.
+/// Number of origins.
 @inline
-priv fn count_at(h: History, o: u64) -> u64 { visible(h.start, h.row.len(), h.origins[o]) }
+pub fn History.count(h: History) -> u64 { h.origins.len() }
 
-/// The values that origin number `o` sees, oldest first.
+/// The values up to origin number `o`, oldest first, also those that `max_history` hides.
 @inline
-priv fn seen_at(h: History, o: u64) -> [f32] {
-    let to = count_at(h, o)
+pub fn History.all(h: History, o: u64) -> [f32] { h.row[0..visible(h.start, h.row.len(), h.origins[o])] }
+
+/// The values that origin number `o` sees, oldest first: what `predict` gets.
+@inline
+pub fn History.seen(h: History, o: u64) -> [f32] {
+    let to = visible(h.start, h.row.len(), h.origins[o])
     h.row[to - std.num.min(to, h.most)..to]
 }
 
@@ -66,25 +65,21 @@ pub struct ForecastOptions {
     pub max_history: Option<u64> = .None
 }
 
-/// Refuse a `max_history` below the `least` values that a model needs. `needs` says what they are.
-priv fn check_most(model: str, most: u64, least: u64, needs: str) fails { Invalid } {
-    if most < least { fail Invalid { reason: "max_history is $most and $model needs $least values$needs" } }
-}
-
 /// Most values that an origin sees.
 priv fn history_limit(options: ForecastOptions) -> u64 fails { Invalid } {
     let most = options.max_history ?? std.u64.MAX
-    if most == 0 { fail Invalid { reason: "an origin must see at least 1 observation" } }
+    check_least("max_history", most, 1)?
     most
 }
 
 /// Refuse an infinite value in the forecasts `[S, H, O]`. NaN stays, for no forecast.
 priv fn check_overflow(points: [f32], panel: Panel, origins: [u64], horizon: u64) fails { Invalid } {
-    for at in 0..points.len() {
-        if points[at].is_infinite() {
-            let n = origins.len()
-            fail too_large(panel.series[at / n / horizon], origins[at % n], at / n % horizon + 1)
-        }
+    let n = origins.len()
+    for s in 0..panel.count() {
+        let own = points[s * horizon * n..(s + 1) * horizon * n]
+        // Most series have a forecast everywhere, and that takes one fast look.
+        if all_finite(own) { continue }
+        if own.find_index({ x => x.is_infinite() }) is .Some(at) { fail too_large(panel.series[s], origins[at % n], at / n + 1) }
     }
 }
 
@@ -92,20 +87,25 @@ priv fn check_overflow(points: [f32], panel: Panel, origins: [u64], horizon: u64
 ///
 ///     forecast(sales, calibre.SeasonalNaive { season: 7 }, sales.last_periods(100), 28)?
 ///
-/// A series that ended before an origin still gets a forecast there, from its last values.
-pub fn forecast<M: Forecaster>(panel: Panel, model: M, origins: [u64], horizon: u64, options: ForecastOptions = ForecastOptions {}) -> Forecasts needs { std.tasks.Tasks } fails { Invalid } {
+/// A series that ended before an origin still gets a forecast there, from its last values. A forecast above float32 is refused.
+pub fn forecast<M: Forecaster>(
+    panel: Panel,
+    model: M,
+    origins: [u64],
+    horizon: u64,
+    options: ForecastOptions = ForecastOptions {},
+) -> Forecasts needs { std.tasks.Tasks } fails { Invalid } {
     check_origins(panel, origins)?
     check_least("horizon", horizon, 1)?
     let most = history_limit(options)?
-    model.check()?
-    model.check_history(most)?
+    model.check(most)?
     let .Some(cells) = product_of([panel.count(), horizon, origins.len()]) else {
         fail Invalid { reason: "horizon is $horizon, too large for ${panel.count()} series and ${origins.len()} origins: lower it" }
     }
     let points = Vec.filled<f32>(cells, 0.0)
     std.tasks.par_for_chunks_mut(mut points, horizon * origins.len()) { s, mut block =>
-        model.predict_origins(History { row: row_of(panel, s), start: panel.starts[s], origins, most }, mut block)
+        model.predict_origins(History { row: panel.of(s), start: panel.starts[s], origins, most }, mut block)
     }
-    if model.can_overflow() { check_overflow(points, panel, origins, horizon)? }
+    check_overflow(points, panel, origins, horizon)?
     Forecasts { series: panel.series.clone(), points: move points, count: panel.count(), horizon, origins: origins.to_vec() }
 }

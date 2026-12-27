@@ -1,0 +1,47 @@
+// The errors that the later verbs take: those of one step, those of the selected models, and the origins that a choice is fitted on.
+namespace tests
+
+test "the one-step errors need a forecast and a value for each origin" {
+    provide { std.tasks.PoolTasks } {
+        // The series starts at the period 2, and counts as 0 before it.
+        let truth = calibre.Panel.new(["a"], 4, [5.0, 6.0], [0, 2], [2])?
+        let f = calibre.Forecasts.new(["a"], [1.0, 1.0, 2.0], 1, [0, 2, 3])?
+        let e = calibre.one_step_errors(f, truth, [0, 2])?
+        assert e.errors() == [-1.0, 5.0] && e.origins() == [0, 2]
+        assert (try calibre.one_step_errors(f, truth, [])).is_err()
+        assert (try calibre.one_step_errors(f, truth, [1])).is_err()
+        assert (try calibre.one_step_errors(f, truth, [3])).is_err()
+        let two = calibre.Forecasts.new(["a", "b"], [1.0, 1.0], 1, [0])?
+        assert (try calibre.one_step_errors(two, truth, [0])).is_err()
+        let early = calibre.Forecasts.new(["a"], [1.0], 1, [0])?
+        assert (try calibre.one_step_errors(early, truth, [1])).is_err()
+    }
+}
+
+test "the fit origins are those of the validation, inside the calibration" {
+    let set = calibre.FrozenBestPerStratum { validation_end: 20, window: 4 }
+    let origins: Vec<u64> = [o for o in 10..40u64]
+    assert set.fit_origins(origins, 16..20)? == [16, 17, 18, 19]
+    assert (try set.fit_origins(origins, 17..20)).is_err()
+    assert (try set.fit_origins(origins, 16..19)).is_err()
+    // The origins that exist, then too few of them, then in another order.
+    assert set.fit_origins([4, 7, 10, 13, 16, 19, 22], 7..20)? == [10, 13, 16, 19]
+    assert (try set.fit_origins([13, 16, 19, 22], 7..20)).is_err()
+    assert (try set.fit_origins([4, 10, 7, 13, 16, 19, 22], 7..20)).is_err()
+}
+
+test "the errors follow the selected model on the origins of all the selected ones" {
+    let first = calibre.FitErrors.new(["a", "b"], [1.0, 2.0, 3.0, 4.0], 1, [3, 5])?
+    let second = calibre.FitErrors.new(["a", "b"], [7.0, 8.0], 1, [4])?
+    let errors: Vec<Option<calibre.FitErrors>> = [.Some(move first), .Some(move second), .None]
+    let .Some(e) = calibre.selected_errors(errors, [.Some(0), .Some(1)])? else { fail calibre.Invalid { reason: "the errors are lost" } }
+    assert e.origins() == [3, 4, 5]
+    assert e.errors()[0] == 1.0 && e.errors()[1].is_nan() && e.errors()[2] == 2.0
+    assert e.errors()[3].is_nan() && e.errors()[4] == 8.0 && e.errors()[5].is_nan()
+    assert calibre.selected_errors(errors, [.Some(0), .Some(2)])?.is_none()
+    assert calibre.selected_errors(errors, [.None, .None])?.is_none()
+    assert (try calibre.selected_errors(errors, [.Some(3), .None])).is_err()
+    assert (try calibre.selected_errors(errors, [.Some(0)])).is_err()
+    let steps = calibre.FitErrors.new(["a", "b"], [1.0, 2.0, 3.0, 4.0], 2, [3])?
+    assert (try calibre.selected_errors([errors[0].clone(), .Some(move steps)], [.Some(0), .Some(1)])).is_err()
+}

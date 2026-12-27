@@ -286,8 +286,27 @@ impl calibre.Forecaster for Counting {
     fn predict(m: Self, history: [f32], mut ahead: [f32]) { ahead[0] = history.len().to_f32() }
 }
 
-priv fn model_forecast(d: Dial) -> str needs { std.sys.Stdio, std.tasks.Tasks } fails { calibre.Invalid } {
-    let kind = d.choose("model", ["SeasonalNaive", "WindowAverage", "Ar1", "SeasonalArima", "Counting"])
+/// `Counting` for a user who shares work between origins: the number of origins, of values up to each one, or of those that it sees.
+@derive(Copy)
+priv enum Sharing { Origins, All, Seen }
+
+impl calibre.Forecaster for Sharing {
+    fn predict(m: Self, history: [f32], mut ahead: [f32]) {}
+
+    fn predict_origins(m: Self, history: calibre.History, mut block: [f32]) -> () {
+        for o in 0..history.count() {
+            block[o] = (match m {
+                .Origins => history.count()
+                .All => history.all(o).len()
+                .Seen => history.seen(o).len()
+            }).to_f32()
+        }
+        for i in history.count()..block.len() { block[i] = std.f32.NAN }
+    }
+}
+
+priv fn model_forecast(name: str, d: Dial) -> str needs { std.sys.Stdio, std.tasks.Tasks } fails { calibre.Invalid } {
+    let kind = if name == "forecast" { d.choose("model", ["SeasonalNaive", "WindowAverage", "Ar1", "SeasonalArima", "Counting"]) } else { name }
     let p = panel_of(d, "panel")?
     let ahead = Ahead { origins: d.places("origins", usual_origins(), PERIODS - 1), horizon: d.count("horizon", STEPS, 90), limit: d.limit("max_history", .Some(30)) }
     match kind {
@@ -304,6 +323,18 @@ priv fn model_forecast(d: Dial) -> str needs { std.sys.Stdio, std.tasks.Tasks } 
         "SeasonalArima" => {
             let (f, why) = forecast_with(calibre.SeasonalArima { season: d.count("season", 7, PERIODS) }, p, ahead)?
             if why.is_empty() { ended_series_fault(p, f) } else { why }
+        }
+        "History.count" => {
+            let (f, why) = forecast_with(Sharing.Origins, p, ahead)?
+            if why.is_empty() && f.points()[0] != ahead.origins.len().to_f32() { "not the number of origins" } else { why }
+        }
+        "History.all" => {
+            let (f, why) = forecast_with(Sharing.All, p, ahead)?
+            if why.is_empty() { counting_fault(p, f, .None) } else { why }
+        }
+        "History.seen" => {
+            let (f, why) = forecast_with(Sharing.Seen, p, ahead)?
+            if why.is_empty() { counting_fault(p, f, ahead.limit) } else { why }
         }
         _ => {
             let (f, why) = forecast_with(Counting {}, p, ahead)?

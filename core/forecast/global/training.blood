@@ -1,0 +1,137 @@
+// The rows that a fit learns from: one for each target that it sees.
+namespace calibre
+
+/// Mean and standard deviation of a window.
+@derive(Copy)
+priv struct Standard { mean: f32, deviation: f32 }
+
+/// The scale of the values of a series, or the one that changes nothing.
+priv fn scale_of(l: Layout, x: [f32]) -> Standard {
+    if !l.scaled { return Standard { mean: 0.0, deviation: 1.0 } }
+    let n = x.len().to_f64()
+    let sum: f64 = 0.0
+    for v in x { sum += v.to_f64() }
+    let mean = sum / n
+    let squares: f64 = 0.0
+    for v in x { squares += (v.to_f64() - mean) * (v.to_f64() - mean) }
+    let deviation = (squares / n).sqrt().to_f32()
+    // A constant series only loses its mean.
+    Standard { mean: mean.to_f32(), deviation: if deviation < std.f32.EPSILON { 1.0 } else { deviation } }
+}
+
+@inline
+priv fn scale(s: Standard, x: f32) -> f32 { (x - s.mean) / s.deviation }
+
+@inline
+priv fn unscale(s: Standard, x: f32) -> f32 { x * s.deviation + s.mean }
+
+/// Observations `from..to` of the row of series `s`.
+@derive(Copy)
+priv struct Span { s: u64, from: u64, to: u64 }
+
+priv fn length(w: Span) -> u64 { w.to - w.from }
+
+/// The last `size` observations of the span, all without a size.
+priv fn last_of(w: Span, size: Option<u64>) -> Span {
+    if size is .Some(n) && length(w) > n { Span { from: w.to - n, ..w } } else { w }
+}
+
+priv fn observed(w: Span, p: Panel) -> [f32] { p.of(w.s)[w.from..w.to] }
+
+/// Values of a lag column on the rows of one window, without its first `skip` rows.
+priv fn fill_lags(c: Column, x: [f32], skip: u64, mut out: [f32]) {
+    let n = out.len()
+    // Rows without enough past targets.
+    let empty = std.num.min(n, std.u64.saturating_sub(reach_of(c), skip))
+    for i in 0..empty { out[i] = std.f32.NAN }
+    let sum: f64 = 0.0
+    match c {
+        .Lag { lag } => {
+            if empty < n {
+                let from = skip + empty - lag
+                let _ = std.slice.copy_from(mut out[empty..n], x[from..from + n - empty])
+            }
+        }
+        .Rolling { lag, window } => {
+            for r in lag..skip + n {
+                sum += x[r - lag].to_f64()
+                if r - lag >= window { sum -= x[r - lag - window].to_f64() }
+                if r >= skip + empty { out[r - skip] = (sum / window.to_f64()).to_f32() }
+            }
+        }
+        .Expanding { lag, .. } => {
+            for r in lag..skip + n {
+                sum += x[r - lag].to_f64()
+                if r >= skip + empty { out[r - skip] = (sum / (r - lag + 1).to_f64()).to_f32() }
+            }
+        }
+        .Covariate { .. } | .Date { .. } => {}
+    }
+}
+
+/// The rows of `spans`, one for each value without the first `skip` of each span.
+priv struct TrainingRows {
+    layout: view Layout
+    spans: Vec<Span>
+    skip: u64
+    /// Number of rows.
+    count: u64
+    /// The first row of each span.
+    starts: Vec<u64>
+    /// Where the values of each span start in `scaled`.
+    places: Vec<u64>
+    /// The values of the spans when the features scale them, empty otherwise.
+    scaled: Vec<f32>
+}
+
+/// The rows of `spans`, and their targets.
+priv fn training_rows(l: Layout, move spans: Vec<Span>, skip: u64) -> (TrainingRows, Vec<f32>) from { l } {
+    let y: Vec<f32> = []
+    let starts: Vec<u64> = []
+    let places: Vec<u64> = []
+    let scaled: Vec<f32> = []
+    for w in spans {
+        let x = observed(w, l.panel)
+        starts.push(y.len())
+        places.push(scaled.len())
+        if l.scaled {
+            let own = scale_of(l, x)
+            for v in x { scaled.push(scale(own, v)) }
+            x = scaled.view_of()[places[places.len() - 1]..]
+        }
+        if x.len() > skip { y.append_copy(x[skip..].to_vec()) }
+    }
+    let rows = TrainingRows { layout: l, spans: move spans, skip, count: y.len(), starts: move starts, places: move places, scaled: move scaled }
+    (move rows, move y)
+}
+
+impl Columns for TrainingRows {
+    fn width(t: Self) -> u64 { t.layout.columns.len() }
+
+    fn height(t: Self) -> u64 { t.count }
+
+    fn read(t: Self, c: u64, first: u64, mut out: [f32]) -> () {
+        let l = t.layout
+        let i = std.slice.partition_point(t.starts, { start => start <= first }) - 1
+        let at: u64 = 0
+        while at < out.len() {
+            let w = t.spans[i]
+            // Values of the span before the next row to write.
+            let before = t.skip + first + at - t.starts[i]
+            if before < length(w) {
+                let n = std.num.min(length(w) - before, out.len() - at)
+                let period = l.panel.starts[w.s] + w.from + before
+                match l.columns[c] {
+                    .Covariate { at: k } => copy_periods(l.calendar.known[k], w.s, period, mut out[at..at + n])
+                    .Date { at: d } => { let _ = std.slice.copy_from(mut out[at..at + n], dates_from(l, d, period)) }
+                    .Lag { .. } | .Rolling { .. } | .Expanding { .. } => {
+                        let x = if l.scaled { t.scaled.view_of()[t.places[i]..t.places[i] + length(w)] } else { observed(w, l.panel) }
+                        fill_lags(l.columns[c], x, before, mut out[at..at + n])
+                    }
+                }
+                at += n
+            }
+            i += 1
+        }
+    }
+}

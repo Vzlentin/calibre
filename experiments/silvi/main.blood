@@ -38,12 +38,6 @@ priv fn library_of(name: str) -> Library fails { Refused } {
 @derive(Copy)
 priv struct Settings { trees: u64, leaves: u64, min_leaf: u64, rate: f64 }
 
-/// Little-endian values of 4 bytes, one after another.
-priv fn read_reals(path: str) -> Vec<f32> needs { std.sys.Fs } fails { std.sys.IoError } {
-    let bytes = std.sys.Fs.read(path)?
-    [std.f32.from_bits(std.bytes.load_u32_le(bytes, 4 * i)) for i in 0..bytes.len() / 4]
-}
-
 /// Say what is done, and wait for a line: `run.py` reads the memory in between.
 priv fn pause(done: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
     std.sys.Stdio.write_out("$done\n")?
@@ -169,21 +163,21 @@ priv fn run(args: [str]) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fa
     let rate = std.num.parse_f64(args[6]) catch { _ => fail Refused { reason: "the rate is no number" } }
     let set = Settings { trees: number(args[3])?, leaves: number(args[4])?, min_leaf: number(args[5])?, rate }
     let seed = number(args[7])?
-    let y = read_reals("$folder/train_y")?
+    let y = cases.read_reals("$folder/train_y")?
     let share = if library is .CalibreDrawn { 0.7 } else { 1.0 }
     let booster = calibre.Booster {
         loss: if library is .CalibreTweedie { .Tweedie { power: 1.1 } } else { .Squared }
         trees: set.trees, rate: set.rate, leaves: set.leaves, depth: 0, min_leaf: set.min_leaf, row_share: share, column_share: share, l2: 0.0, seed
     }
     let points = if library is .Calibre | .CalibreDrawn | .CalibreTweedie {
-        let x = calibre.Table.from_rows(read_reals("$folder/train_x")?, width)?
-        run_calibre(booster, x, y, calibre.Table.from_rows(read_reals("$folder/test_x")?, width)?)?
+        let x = calibre.Table.from_rows(cases.read_reals("$folder/train_x")?, width)?
+        run_calibre(booster, x, y, calibre.Table.from_rows(cases.read_reals("$folder/test_x")?, width)?)?
     } else {
         let names: Vec<str> = ["x$c" for c in 0..width]
         let text: Vec<u64> = []
         if library is .SilviText { for word in args[8..] { text.push(number(word)?) } }
-        let columns = columns_of(read_reals("$folder/train_x")?, names, text)?
-        let fresh = columns_of(read_reals("$folder/test_x")?, names, text)?
+        let columns = columns_of(cases.read_reals("$folder/train_x")?, names, text)?
+        let fresh = columns_of(cases.read_reals("$folder/test_x")?, names, text)?
         if library is .SilviRepeats {
             let bins = [column.bins(255) catch { _ => fail Refused { reason: "silvi has no bins for a column" } } for column in columns]
             repeats_of(columns, bins)

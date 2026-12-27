@@ -46,39 +46,38 @@ priv struct Bags {
     counts: Vec<u64>
 }
 
-/// Rows of the longest history at the first origin, 0 when it is too short to fit.
-priv fn bag_rows(set: BootstrapEnsemble, p: Panel, origin: u64, most: u64) -> u64 {
-    let longest: u64 = 0
-    for s in 0..p.count() { longest = std.num.max(longest, std.num.min(visible_in(p, s, origin), most)) }
-    if longest < set.lags || longest - set.lags < 2 { 0 } else { longest - set.lags }
-}
-
-priv fn BootstrapEnsemble.check(set: BootstrapEnsemble) fails { Invalid } {
-    if set.lags == 0 || set.estimators == 0 || set.max_estimators < set.estimators {
-        fail Invalid { reason: "an ensemble needs a lag, a bag, and max_estimators at or above estimators" }
-    }
-}
-
-/// Most values that a fit sees.
-priv fn BootstrapEnsemble.history_limit(set: BootstrapEnsemble, options: ForecastOptions) -> u64 fails { Invalid } {
+/// Rows of a bag, from the longest history at the first origin. 0 when it is too short to fit. A setting that makes no sense is refused.
+priv fn BootstrapEnsemble.bag_rows(set: BootstrapEnsemble, p: Panel, origins: [u64], options: ForecastOptions) -> u64 fails { Invalid } {
+    check_least("lags", set.lags, 1)?
+    check_least("estimators", set.estimators, 1)?
+    check_least("max_estimators", set.max_estimators, set.estimators)?
+    check_origins(p, origins)?
     let most = history_limit(options)?
-    check_most("BootstrapEnsemble", most, std.u64.saturating_add(set.lags, 2), ", its lags and 2 more: raise max_history, or lower lags")?
-    most
-}
-
-/// Rows that `max_estimators` bags of `rows` rows draw.
-priv fn BootstrapEnsemble.draw_count(set: BootstrapEnsemble, rows: u64) -> u64 fails { Invalid } {
-    let .Some(count) = product_of([set.max_estimators, rows]) else { fail Invalid { reason: "max_estimators is ${set.max_estimators}, too large for bags of $rows rows: lower it" } }
-    count
+    let least = std.u64.saturating_add(set.lags, 2)
+    if most < least {
+        let rest = "its lags and 2 more: raise max_history, or lower lags"
+        fail Invalid { reason: "max_history is $most and BootstrapEnsemble needs $least values, $rest" }
+    }
+    let longest: u64 = 0
+    for s in 0..p.count() { longest = std.num.max(longest, std.num.min(visible_in(p, s, origins[0]), most)) }
+    let rows = if longest < least { 0 } else { longest - set.lags }
+    let .Some(_) = product_of([set.max_estimators, rows]) else {
+        fail Invalid { reason: "max_estimators is ${set.max_estimators}, too large for bags of $rows rows: lower it" }
+    }
+    rows
 }
 
 /// Rows `[max_estimators, rows]` of the bags, drawn from a seed, for `BootstrapEnsemble.forecast`.
-pub fn BootstrapEnsemble.draw(set: BootstrapEnsemble, panel: Panel, origins: [u64], seed: u64, options: ForecastOptions = ForecastOptions {}) -> Vec<u64> fails { Invalid } {
-    set.check()?
-    check_origins(panel, origins)?
-    let rows = bag_rows(set, panel, origins[0], set.history_limit(options)?)
+pub fn BootstrapEnsemble.draw(
+    set: BootstrapEnsemble,
+    panel: Panel,
+    origins: [u64],
+    seed: u64,
+    options: ForecastOptions = ForecastOptions {},
+) -> Vec<u64> fails { Invalid } {
+    let rows = set.bag_rows(panel, origins, options)?
     let random = std.rand.seeded(seed)
-    [random.below(rows) for _ in 0..set.draw_count(rows)?]
+    [random.below(rows) for _ in 0..set.max_estimators * rows]
 }
 
 /// One-step forecasts at every origin, with the rows of `draw`.
@@ -87,12 +86,15 @@ pub fn BootstrapEnsemble.draw(set: BootstrapEnsemble, panel: Panel, origins: [u6
 /// just before the first one.
 ///
 /// A forecast above float32 is refused, and an error above it is NaN.
-pub fn BootstrapEnsemble.forecast(set: BootstrapEnsemble, panel: Panel, origins: [u64], draws: [u64], options: ForecastOptions = ForecastOptions {}) -> Bagged needs { std.tasks.Tasks } fails { Invalid } {
-    set.check()?
-    check_origins(panel, origins)?
-    let most = set.history_limit(options)?
-    let rows = bag_rows(set, panel, origins[0], most)
-    if draws.len() != set.draw_count(rows)? || !(draws.all { row => row < rows }) {
+pub fn BootstrapEnsemble.forecast(
+    set: BootstrapEnsemble,
+    panel: Panel,
+    origins: [u64],
+    draws: [u64],
+    options: ForecastOptions = ForecastOptions {},
+) -> Bagged needs { std.tasks.Tasks } fails { Invalid } {
+    let rows = set.bag_rows(panel, origins, options)?
+    if draws.len() != set.max_estimators * rows || !(draws.all { row => row < rows }) {
         fail Invalid { reason: "the draws must hold max_estimators bags of the rows of the fit" }
     }
     let n = origins.len()
@@ -111,8 +113,9 @@ pub fn BootstrapEnsemble.forecast(set: BootstrapEnsemble, panel: Panel, origins:
     let cells = Vec.filled<f32>(count * (n + rows), std.f32.NAN)
     std.tasks.par_for_chunks_mut(mut cells, n + rows) { s, mut out =>
         let seen = visible_in(panel, s, origins[0])
-        if std.num.min(seen, most) == set.lags + rows {
-            bag_series(set, panel, s, origins, bags, weights, row_of(panel, s)[seen - rows - set.lags..seen], mut out)
+        // Only the longest histories have that many values.
+        if seen >= set.lags + rows {
+            bag_series(set, panel, s, origins, bags, weights, panel.of(s)[seen - rows - set.lags..seen], mut out)
         }
     }
     let points: Vec<f32> = []
@@ -156,7 +159,7 @@ priv fn bag_series(set: BootstrapEnsemble, p: Panel, s: u64, origins: [u64], bag
         for o in 0..n {
             // A later origin sees at least the history of the fit.
             let seen = visible_in(p, s, origins[o])
-            sums[o] += weights[m] * predict(line, row_of(p, s)[seen - lags..seen])
+            sums[o] += weights[m] * predict(line, p.of(s)[seen - lags..seen])
         }
         for r in 0..rows {
             if bags.out[m * rows + r] { sums[n + r] += predict(line, history[r..r + lags]) }

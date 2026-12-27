@@ -97,7 +97,10 @@ priv const MIXED: f32 = -1.0
 pub fn Hierarchy.covariates(h: Hierarchy, attributes: [Attribute]) -> Vec<Covariate> fails { Invalid } {
     let out: Vec<Covariate> = []
     for a in attributes {
-        if a.values.len() != h.bottoms { fail Invalid { reason: "the attribute ${a.name} has ${a.values.len()} values and the hierarchy has ${h.bottoms} series: give one per series" } }
+        if a.values.len() != h.bottoms {
+            let found = "the attribute ${a.name} has ${a.values.len()} values"
+            fail Invalid { reason: "$found and the hierarchy has ${h.bottoms} series: give one per series" }
+        }
         let codes = factorize(a.values).codes
         let values = Vec.with_capacity<f32>(h.count())
         for node in 0..h.count() {
@@ -125,7 +128,9 @@ priv fn check_calendar(c: Calendar, p: Panel) fails { Invalid } {
 /// Refuse a covariate without a finite value for each node of `p` and each of the `periods` of the calendar.
 priv fn Known.check(k: Known, p: Panel, periods: u64) fails { Invalid } {
     let nodes = p.count()
-    let (needed, shape) = if k.node_step == 0 { (periods, "$periods periods") } else if k.period_step == 0 { (nodes, "$nodes nodes") } else { (nodes * periods, "$nodes nodes x $periods periods") }
+    let (needed, shape) = if k.node_step == 0 { (periods, "$periods periods") } else if k.period_step == 0 { (nodes, "$nodes nodes") } else {
+        (nodes * periods, "$nodes nodes x $periods periods")
+    }
     let found = k.values.len()
     if found != needed {
         let first = if found < needed { ". The first one missing is at ${k.place(p, periods, found)}" } else { "" }
@@ -148,5 +153,6 @@ priv fn Known.place(k: Known, p: Panel, periods: u64, at: u64) -> str {
 /// Write the values of the node `s` from the period `from` on.
 priv fn copy_periods(k: Known, s: u64, from: u64, mut out: [f32]) {
     let first = s * k.node_step
-    if k.period_step == 0 { std.slice.fill(mut out, k.values[first]) } else { let _ = std.slice.copy_from(mut out, k.values.view_of()[first + from..first + from + out.len()]) }
+    if k.period_step == 0 { return std.slice.fill(mut out, k.values[first]) }
+    let _ = std.slice.copy_from(mut out, k.values.view_of()[first + from..])
 }

@@ -19,35 +19,25 @@ pub struct Features {
     pub scaled: bool = false
 }
 
-priv fn check_features(f: Features) fails { Invalid } {
-    for lag in f.lags { if lag == 0 { fail Invalid { reason: "a lag must be at least 1" } } }
+/// Refuse features that make no sense, or whose past targets no array can hold for this number of `series` and `days`.
+priv fn check_features(f: Features, series: u64, days: u64) fails { Invalid } {
+    let most = std.u64.MAX / series - days
+    for lag in f.lags { check_past(lag, 1, most)? }
     for mean in f.means {
-        let short = match mean {
-            .Rolling { lag, window } => lag == 0 || window == 0
-            .Expanding { lag } => lag == 0
+        match mean {
+            .Rolling { lag, window } => check_past(lag, window, most)?
+            .Expanding { lag } => check_past(lag, 1, most)?
         }
-        if short { fail Invalid { reason: "a lag and a window must be at least 1" } }
     }
     if !is_unique(f.lags) || !is_unique(f.means) || !is_unique(f.dates) { fail Invalid { reason: "features must be distinct" } }
 }
 
-/// Refuse a lag or a window whose past targets, with those of the calendar, no array can hold.
-priv fn check_reach(f: Features, series: u64, days: u64) fails { Invalid } {
-    let most = std.u64.MAX / series - days
-    for lag in f.lags { check_lag(lag, most)? }
-    for mean in f.means {
-        match mean {
-            .Rolling { lag, window } => {
-                check_lag(lag, most)?
-                if window > most - lag { fail Invalid { reason: "the window $window of a rolling mean is too large: lower it" } }
-            }
-            .Expanding { lag } => check_lag(lag, most)?
-        }
-    }
-}
-
-priv fn check_lag(lag: u64, most: u64) fails { Invalid } {
+/// Refuse `window` values up to `lag` periods back that are none, or that go back more than `most` periods.
+priv fn check_past(lag: u64, window: u64, most: u64) fails { Invalid } {
+    check_least("a lag", lag, 1)?
+    check_least("a window", window, 1)?
     if lag > most { fail Invalid { reason: "the lag $lag is too large: lower it" } }
+    if window - 1 > most - lag { fail Invalid { reason: "the window $window of a rolling mean is too large: lower it" } }
 }
 
 /// The features in the order of the columns, in words. The covariates come first.
@@ -77,7 +67,7 @@ priv enum Column {
 }
 
 /// Most past targets that a value of the column reads. The earlier rows of a series have no value.
-priv fn Column.reach(c: Column) -> u64 {
+priv fn reach_of(c: Column) -> u64 {
     match c {
         .Lag { lag } => lag
         .Rolling { lag, window } => lag + window - 1
@@ -86,15 +76,20 @@ priv fn Column.reach(c: Column) -> u64 {
     }
 }
 
-/// The columns of a table, with the values of the date features, one after another.
+/// The columns of a table, and where their values come from.
 priv struct Layout {
+    panel: view Panel
+    calendar: view Calendar
     columns: Vec<Column>
+    /// The values of the date features, one after another.
     dates: Vec<f32>
-    /// The largest `Column.reach`.
+    /// The largest `reach_of` the columns.
     reach: u64
+    /// Standardize the values of each series first.
+    scaled: bool
 }
 
-priv fn layout_of(f: Features, calendar: Calendar) -> Layout {
+priv fn layout_of(f: Features, calendar: Calendar, panel: Panel) -> Layout from { calendar, panel } {
     let columns = [Column.Covariate { at: k } for k in 0..calendar.known.len()]
     for lag in f.lags { columns.push(.Lag { lag }) }
     let expanding: u64 = 0
@@ -113,225 +108,9 @@ priv fn layout_of(f: Features, calendar: Calendar) -> Layout {
         for day in calendar.days { dates.push(date_value(f.dates[i], day)) }
     }
     let reach: u64 = 0
-    for c in columns { reach = std.num.max(reach, c.reach()) }
-    Layout { columns: move columns, dates: move dates, reach }
+    for c in columns { reach = std.num.max(reach, reach_of(c)) }
+    Layout { panel, calendar, columns: move columns, dates: move dates, reach, scaled: f.scaled }
 }
 
-/// Mean and standard deviation of a window.
-@derive(Copy)
-priv struct Standard { mean: f32, deviation: f32 }
-
-priv fn Standard.of(x: [f32]) -> Standard {
-    let n = x.len().to_f64()
-    let sum: f64 = 0.0
-    for v in x { sum += v.to_f64() }
-    let mean = sum / n
-    let squares: f64 = 0.0
-    for v in x { squares += (v.to_f64() - mean) * (v.to_f64() - mean) }
-    let deviation = (squares / n).sqrt().to_f32()
-    // A constant series only loses its mean.
-    Standard { mean: mean.to_f32(), deviation: if deviation < std.f32.EPSILON { 1.0 } else { deviation } }
-}
-
-@inline
-priv fn Standard.apply(s: Standard, x: f32) -> f32 { (x - s.mean) / s.deviation }
-
-@inline
-priv fn unscale(s: Standard, x: f32) -> f32 { x * s.deviation + s.mean }
-
-/// The scale of a window, or the one that changes nothing.
-priv fn scale_of(f: Features, x: [f32]) -> Standard { if f.scaled { Standard.of(x) } else { Standard { mean: 0.0, deviation: 1.0 } } }
-
-/// Observations `from..to` of the row of series `s`.
-@derive(Copy)
-priv struct Span { s: u64, from: u64, to: u64 }
-
-priv fn length(w: Span) -> u64 { w.to - w.from }
-
-/// The last `size` observations of the span, all without a size.
-priv fn last_of(w: Span, size: Option<u64>) -> Span {
-    if size is .Some(n) && length(w) > n { Span { from: w.to - n, ..w } } else { w }
-}
-
-priv fn observed(w: Span, p: Panel) -> [f32] { row_of(p, w.s)[w.from..w.to] }
-
-/// Values of a lag column on the rows of one window, without its first `skip` rows.
-priv fn Column.fill(c: Column, x: [f32], skip: u64, mut out: [f32]) {
-    let n = out.len()
-    // Rows without enough past targets.
-    let empty = std.num.min(n, std.u64.saturating_sub(c.reach(), skip))
-    for i in 0..empty { out[i] = std.f32.NAN }
-    let sum: f64 = 0.0
-    match c {
-        .Lag { lag } => {
-            if empty < n {
-                let from = skip + empty - lag
-                let _ = std.slice.copy_from(mut out[empty..n], x[from..from + n - empty])
-            }
-        }
-        .Rolling { lag, window } => {
-            for r in lag..skip + n {
-                sum += x[r - lag].to_f64()
-                if r - lag >= window { sum -= x[r - lag - window].to_f64() }
-                if r >= skip + empty { out[r - skip] = (sum / window.to_f64()).to_f32() }
-            }
-        }
-        .Expanding { lag, .. } => {
-            for r in lag..skip + n {
-                sum += x[r - lag].to_f64()
-                if r >= skip + empty { out[r - skip] = (sum / (r - lag + 1).to_f64()).to_f32() }
-            }
-        }
-        .Covariate { .. } | .Date { .. } => {}
-    }
-}
-
-/// The rows that a fit learns from: one for each value of `spans`, without the first `skip` of each.
-priv struct TrainingRows {
-    layout: view Layout
-    panel: view Panel
-    calendar: view Calendar
-    spans: Vec<Span>
-    skip: u64
-    /// Number of rows.
-    count: u64
-    /// The first row of each span.
-    starts: Vec<u64>
-    /// Where the values of each span start in `scaled`.
-    places: Vec<u64>
-    /// The values of the spans when the features scale them, empty otherwise.
-    scaled: Vec<f32>
-}
-
-/// The rows of `spans`, and their targets.
-priv fn training_rows(f: Features, l: Layout, p: Panel, calendar: Calendar, move spans: Vec<Span>, skip: u64) -> (TrainingRows, Vec<f32>) from { l, p, calendar } {
-    let y: Vec<f32> = []
-    let starts: Vec<u64> = []
-    let places: Vec<u64> = []
-    let scaled: Vec<f32> = []
-    for w in spans {
-        let x = observed(w, p)
-        starts.push(y.len())
-        places.push(scaled.len())
-        if f.scaled {
-            let scale = Standard.of(x)
-            for v in x { scaled.push(scale.apply(v)) }
-            if x.len() > skip { for v in scaled.view_of()[scaled.len() - x.len() + skip..] { y.push(v) } }
-        } else if x.len() > skip {
-            y.append_copy(x[skip..].to_vec())
-        }
-    }
-    (TrainingRows { layout: l, panel: p, calendar, spans: move spans, skip, count: y.len(), starts: move starts, places: move places, scaled: move scaled }, move y)
-}
-
-impl Columns for TrainingRows {
-    fn width(t: Self) -> u64 { t.layout.columns.len() }
-
-    fn height(t: Self) -> u64 { t.count }
-
-    fn read(t: Self, c: u64, first: u64, mut out: [f32]) -> () {
-        let column = t.layout.columns[c]
-        let periods = t.calendar.days.len()
-        let i = std.slice.partition_point(t.starts, { start => start <= first }) - 1
-        let at: u64 = 0
-        while at < out.len() {
-            let w = t.spans[i]
-            // Values of the span before the next row to write.
-            let before = t.skip + first + at - t.starts[i]
-            if before < length(w) {
-                let n = std.num.min(length(w) - before, out.len() - at)
-                let day = t.panel.starts[w.s] + w.from + before
-                match column {
-                    .Covariate { at: k } => copy_periods(t.calendar.known[k], w.s, day, mut out[at..at + n])
-                    .Date { at: d } => { let _ = std.slice.copy_from(mut out[at..at + n], t.layout.dates.view_of()[d * periods + day..d * periods + day + n]) }
-                    .Lag { .. } | .Rolling { .. } | .Expanding { .. } => {
-                        let x = if t.scaled.is_empty() { observed(w, t.panel) } else { t.scaled.view_of()[t.places[i]..t.places[i] + length(w)] }
-                        column.fill(x, before, mut out[at..at + n])
-                    }
-                }
-                at += n
-            }
-            i += 1
-        }
-    }
-}
-
-/// The rows as a table, in `memory` when it is large enough. Otherwise the table makes room for `most` rows.
-priv fn table_of(t: TrainingRows, move memory: Vec<f32>, most: u64) -> Table needs { std.tasks.Tasks } {
-    let columns = t.width()
-    let values = if memory.len() >= t.count * columns { move memory } else { Vec.filled<f32>(std.num.max(t.count, most) * columns, 0.0) }
-    if t.count > 0 { std.tasks.par_for_chunks_mut(mut values.slice_mut(0, t.count * columns), t.count) { c, mut out => t.read(c, 0, mut out) } }
-    Table { values: move values, rows: t.count, columns }
-}
-
-/// The last targets of several series, to forecast one step after another.
-priv struct Recent {
-    spans: Vec<Span>
-    scales: Vec<Standard>
-    /// `[reach + H, spans]`: the last targets, then room for the forecasts. NaN is before the first target.
-    tail: Vec<f32>
-    /// Sums of the expanding means at the first step, one mean after another, with a value per span.
-    sums: Vec<f64>
-}
-
-priv fn recent_of(f: Features, l: Layout, p: Panel, move spans: Vec<Span>, horizon: u64) -> Recent {
-    let n = spans.len()
-    let tail = Vec.filled<f32>((l.reach + horizon) * n, std.f32.NAN)
-    let scales = [scale_of(f, observed(w, p)) for w in spans]
-    let sums: Vec<f64> = []
-    for i in 0..n {
-        let x = observed(last_of(spans[i], .Some(l.reach)), p)
-        for j in 0..x.len() { tail[(l.reach - x.len() + j) * n + i] = scales[i].apply(x[j]) }
-    }
-    for c in l.columns {
-        let .Expanding { lag, .. } = c else { continue }
-        for i in 0..n {
-            let x = observed(spans[i], p)
-            // As in coreforecast, a mean without a value on the history stays without one over the horizon.
-            let sum = if x.len() > lag { 0.0 } else { std.f64.NAN }
-            if x.len() > lag { for v in x[0..x.len() - lag + 1] { sum += scales[i].apply(v).to_f64() } }
-            sums.push(sum)
-        }
-    }
-    Recent { spans: move spans, scales: move scales, tail: move tail, sums: move sums }
-}
-
-/// The targets `lag` periods before step `h`, one per span.
-priv fn targets_at(r: Recent, l: Layout, h: u64, lag: u64) -> [f32] {
-    let n = r.spans.len()
-    r.tail.view_of()[(l.reach + h - lag) * n..(l.reach + h - lag + 1) * n]
-}
-
-/// Move the expanding sums to step `h`, which is not the first.
-priv fn advance_sums(r: Recent, l: Layout, h: u64, mut sums: [f64]) {
-    let n = r.spans.len()
-    for c in l.columns {
-        let .Expanding { lag, at } = c else { continue }
-        let past = targets_at(r, l, h, lag)
-        for i in 0..n { sums[at * n + i] += past[i].to_f64() }
-    }
-}
-
-/// Write the column `c` of step `h`, at `period`, one value per span.
-priv fn step_column(r: Recent, l: Layout, calendar: Calendar, c: Column, h: u64, period: u64, sums: [f64], mut out: [f32]) {
-    let n = out.len()
-    match c {
-        .Covariate { at } => {
-            let (values, node_step) = (calendar.known[at].values.view_of(), calendar.known[at].node_step)
-            let from = period * calendar.known[at].period_step
-            for i in 0..n { out[i] = values[r.spans[i].s * node_step + from] }
-        }
-        .Date { at } => std.slice.fill(mut out, l.dates[at * calendar.days.len() + period])
-        .Lag { lag } => { let _ = std.slice.copy_from(mut out, targets_at(r, l, h, lag)) }
-        .Rolling { lag, window } => {
-            // The oldest value first, for each span.
-            let totals = Vec.filled<f64>(n, 0.0)
-            for back in 0..window {
-                let past = targets_at(r, l, h, lag + window - 1 - back)
-                for i in 0..n { totals[i] += past[i].to_f64() }
-            }
-            for i in 0..n { out[i] = (totals[i] / window.to_f64()).to_f32() }
-        }
-        .Expanding { lag, at } => for i in 0..n { out[i] = (sums[at * n + i] / ((length(r.spans[i]) + h + 1).to_f64() - lag.to_f64())).to_f32() }
-    }
-}
+/// The values of the date feature `at` from a period on.
+priv fn dates_from(l: Layout, at: u64, period: u64) -> [f32] { l.dates.view_of()[at * l.calendar.days.len() + period..(at + 1) * l.calendar.days.len()] }

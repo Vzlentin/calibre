@@ -1,0 +1,12 @@
+namespace calibre
+
+test "exp_each gives the bits of std.f64.exp" {
+    let random = std.rand.seeded(7)
+    for reach in [1.0f64, 40.0, 699.0, 800.0] {
+        let xs = [(random.unit() * 2.0 - 1.0) * reach for _ in 0..1000u64]
+        xs.append_move([0.0f64, -0.0, reach, -reach])
+        let ys = xs.clone()
+        exp_each(mut ys)
+        for i in 0..xs.len() { assert ys[i].to_bits() == xs[i].exp().to_bits() }
+    }
+}

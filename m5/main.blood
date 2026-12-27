@@ -9,8 +9,8 @@ priv const SEASON: u64 = 7
 priv const WINDOW: u64 = 28
 priv const LEVEL: f64 = 0.9
 
-/// The ten aggregate levels, as positions in item, dept, cat, store, state.
-priv fn levels() -> Vec<Vec<u64>> { [[4], [3], [2], [1], [4, 2], [4, 1], [3, 2], [3, 1], [0], [0, 4]] }
+/// The ten aggregate levels of M5, as positions in item, dept, cat, store, state.
+pub fn levels() -> Vec<Vec<u64>> { [[4], [3], [2], [1], [4, 2], [4, 1], [3, 2], [3, 1], [0], [0, 4]] }
 
 /// Seconds of each stage, in order.
 priv struct Clock {

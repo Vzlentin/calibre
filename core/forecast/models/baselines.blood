@@ -1,5 +1,10 @@
 namespace calibre
 
+/// Refuse origins that see too few values. `rest` says what the `least` values are, and what to change.
+priv fn check_most(model: str, most: u64, least: u64, rest: str) fails { Invalid } {
+    if most < least { fail Invalid { reason: "max_history is $most and $model needs $least values$rest" } }
+}
+
 /// The value one season before each step. Steps past one season repeat it.
 @derive(Copy)
 pub struct SeasonalNaive { pub season: u64 }
@@ -10,25 +15,28 @@ impl Forecaster for SeasonalNaive {
         for h in 0..ahead.len() { ahead[h] = if n >= m.season { history[n + h % m.season - m.season] } else { std.f32.NAN } }
     }
 
-    fn check(m: Self) -> () fails { Invalid } { check_least("season", m.season, 1)? }
+    fn check(m: Self, most: u64) -> () fails { Invalid } {
+        check_least("season", m.season, 1)?
+        check_most("SeasonalNaive", most, m.season, ", one season: raise max_history, or lower season")?
+    }
 
-    fn check_history(m: Self, most: u64) -> () fails { Invalid } { check_most("SeasonalNaive", most, m.season, ", one season: raise max_history, or lower season")? }
-
-    /// Consecutive origins that all see a season and new data read one run of the history.
+    /// Origins that each see one value more than the last one read one run of the history.
     fn predict_origins(m: Self, history: History, mut block: [f32]) -> () {
-        let origins = history.origins
-        let n = origins.len()
-        let first = count_at(history, 0)
-        let run = m.season <= history.most && first >= m.season && count_at(history, n - 1) == first + n - 1 && origins[n - 1] == origins[0] + n - 1
+        let n = history.count()
+        let last = history.seen(n - 1)
+        // Values that the last origin sees, without those that are new since the first one.
+        let shared = std.u64.saturating_sub(last.len(), n - 1)
+        let run = shared >= m.season
+        let first = history.all(0).len()
+        for o in 1..n { run = run && history.all(o).len() == first + o }
         for h in 0..block.len() / n {
             let ahead = h % m.season
             if run {
-                let from = first + ahead - m.season
-                let _ = std.slice.copy_from(mut block[h * n..(h + 1) * n], history.row[from..from + n])
+                let _ = std.slice.copy_from(mut block[h * n..(h + 1) * n], last[shared + ahead - m.season..])
                 continue
             }
             for o in 0..n {
-                let seen = seen_at(history, o)
+                let seen = history.seen(o)
                 block[h * n + o] = if seen.len() >= m.season { seen[seen.len() + ahead - m.season] } else { std.f32.NAN }
             }
         }
@@ -44,110 +52,93 @@ pub struct WindowAverage {
     pub min_samples: Option<u64> = .None
 }
 
+/// The mean of the last values of a history, when an origin sees enough of them.
+@inline
+priv fn WindowAverage.mean(m: WindowAverage, history: [f32], seen: u64) -> f32 {
+    if seen < (m.min_samples ?? m.window) { return std.f32.NAN }
+    if history.is_empty() { return 0.0 }
+    let last = history[history.len() - std.num.min(history.len(), m.window)..]
+    let sum: f64 = 0.0
+    for x in last { sum += x.to_f64() }
+    (sum / last.len().to_f64()).to_f32()
+}
+
 impl Forecaster for WindowAverage {
-    fn predict(m: Self, history: [f32], mut ahead: [f32]) {
-        let n = history.len()
-        std.slice.fill(mut ahead, if n < (m.min_samples ?? m.window) { std.f32.NAN } else { mean_or_zero(history[n - std.num.min(n, m.window)..]) })
-    }
+    fn predict(m: Self, history: [f32], mut ahead: [f32]) { std.slice.fill(mut ahead, m.mean(history, history.len())) }
 
-    fn check(m: Self) -> () fails { Invalid } {
+    fn check(m: Self, most: u64) -> () fails { Invalid } {
         check_least("window", m.window, 1)?
-        if m.min_samples is .Some(least) && least > m.window { fail Invalid { reason: "min_samples is $least and window is ${m.window}: lower min_samples to the window, or raise window" } }
-    }
-
-    fn check_history(m: Self, most: u64) -> () fails { Invalid } {
-        check_most("WindowAverage", most, m.min_samples ?? m.window, ", its min_samples: raise max_history, or lower min_samples")?
+        let least = m.min_samples ?? m.window
+        if least > m.window {
+            fail Invalid { reason: "min_samples is $least and window is ${m.window}: lower min_samples to the window, or raise window" }
+        }
+        check_most("WindowAverage", most, least, ", its min_samples: raise max_history, or lower min_samples")?
     }
 
     /// As in the Python calibre, `max_history` limits the count of `min_samples`, and not the mean.
     fn predict_origins(m: Self, history: History, mut block: [f32]) -> () {
-        let row = history.row
-        let n = history.origins.len()
-        let least = m.min_samples ?? m.window
-        for o in 0..n {
-            let count = count_at(history, o)
-            block[o] = if std.num.min(count, history.most) < least { std.f32.NAN } else { mean_or_zero(row[count - std.num.min(count, m.window)..count]) }
-        }
+        let n = history.count()
+        for o in 0..n { block[o] = m.mean(history.all(o), history.seen(o).len()) }
         for i in n..block.len() { block[i] = block[i - n] }
     }
 }
 
-/// The mean of the values, 0 without any.
-@inline
-priv fn mean_or_zero(xs: [f32]) -> f32 {
-    let sum: f64 = 0.0
-    for x in xs { sum += x.to_f64() }
-    if xs.is_empty() { 0.0 } else { (sum / xs.len().to_f64()).to_f32() }
-}
-
-/// First-order autoregression with an intercept, by least squares. It needs 3 values. A forecast above float32 is refused.
+/// First-order autoregression with an intercept, by least squares. It needs 3 values.
 @derive(Copy)
 pub struct Ar1 {
     /// Largest size of the slope, in (0, 1).
     pub slope_limit: f64
 }
 
+/// The level where the line from each value to the next one stays, and its slope.
+priv fn fit_line(row: [f32], slope_limit: f64) -> (f64, f64) {
+    let pairs = row.len() - 1
+    let sum: f64 = 0.0
+    for x in row[1..pairs] { sum += x.to_f64() }
+    let mean_x = (row[0].to_f64() + sum) / pairs.to_f64()
+    let mean_y = (sum + row[pairs].to_f64()) / pairs.to_f64()
+    let squares: f64 = 0.0
+    let products: f64 = 0.0
+    for t in 0..pairs {
+        let x = row[t].to_f64() - mean_x
+        squares += x * x
+        products += x * (row[t + 1].to_f64() - mean_y)
+    }
+    let slope = if squares > 0.0 { std.f64.clamp(products / squares, -slope_limit, slope_limit) } else { 0.0 }
+    ((mean_y - slope * mean_x) / (1.0 - slope), slope)
+}
+
 impl Forecaster for Ar1 {
-    fn predict(m: Self, history: [f32], mut ahead: [f32]) { follow_line(history, m.slope_limit, mut ahead, 0, 1) }
-
-    fn check(m: Self) -> () fails { Invalid } {
-        if !(m.slope_limit > 0.0 && m.slope_limit < 1.0) { fail Invalid { reason: "slope_limit is ${m.slope_limit}: it must be above 0 and below 1" } }
-    }
-
-    fn can_overflow(m: Self) -> bool { true }
-
-    fn check_history(m: Self, most: u64) -> () fails { Invalid } { check_most("Ar1", most, 3, ": raise max_history")? }
-
-    fn predict_origins(m: Self, history: History, mut block: [f32]) -> () {
-        let n = history.origins.len()
-        for o in 0..n { follow_line(seen_at(history, o), m.slope_limit, mut block, o, n) }
-    }
-}
-
-/// Write the forecasts of `Ar1` into every `stride`-th value of `out`, from the position `at`.
-@inline
-priv fn follow_line(history: [f32], slope_limit: f64, mut out: [f32], at: u64, stride: u64) {
-    let n = history.len()
-    let i = at
-    if n < 3 {
-        while i < out.len() {
-            out[i] = std.f32.NAN
-            i += stride
+    fn predict(m: Self, history: [f32], mut ahead: [f32]) {
+        if history.len() < 3 { return std.slice.fill(mut ahead, std.f32.NAN) }
+        let (level, slope) = fit_line(history, m.slope_limit)
+        let gap = history[history.len() - 1].to_f64() - level
+        for x in mut ahead {
+            gap *= slope
+            x = (level + gap).to_f32()
         }
-        return
     }
-    let (level, slope) = fit_line(history, slope_limit)
-    let gap = history[n - 1].to_f64() - level
-    while i < out.len() {
-        gap *= slope
-        out[i] = (level + gap).to_f32()
-        i += stride
+
+    fn check(m: Self, most: u64) -> () fails { Invalid } {
+        check_share("slope_limit", m.slope_limit)?
+        check_most("Ar1", most, 3, ": raise max_history")?
     }
 }
 
-/// ARIMA(1,0,1)(0,1,0) with a constant, fitted at each origin. It needs two seasons and 3 values. A forecast above float32 is
-/// refused.
+/// ARIMA(1,0,1)(0,1,0) with a constant, fitted at each origin. It needs two seasons and 3 values.
 @derive(Copy)
 pub struct SeasonalArima { pub season: u64 }
 
 impl Forecaster for SeasonalArima {
     fn predict(m: Self, history: [f32], mut ahead: [f32]) {
-        if history.len() < 2 * m.season + 3 {
-            std.slice.fill(mut ahead, std.f32.NAN)
-            return
-        }
+        if history.len() < 2 * m.season + 3 { return std.slice.fill(mut ahead, std.f32.NAN) }
         let found = arima_after(history, m.season, ahead.len())
         for h in 0..ahead.len() { ahead[h] = found[h].to_f32() }
     }
 
-    fn check(m: Self) -> () fails { Invalid } {
+    fn check(m: Self, most: u64) -> () fails { Invalid } {
         check_least("season", m.season, 1)?
         if m.season > (std.u64.MAX - 3) / 2 { fail Invalid { reason: "season is ${m.season}, too large for SeasonalArima: lower it" } }
-    }
-
-    fn can_overflow(m: Self) -> bool { true }
-
-    fn check_history(m: Self, most: u64) -> () fails { Invalid } {
         check_most("SeasonalArima", most, 2 * m.season + 3, ", two seasons and 3 more: raise max_history, or lower season")?
     }
 }

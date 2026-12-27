@@ -1,9 +1,6 @@
 // How the other features read the arrays of `Panel` and `Forecasts`, and what the two must share.
 namespace calibre
 
-/// The history of series `s`.
-priv fn row_of(p: Panel, s: u64) -> [f32] { p.of(s) }
-
 /// Value of a series at a period, NaN outside its history.
 @inline
 priv fn value_at(p: Panel, s: u64, period: u64) -> f32 {

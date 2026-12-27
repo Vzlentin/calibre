@@ -199,7 +199,8 @@ What each public type takes. The fields of a type marked * are public and only c
 | `ForecastOptions` * | A `max_history` that the model can use, or none |
 | `SeasonalNaive` *, `WindowAverage` *, `Ar1` *, `SeasonalArima` * | A season or a window from 1, `min_samples` up to the window, a slope limit in (0, 1) |
 | `BootstrapEnsemble` *, `Learner`, `Bagged` | One or more lags and estimators, `max_estimators` at or above `estimators`. `Bagged` is an answer |
-| `Table` | From `from_rows` or a forecaster. NaN and infinities are valid |
+| `History` | Only from the library, for the model of a user |
+| `Table`, `Columns` | A `Table` comes from `from_rows` or a forecaster. The columns of a user write every value that they are asked for. NaN and infinities are valid |
 | `Booster` *, `Objective`, `Boosted` | One or more trees and rows in a leaf, 0 or 2 leaves and more, shares in (0, 1], a finite rate above 0, `l2` from 0, a power in (1, 2), a level in (0, 1). `Boosted` is an answer |
 | `Calendar`, `Covariate` *, `DateFeature` | Anything. A `GlobalForecaster` refuses days that are not in strict order or after the year 9999, and covariates that are not finite or do not have a value for each node, each period or both |
 | `Features` *, `LagMean` | Distinct lags and windows from 1 |
@@ -324,6 +325,11 @@ and fewer refusals than here give status 1. "Faults" are the numbers above.
 | `Panel.with_censored` | One flag for each value | 57 | 3 |  |
 | `Forecasts.from_rows` | Columns of one length, each period after its origin, every step up to the last one, a series, an origin and a period only once together | 78 | 22 |  |
 | `Panel.from_rows` | Columns of one length, finite values, one row for each period from the first to the last one of a series | 69 | 19 |  |
+| `BootstrapEnsemble.draw` | Origins in strict order, a history limit that holds the lags and 2 more, or none | 174 | 36 | 5 |
+| `BootstrapEnsemble.forecast` | The same, and the rows of `draw` | 182 | 45 | 1, 5 |
+| `History.all` | An origin number below the count, for a model whose origins share work | 73 | 9 | 5 |
+| `History.count` | Nothing | 73 | 9 | 5 |
+| `History.seen` | The same as `all` | 73 | 9 | 5 |
 | `forecast` | Origins in strict order inside the calendar, a horizon from 1, a history limit that the model can use, or none | 399 | 78 | 1, 5 |
 | `Calendar.new` | Anything, a `GlobalForecaster` checks it | 9 | 8 |  |
 | `Calendar.with_covariates` | The same | 192 | 48 |  |
@@ -332,10 +338,8 @@ and fewer refusals than here give status 1. "Faults" are the numbers above.
 | `GlobalForecaster.forecast` | A calendar for the panel and the horizon, targets that the loss takes, one or more training rows | 429 | 175 |  |
 | `GlobalForecaster.forecast_with` | The same, a callback that returns `models` models, and one that returns a value per row, none infinite | 314 | 123 | 5 |
 | `GlobalForecaster.predict_with` | The series and the features of the fit, origins from its origin on | 364 | 157 |  |
-| `BootstrapEnsemble.draw` | Origins in strict order, a history limit that holds the lags and 2 more, or none | 174 | 36 | 5 |
-| `BootstrapEnsemble.forecast` | The same, and the rows of `draw` | 182 | 45 | 1, 5 |
-| `Boosted.predict` | A table with the columns of the fit | 594 | 203 | 5 |
-| `Booster.fit` | A row per target, finite targets, from 0 and one above 0 for Poisson and Tweedie | 583 | 196 | 5 |
+| `Boosted.predict` | A table with the columns of the fit | 594 | 201 | 5 |
+| `Booster.fit` | A row per target, finite targets, from 0 and one above 0 for Poisson and Tweedie | 583 | 194 | 5 |
 | `Table.column` | A column below the count | 44 | 2 |  |
 | `Table.columns` | Nothing | 1 | 0 |  |
 | `Table.from_rows` | A column, and whole rows | 62 | 8 |  |

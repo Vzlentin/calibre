@@ -1,11 +1,8 @@
 """Check the design of the Blood code: which module may use which, what each one shows, and where the tests are.
 
     python3 python/lint.py            list what breaks a rule, and fail
-    python3 python/lint.py --paid     delete the lines of `debts.txt` that the code has paid
 
 The callers come from the compiler (`blood show --callers`), so a name in a comment or a local variable never counts.
-`debts.txt` has what broke a rule on the day that the rule came. It only gets shorter: a new finding fails, and a paid debt that is
-still in the file fails too.
 """
 
 import json
@@ -17,7 +14,6 @@ from dataclasses import dataclass
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-DEBTS = ROOT / "python" / "debts.txt"
 
 
 @dataclass(frozen=True)
@@ -70,9 +66,6 @@ class Finding:
     where: str
     what: str
     why: str = ""
-
-    def key(self) -> str:
-        return f"{self.rule}\t{self.where}\t{self.what.strip()}".rstrip()
 
 
 def module_of(path: str) -> str | None:
@@ -252,21 +245,11 @@ def findings() -> list[Finding]:
 
 
 def main() -> int:
-    found = {finding.key(): finding for finding in findings()}
-    debts = [line for line in DEBTS.read_text().split("\n") if line] if DEBTS.exists() else []
-    if "--paid" in sys.argv:
-        left = [line for line in debts if line in found]
-        DEBTS.write_text("".join(f"{line}\n" for line in left))
-        print(f"{len(debts) - len(left)} debts paid, {len(left)} left")
-        debts = left
-    new = [finding for key, finding in found.items() if key not in debts]
-    paid = [line for line in debts if line not in found]
-    for finding in new:
+    found = findings()
+    for finding in found:
         print(f"{finding.rule}: {finding.where}: {finding.what}: {finding.why}")
-    for line in paid:
-        print(f"paid: {line.replace(chr(9), ': ')}: delete it with `python3 python/lint.py --paid`")
-    print(f"design: {len(new)} new, {len(paid)} paid and still in debts.txt, {len(debts) - len(paid)} left to pay")
-    return 1 if new or paid else 0
+    print(f"design: {len(found)} findings")
+    return 1 if found else 0
 
 
 if __name__ == "__main__":

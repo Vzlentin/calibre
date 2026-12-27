@@ -3,5 +3,8 @@ Package {
     name: "m5_orders"
     entry: "m5_orders.main"
     caps: [.Fs, .Env, .Stdio, .Scheduler]
-    deps: [Dep { name: "calibre", caps: [.Scheduler] }]
+    deps: [
+        Dep { name: "calibre", caps: [.Scheduler] }
+        Dep { name: "m5", caps: [.Fs, .Env, .Stdio, .Scheduler] }
+    ]
 }

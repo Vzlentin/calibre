@@ -33,12 +33,12 @@ priv struct Kept { columns: Vec<f32>, targets: Vec<f32> }
 
 priv fn run_trees(s: Trees) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, calibre.Invalid } {
     let start = std.perf.now_ns()
-    let starts = [x.to_u64() for x in read_reals(std.path.join(s.base, "starts.f32"))?]
+    let starts = [x.to_u64() for x in cases.read_reals(std.path.join(s.base, "starts.f32"))?]
     let indptr: Vec<u64> = [0]
     for i in 0..starts.len() { indptr.push(indptr[i] + s.periods - starts[i]) }
     let names = ["$i" for i in 0..starts.len()]
-    let panel = calibre.Panel.new(move names, s.periods, read_reals(std.path.join(s.base, "values.f32"))?, move indptr, move starts)?
-    let known = read_reals(std.path.join(s.base, "covariates.f32"))?
+    let panel = calibre.Panel.new(move names, s.periods, cases.read_reals(std.path.join(s.base, "values.f32"))?, move indptr, move starts)?
+    let known = cases.read_reals(std.path.join(s.base, "covariates.f32"))?
     let size = panel.count() * s.days.len()
     let covariates: Vec<calibre.Covariate> = [.PerNodeAndPeriod { name: "x$k", values: known.view_of()[k * size..(k + 1) * size].to_vec() } for k in 0..known.len() / size]
     let calendar = calibre.Calendar.new(s.days.clone()).with_covariates(move covariates)
@@ -57,8 +57,8 @@ priv fn run_trees(s: Trees) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
     if s.table {
         let Kept { columns, targets } = table_of(model, panel, origin)?
         finish()?
-        write_reals(std.path.join(s.out, "table.f32"), columns)?
-        write_reals(std.path.join(s.out, "targets.f32"), targets)?
+        cases.write_reals(std.path.join(s.out, "table.f32"), columns)?
+        cases.write_reals(std.path.join(s.out, "targets.f32"), targets)?
         return
     }
 
@@ -75,7 +75,7 @@ priv fn run_trees(s: Trees) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
         if std.perf.now_ns() - from > SLOW { break }
     }
     finish()?
-    write_reals(std.path.join(s.out, "0.f32"), found[0].points())?
+    cases.write_reals(std.path.join(s.out, "0.f32"), found[0].points())?
 }
 
 /// What a regressor gets from a fit at `origin`.

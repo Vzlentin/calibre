@@ -203,7 +203,7 @@ priv fn pad{i}(x: u64) -> u64 {{
 PADS = (0, 8, 16, 24, 32)
 """How many times each build holds `PAD`. Each draw takes the next build, so that no library keeps a good or a bad address."""
 PATCHES = {
-    "calibre-columns": ("calibre", (("core/forecast/trees/trees.blood", ((BY_ROW, BY_COLUMN),)),)),
+    "calibre-columns": ("calibre", (("core/forecast/trees.blood", ((BY_ROW, BY_COLUMN),)),)),
     "silvi-shares": ("silvi", (("silvi/kernel.blood", (("SHARE_ROWS: u64 = 65536", "SHARE_ROWS: u64 = 4096"),)),)),
     "silvi-singles": ("silvi", SINGLES),
     "silvi-parts": ("silvi-parts", (("silvi/grow.blood", TIMED_GROW), ("versus/main.blood", TIMED_PARTS))),

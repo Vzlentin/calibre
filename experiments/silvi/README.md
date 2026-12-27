@@ -11,6 +11,7 @@
 - silvi has one idea that would lower the error of `Booster` a little: splits on names. See [below](#what-each-can-learn).
 
 silvi is at commit `80ae138` and pre-alpha, and the times of `Booster` are those of calibre at `6c41a71`, so this is a snapshot.
+Run it from the commit `1352260`: `calibre-columns` replaces two loops in the trees of that day.
 
 ## Run it
 

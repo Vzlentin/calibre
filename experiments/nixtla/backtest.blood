@@ -40,7 +40,7 @@ priv fn run_backtest(s: Backtest) needs { std.sys.Fs, std.sys.Stdio, std.tasks.T
     }
     finish()?
     if s.out.is_empty() { return }
-    for m in 0..found.len() { write_reals(std.path.join(s.out, "${m}.f32"), found[m].points())? }
+    for m in 0..found.len() { cases.write_reals(std.path.join(s.out, "${m}.f32"), found[m].points())? }
 }
 
 /// The last `count` origins with `horizon` periods after them.

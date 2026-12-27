@@ -59,7 +59,7 @@ FAULTS: dict[str, list[tuple[str, ...]]] = {
     "A count that is too large": [
         ("*", "horizon=1e9 models=1e9 models=1e15 max_estimators=1e9 max_estimators=1e15 n_boot=1e9 n_boot=1e15 n_boot=max"
          " grid=1e9 grid=1e15 grid=max trees=1e9 trees=1e15 trees=max", OVER),
-        ("forecast", "horizon=1e15", "arena_out_of_memory in forecast"),
+        ("forecast History.*", "horizon=1e15", "arena_out_of_memory in forecast"),
         ("PolicyStepper.new rollout rollout_closed_loop", "lead_time=max review=max",
          "integer_overflow in Policy_for_OrderUpTo", "integer_overflow in Policy_for_ProjectedOrderUpTo"),
     ],

@@ -36,7 +36,7 @@ priv fn call(name: str, d: Dial) -> str needs { std.tasks.Tasks, std.sys.Stdio }
         "Hierarchy.new" => tree_given(d)?
         "Hierarchy.covariates" => tree_covariates(d)?
         "Hierarchy.count" | "Hierarchy.nodes" | "Hierarchy.level" | "Hierarchy.children" | "Hierarchy.aggregate" => tree_read(name, d)?
-        "forecast" => model_forecast(d)?
+        "forecast" | "History.count" | "History.all" | "History.seen" => model_forecast(name, d)?
         "BootstrapEnsemble.draw" | "BootstrapEnsemble.forecast" => bags(name, d)?
         "Forecasts.new" => forecasts_new(d)?
         "Forecasts.from_rows" => forecasts_rows(d)?

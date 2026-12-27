@@ -1,5 +1,11 @@
 namespace calibre
 
+/// Rows of a block. Each block keeps its own rows in the order of the leaves, so blocks can work apart.
+priv const BLOCK: u64 = 32768
+
+/// The numbers of the blocks of a table.
+priv fn blocks_in(rows: u64) -> Vec<u64> { [b for b in 0..(rows + BLOCK - 1) / BLOCK] }
+
 /// Codes of a column: its bins, then the code of a missing value.
 priv const CODES: u64 = 256
 priv const MISSING: u8 = 255
@@ -42,22 +48,18 @@ priv struct BinnedPart {
 /// Rows of a zone. They are mostly of a few series, so a split often sends all of them to one side.
 priv const ZONE: u64 = 1024
 
-/// The side where a split sends every row of some `ranges`, true for the left one. `.None` when it can have rows for both.
-priv fn side_of(ranges: [KeyRange], s: BinSplit) -> Option<bool> {
-    let r = ranges[s.column.to_u64() * 2 + shift_of(s).to_u64()]
-    let last = last_key(s)
-    if r.high <= last { .Some(true) } else if r.low > last { .Some(false) } else { .None }
-}
-
 /// The ranges of a zone of a part.
 priv fn zone_of(p: BinnedPart, zone: u64) -> [KeyRange] { p.zones.view_of()[zone * p.ranges.len()..(zone + 1) * p.ranges.len()] }
 
-/// The codes `[rows, columns]` of a part.
-priv fn codes_of(x: Binned, part: u64) -> [u8] { x.codes.view_of()[part * BLOCK * x.columns..std.num.min((part + 1) * BLOCK * x.columns, x.codes.len())] }
+/// The codes `[rows, columns]` of a block.
+priv fn codes_of(x: Binned, block: u64) -> [u8] {
+    let size = BLOCK * x.columns
+    x.codes.view_of()[block * size..std.num.min((block + 1) * size, x.codes.len())]
+}
 
 priv fn part_of(codes: [u8], columns: u64) -> BinnedPart {
     let zones: Vec<KeyRange> = []
-    let ranges = Vec.filled<KeyRange>(columns * 2, KeyRange { low: MISSING_KEY, high: 0 })
+    let ranges = Vec.filled<KeyRange>(columns * 2, NO_KEYS)
     let changes = Vec.filled<u64>(columns, 0)
     let keys = Vec.with_capacity<u32>(ZONE)
     let from: u64 = 0
@@ -75,10 +77,7 @@ priv fn part_of(codes: [u8], columns: u64) -> BinnedPart {
             }
             changes[c] += count + 1
             push_ranges(keys, mut zones)
-            for shift in 0..2u64 {
-                let (all, one) = (ranges[c * 2 + shift], zones[zones.len() - 2 + shift])
-                ranges[c * 2 + shift] = KeyRange { low: std.num.min(all.low, one.low), high: std.num.max(all.high, one.high) }
-            }
+            for shift in 0..2u64 { ranges[c * 2 + shift] = join_ranges(ranges[c * 2 + shift], zones[zones.len() - 2 + shift]) }
         }
         from += ZONE * columns
     }
@@ -174,45 +173,48 @@ priv fn code_of(edges: [f32], x: f32) -> u8 {
     at.to_u8()
 }
 
-priv fn binned_of<X: Columns>(x: X, min_leaf: u64, seed: u64) -> Binned needs { std.tasks.Tasks } {
-    let (rows, columns) = (x.height(), x.width())
+/// Rows of the table that place the edges of its bins: one of each of some equal parts.
+priv fn pick_rows(rows: u64, seed: u64) -> Vec<u64> {
     let random = std.rand.seeded(seed)
     let size = std.num.min(rows, SAMPLE)
     let picked: Vec<u64> = []
     for i in 0..size {
-        // One row of each of `size` equal parts of the table.
         let from = i * rows / size
         picked.push(from + random.below((i + 1) * rows / size - from))
     }
-    let least = std.num.min(BIN_ROWS, min_leaf)
-    let numbers = [c for c in 0..columns]
-    let found = std.tasks.par_map_dynamic(numbers, 1) { c =>
-        let values = Vec.with_capacity<f32>(size)
-        let column = Vec.filled<f32>(std.num.min(rows, BLOCK), 0.0)
-        let next: u64 = 0
-        for from in 0..(rows + BLOCK - 1) / BLOCK {
-            let first = from * BLOCK
-            let own = column.slice_mut(0, std.num.min(BLOCK, rows - first))
-            x.read(c, first, mut own)
-            while next < size && picked[next] < first + own.len() {
-                let v = own[picked[next] - first]
-                if !v.is_nan() { values.push(v) }
-                next += 1
-            }
+    picked
+}
+
+/// The values of a column at the `picked` rows, sorted and without the missing ones.
+priv fn sample_of<X: Columns>(x: X, c: u64, picked: [u64]) -> Vec<f32> {
+    let values = Vec.with_capacity<f32>(picked.len())
+    let rows = x.height()
+    let column = Vec.filled<f32>(std.num.min(rows, BLOCK), 0.0)
+    let next: u64 = 0
+    for b in blocks_in(rows) {
+        let first = b * BLOCK
+        let own = column.slice_mut(0, std.num.min(BLOCK, rows - first))
+        x.read(c, first, mut own)
+        while next < picked.len() && picked[next] < first + own.len() {
+            let v = own[picked[next] - first]
+            if !v.is_nan() { values.push(v) }
+            next += 1
         }
-        let missing = values.len() < size
-        std.slice.sort_f32(mut values)
-        (edges_of(values, least), missing)
+    }
+    std.slice.sort_f32(mut values)
+    values
+}
+
+priv fn binned_of<X: Columns>(x: X, min_leaf: u64, seed: u64) -> Binned needs { std.tasks.Tasks } {
+    let (rows, columns) = (x.height(), x.width())
+    let picked = pick_rows(rows, seed)
+    let least = std.num.min(BIN_ROWS, min_leaf)
+    let found = std.tasks.par_map_dynamic([c for c in 0..columns], 1) { c =>
+        let values = sample_of(x, c, picked)
+        (edges_of(values, least), values.len() < picked.len())
     }
     let edges = Vec.filled<f32>(columns * CODES, std.f32.INFINITY)
-    let bins: Vec<u64> = []
-    let useful: Vec<u64> = []
-    for c in 0..columns {
-        let own = found[c].0.view_of()
-        let _ = std.slice.copy_from(mut edges.slice_mut(c * CODES, c * CODES + own.len()), own)
-        bins.push(own.len())
-        if own.len() > 1 || found[c].1 { useful.push(c) }
-    }
+    for c in 0..columns { let _ = std.slice.copy_from(mut edges.slice_mut(c * CODES, (c + 1) * CODES), found[c].0) }
     let codes = Vec.filled<u8>(rows * columns, 0)
     std.tasks.par_for_chunks_mut(mut codes, BLOCK * columns) { b, mut part =>
         let column = Vec.filled<f32>(part.len() / columns, 0.0)
@@ -222,14 +224,17 @@ priv fn binned_of<X: Columns>(x: X, min_leaf: u64, seed: u64) -> Binned needs { 
             for r in 0..column.len() { part[r * columns + c] = code_of(own, column[r]) }
         }
     }
-    let binned = Binned { columns, edges: move edges, bins: move bins, useful: move useful, steady: [], codes: move codes, parts: [] }
-    let numbers = [b for b in 0..(rows + BLOCK - 1) / BLOCK]
-    binned.parts = std.tasks.par_map_dynamic(numbers, 1) { b => part_of(codes_of(binned, b), columns) }
+    let binned = Binned {
+        columns, edges: move edges, bins: [own.0.len() for own in found], codes: move codes, steady: [], parts: []
+        useful: [c for c in 0..columns if found[c].0.len() > 1 || found[c].1]
+    }
+    let blocks = blocks_in(rows)
+    binned.parts = std.tasks.par_map_dynamic(blocks, 1) { b => part_of(codes_of(binned, b), columns) }
     binned.steady = steady_of(binned.parts, columns, rows)
     let steady = [c for c in 0..columns if binned.steady[c]]
     if !steady.is_empty() {
-        let runs = std.tasks.par_map_dynamic(numbers, 1) { b => runs_of(codes_of(binned, b), steady, columns) }
-        for b in numbers { binned.parts[b].same_until = std.mem.take(mut runs[b]) }
+        let runs = std.tasks.par_map_dynamic(blocks, 1) { b => runs_of(codes_of(binned, b), steady, columns) }
+        for b in blocks { binned.parts[b].same_until = std.mem.take(mut runs[b]) }
     }
     binned
 }

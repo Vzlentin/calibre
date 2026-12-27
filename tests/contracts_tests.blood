@@ -50,7 +50,7 @@ priv struct Level { value: f32 }
 impl calibre.Forecaster for Level {
     fn predict(m: Self, history: [f32], mut ahead: [f32]) { std.slice.fill(mut ahead, m.value) }
 
-    fn check(m: Self) -> () fails { calibre.Invalid } { if m.value < 0.0 { fail calibre.Invalid { reason: "a level must not be negative" } } }
+    fn check(m: Self, most: u64) -> () fails { calibre.Invalid } { if m.value < 0.0 { fail calibre.Invalid { reason: "a level must not be negative" } } }
 }
 
 /// One series in the periods 0 to 4 and one in the periods 2 to 7. The values after the period `cut` are other ones.
